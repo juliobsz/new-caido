@@ -66,7 +66,7 @@ foreach ($step in @(0, 2, 4)) {
     if (Test-Path $q) {
         $j = Get-Content $q -Raw | ConvertFrom-Json
         Log ("hidpi step +{0}: scale_factor={1} window_logical={2} exit={3}" -f $step, $j.notes.display_scale_factor, $j.notes.window_size_logical, $p.ExitCode)
-    } else { Log "hidpi step +$step: no report, exit=$($p.ExitCode)" }
+    } else { Log "hidpi step +${step}: no report, exit=$($p.ExitCode)" }
 }
 Set-Override $original | Out-Null
 Start-Sleep -Seconds 2

@@ -80,7 +80,7 @@ jobs:
           bash scripts/macos-hidpi.sh target/release/workbench-desktop-trial evidence-interaction/hidpi
       - name: Prepare VoiceOver
         continue-on-error: true
-        run: npx --yes @guidepup/setup@0.29.3 --ci
+        run: npx --yes @guidepup/setup@0.29.3 setup --ci --macos-record
       - name: VoiceOver path
         continue-on-error: true
         run: |
