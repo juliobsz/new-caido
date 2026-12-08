@@ -90,4 +90,8 @@ jobs:
           node "$work/macos-voiceover.mjs" target/release/workbench-desktop-trial evidence-interaction/voiceover
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: m01-interaction-macos, path: trial/m0-desktop/evidence-interaction }
+        with:
+          name: m01-interaction-macos
+          path: |
+            trial/m0-desktop/evidence-interaction
+            trial/m0-desktop/recordings

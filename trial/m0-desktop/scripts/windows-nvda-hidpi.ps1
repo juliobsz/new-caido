@@ -50,6 +50,12 @@ function Shot([string]$path) {
 }
 
 # ---- HiDPI -------------------------------------------------------------------
+# Windows caps the scale choices by resolution (1024x768 allows only 125%),
+# so raise the virtual display first where the platform cmdlet exists.
+if (Get-Command Set-DisplayResolution -ErrorAction SilentlyContinue) {
+    try { Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Stop; Start-Sleep -Seconds 3; Log 'resolution set to 1920x1080' }
+    catch { Log "Set-DisplayResolution failed: $($_.Exception.Message)" }
+} else { Log 'Set-DisplayResolution is not available on this image' }
 $original = Get-Override
 Log "display: override=$original system_dpi=$([Dpi]::GetDpiForSystem()) screen=$([Dpi]::GetSystemMetrics(0))x$([Dpi]::GetSystemMetrics(1))"
 foreach ($step in @(0, 2, 4)) {
@@ -79,7 +85,15 @@ if (-not $Nvda) {
 if ($Nvda -and (Test-Path $Nvda)) {
     Log "nvda: $Nvda version $((Get-Item $Nvda).VersionInfo.ProductVersion)"
     $nvdaLog = Join-Path $Out 'nvda.log'
-    Start-Process -FilePath $Nvda -ArgumentList @('-m', "--log-file=$nvdaLog", '--log-level=12')
+    # Debug log with UIA and event categories, to see which API NVDA chose for
+    # the window and which events reached it.
+    $cfgDir = Join-Path $env:APPDATA 'nvda'
+    New-Item -ItemType Directory -Force $cfgDir | Out-Null
+    Set-Content -Encoding ascii -Path (Join-Path $cfgDir 'nvda.ini') -Value @(
+        '[general]', 'loggingLevel = DEBUG', 'showWelcomeDialogAtStartup = False',
+        '[update]', 'autoCheck = False', 'askedAllowUsageStats = True',
+        '[debugLog]', 'UIA = True', 'events = True', 'MSAA = True', 'timeSinceInput = True')
+    Start-Process -FilePath $Nvda -ArgumentList @('-m', "--log-file=$nvdaLog", '--log-level=10')
     Start-Sleep -Seconds 12
     Log "nvda running: $([bool](Get-Process nvda -ErrorAction SilentlyContinue))"
     & "$here\windows-keyboard-uia-smoke.ps1" -Exe $Exe -Out (Join-Path $Out 'nvda-run') | Out-Null

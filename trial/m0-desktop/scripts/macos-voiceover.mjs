@@ -60,8 +60,10 @@ try {
   result.item_text_log = await voiceOver.itemTextLog().catch(() => []);
   log(`spoken phrases: ${result.spoken_phrase_log.length}`);
 } catch (e) {
-  log(`error: ${e.stack || e}`);
-  result.error = String(e);
+  const chain = [];
+  for (let c = e; c; c = c.cause) chain.push(c.stack || String(c));
+  log(`error: ${chain.join(" | caused by: ")}`);
+  result.error = chain;
 } finally {
   try { await voiceOver.stop(); } catch {}
   if (app) app.kill();
