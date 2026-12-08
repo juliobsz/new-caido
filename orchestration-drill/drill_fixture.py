@@ -43,3 +43,21 @@ def compute_digest(entries: Iterable[tuple[str, int]]) -> str:
     totals = aggregate_totals(entries)
     payload = "".join(f"{key}={value}\n" for key, value in totals.items())
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def rank_totals(
+    entries: Iterable[tuple[str, int]],
+    limit: int | None = None,
+) -> list[tuple[str, int]]:
+    """Return aggregated (key, total) pairs ranked by descending total.
+
+    Ties are broken alphabetically by normalized key. When limit is provided,
+    returns at most that many top entries; raises ValueError if limit is negative.
+    """
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be non-negative")
+    totals = aggregate_totals(entries)
+    ranked = sorted(totals.items(), key=lambda item: (-item[1], item[0]))
+    if limit is None:
+        return ranked
+    return select_window(ranked, 0, limit)
