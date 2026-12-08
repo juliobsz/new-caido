@@ -1,0 +1,24 @@
+name: Orchestration Drill Check
+
+on:
+  pull_request:
+    branches:
+      - orchestration-drill/base
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: read
+
+jobs:
+  drill-fixture:
+    name: Drill fixture tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+      - name: Run deterministic drill fixture suite
+        run: python3 -m unittest discover -s orchestration-drill -p "test_*.py" -v
