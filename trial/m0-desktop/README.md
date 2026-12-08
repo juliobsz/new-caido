@@ -36,6 +36,8 @@ The fixture directory defaults to the system temp directory. Generation runs bef
 
 On Windows, `scripts/windows-keyboard-uia-smoke.ps1` drives the window with real keystrokes only and reads the result through UI Automation, the interface Narrator uses.
 
+The [interaction workflow](../../.github/workflows/m0-desktop-interaction.yml) runs Orca, NVDA, Narrator and VoiceOver against the window on disposable runners, along with display-scaling checks. Its scripts change system scale and accessibility settings, so run them only on a disposable session.
+
 ## Keys
 
 | Key | Action |

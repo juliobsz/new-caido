@@ -1,0 +1,30 @@
+﻿{
+    "window_name":  "HTTP inspection workbench — M0.1 trial",
+    "focus_at_start":  "ControlType.List | Exchange history",
+    "focus_after_ctrl_l":  "ControlType.Edit | History filter",
+    "filter_value":  "filter element not found",
+    "filter_error_exposed":  "",
+    "focus_after_tab":  "ControlType.List | Exchange history",
+    "selected_items_after_arrows":  null,
+    "focus_after_arrows":  "ControlType.Button | Done",
+    "focus_after_ctrl_2":  "ControlType.Button | Done",
+    "focus_after_shift_down":  "ControlType.Button | Done",
+    "clipboard_after_ctrl_c":  "sentinel",
+    "clipboard_parse_error":  "Exception calling \"ToByte\" with \"2\" argument(s): \"Could not find any recognizable digits.\"",
+    "clipboard_bytes":  0,
+    "body_state_after_ctrl_t":  "",
+    "focus_after_shift_tab":  "ControlType.Button | Done",
+    "uia_focus_changed_events":  [
+                                     "ControlType.Edit | History filter",
+                                     "ControlType.List | Exchange history",
+                                     "ControlType.ListItem | Exchange 1, PATCH internal.example.invalid/api/v1/carts/76448, status 404 Not Found, 2902 bytes",
+                                     "ControlType.ListItem | Exchange 3, PATCH api.fixture.test/api/v2/users/57937, status 404 Not Found, 2109 bytes",
+                                     "ControlType.ListItem | Exchange 15, POST static.fixture.test/api/v4/carts/71474, status 404 Not Found, 3806 bytes"
+                                 ],
+    "uia_focus_changed_event_count":  5,
+    "uia_focus_changed_events_other_processes":  0,
+    "uia_node_count":  0,
+    "uia_named_sample":  [
+
+                         ]
+}

@@ -1,0 +1,28 @@
+Persistent screen id: DB32F47A-7705-4CEB-965F-EAF56E961A80
+Contextual screen id: 1
+Serial screen id: s305419896
+Type: 31 inch external screen
+Resolution: 1024x768
+Hertz: 60
+Color Depth: 7
+Scaling: off
+Origin: (0,0) - main display
+Rotation: 0
+Enabled: true
+Resolutions for rotation 0:
+  mode 0: res:800x600 hz:60 color_depth:7
+  mode 1: res:960x540 hz:60 color_depth:7
+  mode 2: res:1024x576 hz:60 color_depth:7
+  mode 3: res:1024x768 hz:60 color_depth:7 <-- current mode
+  mode 4: res:1280x720 hz:60 color_depth:7
+  mode 5: res:1280x960 hz:60 color_depth:7
+  mode 6: res:1344x756 hz:60 color_depth:7
+  mode 7: res:1344x1008 hz:60 color_depth:7
+  mode 8: res:1600x900 hz:60 color_depth:7
+  mode 9: res:1600x1200 hz:60 color_depth:7
+  mode 10: res:1920x1080 hz:60 color_depth:7
+  mode 11: res:640x480 hz:60 color_depth:7
+
+Execute the command below to set your screens to the current arrangement. If screen ids are switching, please run `displayplacer --help` for info on using contextual or serial ids instead of persistent ids.
+
+displayplacer "id:DB32F47A-7705-4CEB-965F-EAF56E961A80 res:1024x768 hz:60 color_depth:7 enabled:true scaling:off origin:(0,0) degree:0"

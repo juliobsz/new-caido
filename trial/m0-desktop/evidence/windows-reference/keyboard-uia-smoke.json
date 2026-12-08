@@ -17,6 +17,19 @@
     "clipboard_bytes":  32,
     "body_state_after_ctrl_t":  "Decoded as UTF-8 (preview of first 3.7 KiB of 3806 bytes). 0 decode errors. NUL shown as ␀, invalid sequences as �; source bytes unchanged.",
     "focus_after_shift_tab":  "ControlType.ListItem | Exchange 15, POST static.fixture.test/api/v4/carts/71474, status 404 Not Found, 3806 bytes",
+    "uia_focus_changed_events":  [
+                                     "ControlType.Edit | History filter",
+                                     "ControlType.List | Exchange history",
+                                     "ControlType.ListItem | Exchange 1, PATCH internal.example.invalid/api/v1/carts/76448, status 404 Not Found, 2902 bytes",
+                                     "ControlType.ListItem | Exchange 3, PATCH api.fixture.test/api/v2/users/57937, status 404 Not Found, 2109 bytes",
+                                     "ControlType.ListItem | Exchange 15, POST static.fixture.test/api/v4/carts/71474, status 404 Not Found, 3806 bytes",
+                                     "ControlType.ListItem | 00000000  7b 22 72 6f 77 22 3a 31  35 2c 22 69 22 3a 30 2c  |{\"row\":15,\"i\":0,|",
+                                     "ControlType.ListItem | 00000010  22 76 22 3a 22 64 63 36  30 37 36 63 63 32 31 30  |\"v\":\"dc6076cc210|",
+                                     "ControlType.ListItem | {\"row\":15,\"i\":0,\"v\":\"dc6076cc210c0dcc\"}",
+                                     "ControlType.ListItem | Exchange 15, POST static.fixture.test/api/v4/carts/71474, status 404 Not Found, 3806 bytes"
+                                 ],
+    "uia_focus_changed_event_count":  9,
+    "uia_focus_changed_events_other_processes":  0,
     "uia_node_count":  91,
     "uia_named_sample":  [
                              "ControlType.Pane | HTTP inspection workbench (M0.1 desktop trial)",

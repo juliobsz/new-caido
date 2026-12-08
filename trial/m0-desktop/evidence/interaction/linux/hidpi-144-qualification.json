@@ -1,0 +1,57 @@
+{
+  "notes": {
+    "append_rate_per_s": "100",
+    "appended_rows": "3820",
+    "arch": "x86_64",
+    "build_profile": "release",
+    "display_scale_factor": "1.5",
+    "filters_applied": "3",
+    "final_total_rows": "103820",
+    "fixture_prepare": "reused bodies in 0.0 ms at /tmp/workbench-m01-fixture; indexed 100000 rows in 1.1 ms",
+    "fixture_version": "1",
+    "gpu": "llvmpipe (LLVM 20.1.2, 256 bits) | driver llvmpipe Mesa 25.2.8-0ubuntu0.24.04.5 (LLVM 20.1.2) | software_emulated=true",
+    "initial_rows": "100000",
+    "logical_cpus": "2",
+    "machine": "unset",
+    "os": "linux",
+    "reads_cancelled_by_newer_selection": "0",
+    "reads_skipped_after_cancel": "0",
+    "revision": "unset",
+    "run_duration_s": "40",
+    "seed": "0x4d302e3154524941",
+    "selections": "36",
+    "stale_results_discarded": "0",
+    "window_size_logical": "1278.6666x703.3333"
+  },
+  "checks": {
+    "body_store_prefix_matches_generator": {"pass": true, "detail": "first 32 bytes of the 16 MiB body read from disk"},
+    "clipboard_hex_round_trip": {"pass": true, "detail": "copied rows 0-1 of the 16 MiB body (16 NUL, 8 0xFF, 8 random bytes); clipboard text Some(\"00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ff ff ff ff ff ff ff ff 2a 82 68 2f f8 c6 7d 69\")"},
+    "history_never_loads_all_rows": {"pass": true, "detail": "max resident summaries 896; 2688 summaries materialized in total over the run"},
+    "queued_bytes_drain_at_idle": {"pass": true, "detail": "0 queued read bytes after the idle period"},
+    "resize_restore_applied": {"pass": true, "detail": "requested 1278.6666x703.3333, window reports 1278.6666x703.3333"},
+    "resize_shrink_applied": {"pass": true, "detail": "requested 900x600, window reports 900x600"},
+    "selection_does_not_retain_bodies": {"pass": true, "detail": "max body bytes held by the detail view at any time 262144 (window cap 262144); 8 large-body selections"}
+  },
+  "timings_ms": {
+    "cold_start_to_first_render": {"count": 1, "p50": 121.431, "p95": 121.431, "p99": 121.431, "max": 121.431},
+    "filter_submit_to_first_page_render": {"count": 4, "p50": 11.434, "p95": 14.873, "p99": 14.873, "max": 14.873},
+    "frame_build_cpu": {"count": 1175, "p50": 2.229, "p95": 2.895, "p99": 4.509, "max": 36.068},
+    "render_fn_cpu": {"count": 1176, "p50": 0.105, "p95": 0.124, "p99": 0.146, "max": 0.217},
+    "scroll_frame_build_cpu": {"count": 629, "p50": 2.259, "p95": 2.562, "p99": 3.525, "max": 5.833},
+    "scroll_frame_interval": {"count": 629, "p50": 31.998, "p95": 32.039, "p99": 37.797, "max": 48.795},
+    "select_to_body_window_render": {"count": 35, "p50": 9.998, "p95": 32.814, "p99": 96.301, "max": 96.301},
+    "select_to_body_window_render_large": {"count": 8, "p50": 11.615, "p95": 96.301, "p99": 96.301, "max": 96.301},
+    "select_to_headers_render": {"count": 35, "p50": 9.799, "p95": 15.300, "p99": 15.357, "max": 15.357}
+  },
+  "resources": [
+    {"t_s": 0.0, "phase": "active", "rss_bytes": 182718464, "queued_bytes": 0, "resident_summaries": 128, "total_rows": 100150, "detail_bytes": 0},
+    {"t_s": 5.0, "phase": "active", "rss_bytes": 196820992, "queued_bytes": 0, "resident_summaries": 640, "total_rows": 100610, "detail_bytes": 2048},
+    {"t_s": 10.1, "phase": "active", "rss_bytes": 197414912, "queued_bytes": 0, "resident_summaries": 256, "total_rows": 101070, "detail_bytes": 0},
+    {"t_s": 15.1, "phase": "active", "rss_bytes": 197419008, "queued_bytes": 0, "resident_summaries": 512, "total_rows": 101540, "detail_bytes": 831},
+    {"t_s": 20.1, "phase": "active", "rss_bytes": 210313216, "queued_bytes": 0, "resident_summaries": 128, "total_rows": 102010, "detail_bytes": 2492},
+    {"t_s": 25.1, "phase": "active", "rss_bytes": 210632704, "queued_bytes": 0, "resident_summaries": 512, "total_rows": 102470, "detail_bytes": 2492},
+    {"t_s": 30.1, "phase": "active", "rss_bytes": 211791872, "queued_bytes": 0, "resident_summaries": 640, "total_rows": 102920, "detail_bytes": 731},
+    {"t_s": 35.2, "phase": "active", "rss_bytes": 211804160, "queued_bytes": 0, "resident_summaries": 256, "total_rows": 103380, "detail_bytes": 2425},
+    {"t_s": 55.1, "phase": "idle_after_run", "rss_bytes": 211808256, "queued_bytes": 0, "resident_summaries": 128, "total_rows": 103820, "detail_bytes": 0}
+  ]
+}

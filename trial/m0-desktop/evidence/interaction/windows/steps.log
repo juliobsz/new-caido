@@ -1,0 +1,17 @@
+[23:30:48] resolution set to 1920x1080
+[23:30:48] display: override=0 system_dpi=96 screen=1920x1080
+[23:30:51] hidpi step +0 applied=True override_now=0 system_dpi=96
+[23:31:05] hidpi step +0 screenshot 1920 x 1080
+[23:31:49] hidpi step +0: scale_factor=1 window_logical=1400x900 exit=
+[23:31:52] hidpi step +2 applied=True override_now=0 system_dpi=96
+[23:32:06] hidpi step +2 screenshot 1920 x 1080
+[23:32:49] hidpi step +2: scale_factor=1.5 window_logical=1280x672 exit=
+[23:32:52] hidpi step +4 applied=True override_now=0 system_dpi=96
+[23:33:06] hidpi step +4 screenshot 1920 x 1080
+[23:33:49] hidpi step +4: scale_factor=1.75 window_logical=1097.1428x569.1429 exit=
+[23:33:51] restored override=0 system_dpi=96
+[23:33:51] nvda: C:\Program Files\NVDA\nvda.exe version 2026.3
+[23:34:04] nvda running: True
+[23:34:21] nvda speech lines: 40; naming the app: 12
+[23:34:30] narrator started: True
+[23:34:42] narrator: keyboard path completed while Narrator ran; Narrator exposes no speech transcript

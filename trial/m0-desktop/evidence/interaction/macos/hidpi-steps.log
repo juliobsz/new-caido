@@ -1,0 +1,6 @@
+[23:42:13] displayplacer modes: 12; scaled modes: 0
+[23:42:29] scale-default: screenshot  pixelWidth: 1024  pixelHeight: 768 
+[23:43:13] scale-default: exit 0
+    "display_scale_factor": "1",
+    "window_size_logical": "1024x681"
+[23:43:13] blocker: no scaled (HiDPI) display mode available on this display (screen id 'DB32F47A-7705-4CEB-965F-EAF56E961A80')
