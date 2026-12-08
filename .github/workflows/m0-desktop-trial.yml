@@ -7,11 +7,17 @@ name: M0.1 desktop trial
 on:
   push:
     branches: [mvp/m0-1-desktop-trial]
+    # The 600 s run repeats only when measured code changes.
+    paths:
+      - trial/m0-desktop/src/**
+      - trial/m0-desktop/Cargo.*
+  # Build and headless tests for every PR revision, including evidence-only
+  # commits. The long qualification runs only on code changes (push above).
+  pull_request:
+    branches: [main]
     paths:
       - trial/m0-desktop/**
-      - "!trial/m0-desktop/evidence/**"
-      - "!trial/m0-desktop/*.md"
-      - .github/workflows/m0-desktop-trial.yml
+      - .github/workflows/m0-desktop-*.yml
   workflow_dispatch:
     inputs:
       seconds:
@@ -32,6 +38,8 @@ jobs:
     timeout-minutes: 75
     env:
       SECONDS_TO_RUN: ${{ inputs.seconds || '600' }}
+      # On pull_request: a 30 s launch smoke in the real window instead of the 600 s run.
+      QUICK: ${{ github.event_name == 'pull_request' }}
       CARGO_TERM_COLOR: never
     defaults:
       run:
@@ -95,6 +103,7 @@ jobs:
           M01_MACHINE: hosted runner ${{ matrix.os }}
         run: |
           set +e
+          [ "$QUICK" = true ] && SECONDS_TO_RUN=30
           exe=./target/release/workbench-desktop-trial
           if [ "$RUNNER_OS" = Linux ]; then
             xvfb-run -a -s "-screen 0 1920x1080x24" "$exe" --qualify "$SECONDS_TO_RUN" --out evidence > evidence/run.log 2>&1
@@ -116,6 +125,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: m01-evidence-${{ matrix.os }}
+          name: m01-evidence-${{ matrix.os }}-${{ github.event_name }}
           path: trial/m0-desktop/evidence
           if-no-files-found: warn

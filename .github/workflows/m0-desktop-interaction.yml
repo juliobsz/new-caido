@@ -1,0 +1,93 @@
+# M0.1 interaction evidence on disposable hosted runners: real screen readers
+# (Orca, NVDA, Narrator, VoiceOver), OS-level keystrokes into the real window,
+# and display scaling. Runner sessions are discarded afterwards, so scale and
+# accessibility settings changed here never reach a developer's desktop.
+name: M0.1 interaction evidence
+
+on:
+  push:
+    branches: [mvp/m0-1-desktop-trial]
+    paths:
+      - trial/m0-desktop/src/**
+      - trial/m0-desktop/Cargo.*
+      - trial/m0-desktop/scripts/**
+      - .github/workflows/m0-desktop-interaction.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  linux:
+    name: Linux Orca and Xft.dpi scaling
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults: { run: { shell: bash, working-directory: trial/m0-desktop } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build, X11, Orca and capture tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers fonts-dejavu-core \
+            xvfb openbox xdotool xclip imagemagick x11-utils x11-xserver-utils \
+            orca at-spi2-core dbus-x11 dconf-service dconf-gsettings-backend gsettings-desktop-schemas \
+            speech-dispatcher
+      - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+      - run: cargo build --release --locked
+      - name: Interaction evidence
+        run: bash scripts/linux-orca-hidpi.sh target/release/workbench-desktop-trial evidence-interaction
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: m01-interaction-linux, path: trial/m0-desktop/evidence-interaction }
+
+  windows:
+    name: Windows NVDA, Narrator and display scale
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults: { run: { shell: bash, working-directory: trial/m0-desktop } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NVDA
+        shell: powershell
+        run: choco install nvda -y --no-progress
+      - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+      - run: cargo build --release --locked
+      - name: Interaction evidence
+        shell: powershell
+        run: ./scripts/windows-nvda-hidpi.ps1 -Exe target/release/workbench-desktop-trial.exe -Out evidence-interaction
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: m01-interaction-windows, path: trial/m0-desktop/evidence-interaction }
+
+  macos:
+    name: macOS VoiceOver and display modes
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults: { run: { shell: bash, working-directory: trial/m0-desktop } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+      - run: cargo build --release --locked
+      - name: Display modes and scaling
+        continue-on-error: true
+        run: |
+          brew install jakehilborn/jakehilborn/displayplacer
+          bash scripts/macos-hidpi.sh target/release/workbench-desktop-trial evidence-interaction/hidpi
+      - name: Prepare VoiceOver
+        continue-on-error: true
+        run: npx --yes @guidepup/setup@0.29.3 --ci
+      - name: VoiceOver path
+        continue-on-error: true
+        run: |
+          work=$(mktemp -d)
+          cp scripts/macos-voiceover.mjs "$work/"
+          (cd "$work" && npm init -y >/dev/null && npm install --no-audit --no-fund @guidepup/guidepup@0.40.0)
+          node "$work/macos-voiceover.mjs" target/release/workbench-desktop-trial evidence-interaction/voiceover
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: m01-interaction-macos, path: trial/m0-desktop/evidence-interaction }

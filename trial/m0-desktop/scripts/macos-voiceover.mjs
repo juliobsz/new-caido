@@ -1,0 +1,69 @@
+// VoiceOver evidence for the M0.1 trial window on a disposable macOS session.
+//
+// Starts VoiceOver through Guidepup, launches the trial window, drives the
+// history-to-detail path with keystrokes sent through System Events, and
+// writes VoiceOver's own spoken-phrase log.
+//
+// Usage: node macos-voiceover.mjs <exe> <out-dir>
+// Requires @guidepup/guidepup and a session prepared by `@guidepup/setup --ci`.
+import { voiceOver } from "@guidepup/guidepup";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync, appendFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const exe = resolve(process.argv[2]);
+const out = resolve(process.argv[3]);
+mkdirSync(out, { recursive: true });
+const steps = [];
+const log = (m) => {
+  const line = `[${new Date().toISOString().slice(11, 19)}] ${m}`;
+  console.log(line);
+  steps.push(line);
+  appendFileSync(join(out, "steps.log"), line + "\n");
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const osa = (script) => execFileSync("osascript", ["-e", script], { encoding: "utf8" }).trim();
+
+const result = { phrases_after: {} };
+let app;
+try {
+  await voiceOver.start();
+  log("voiceover started");
+  app = spawn(exe, [], { stdio: ["ignore", "pipe", "pipe"] });
+  await sleep(6000);
+  try {
+    osa(`tell application "System Events" to set frontmost of (first process whose unix id is ${app.pid}) to true`);
+    log("app frontmost");
+  } catch (e) {
+    log(`frontmost failed: ${e.message.split("\n")[0]}`);
+  }
+  await sleep(2000);
+  const mark = async (label) => {
+    await sleep(1500);
+    const last = await voiceOver.lastSpokenPhrase().catch((e) => `error: ${e.message}`);
+    result.phrases_after[label] = last;
+    log(`${label} -> ${JSON.stringify(last)}`);
+  };
+  await mark("start");
+  await voiceOver.press("Control+l"); await mark("ctrl+l");
+  await voiceOver.type("status:404"); await voiceOver.press("Enter"); await mark("filter enter");
+  await voiceOver.press("Tab"); await mark("tab");
+  for (const n of [1, 2, 3]) { await voiceOver.press("Down"); await mark(`down ${n}`); }
+  await voiceOver.press("Control+Digit2"); await mark("ctrl+2");
+  await voiceOver.press("Shift+Down"); await mark("shift+down");
+  await voiceOver.press("Control+c"); await mark("ctrl+c");
+  result.clipboard = execFileSync("pbpaste", { encoding: "utf8" }).slice(0, 200);
+  log(`clipboard: ${result.clipboard}`);
+  await voiceOver.press("Control+t"); await mark("ctrl+t");
+  await voiceOver.press("Shift+Tab"); await mark("shift+tab");
+  result.spoken_phrase_log = await voiceOver.spokenPhraseLog();
+  result.item_text_log = await voiceOver.itemTextLog().catch(() => []);
+  log(`spoken phrases: ${result.spoken_phrase_log.length}`);
+} catch (e) {
+  log(`error: ${e.stack || e}`);
+  result.error = String(e);
+} finally {
+  try { await voiceOver.stop(); } catch {}
+  if (app) app.kill();
+  writeFileSync(join(out, "voiceover.json"), JSON.stringify(result, null, 2));
+}
