@@ -17,8 +17,15 @@ jobs:
   drill-fixture:
     name: Drill fixture tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout PR head
         uses: actions/checkout@v4
       - name: Run deterministic drill fixture suite
         run: python3 -m unittest discover -s orchestration-drill -p "test_*.py" -v
+      - name: "Bounded pending-CI window for PR #2 synchronize drill"
+        if: github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 2
+        timeout-minutes: 5
+        run: |
+          echo "Holding PR #2 synchronize check pending for 240s to exercise coordinator restart during pending CI."
+          sleep 240

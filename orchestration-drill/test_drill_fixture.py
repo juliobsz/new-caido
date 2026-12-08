@@ -17,6 +17,21 @@ class DrillFixtureTests(unittest.TestCase):
         ]
         self.assertEqual(aggregate_totals(entries), {"alpha": 7, "beta": 7})
 
+    def test_aggregate_totals_and_digest_accumulate_three_normalized_duplicates(self) -> None:
+        first = [
+            (" gamma", 2),
+            ("gamma ", 3),
+            ("  gamma  ", 4),
+        ]
+        reordered = [
+            ("  gamma  ", 4),
+            (" gamma", 2),
+            ("gamma ", 3),
+        ]
+        self.assertEqual(aggregate_totals(first), {"gamma": 9})
+        self.assertEqual(aggregate_totals(reordered), {"gamma": 9})
+        self.assertEqual(compute_digest(first), compute_digest(reordered))
+
     def test_aggregate_totals_rejects_empty_key(self) -> None:
         with self.assertRaises(ValueError):
             aggregate_totals([("   ", 1)])
