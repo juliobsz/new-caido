@@ -1,0 +1,7 @@
+runner_os=macOS macos15 20261130.0572.1
+arch=ARM64
+Apple M1 (Virtual)
+3
+7516192768
+-rwxr-xr-x  1 runner  staff  13459160 Dec  8 21:26 target/release/workbench-desktop-trial
+-rw-r--r--  1 runner  staff       653 Dec  8 21:26 target/release/workbench-desktop-trial.d
