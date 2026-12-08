@@ -86,7 +86,7 @@ jobs:
         run: |
           work=$(mktemp -d)
           cp scripts/macos-voiceover.mjs "$work/"
-          (cd "$work" && npm init -y >/dev/null && npm install --no-audit --no-fund @guidepup/guidepup@0.40.0)
+          (cd "$work" && npm init -y >/dev/null && npm install --no-audit --no-fund @guidepup/guidepup@0.40.0             && npx --yes @guidepup/setup@0.29.3 install voiceover)
           node "$work/macos-voiceover.mjs" target/release/workbench-desktop-trial evidence-interaction/voiceover
       - uses: actions/upload-artifact@v4
         if: always()
