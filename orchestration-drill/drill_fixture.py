@@ -22,7 +22,7 @@ def aggregate_totals(entries: Iterable[tuple[str, int]]) -> dict[str, int]:
         cleaned = raw_key.strip()
         if not cleaned:
             raise ValueError("entry key must be non-empty")
-        totals[cleaned] = amount
+        totals[cleaned] = totals.get(cleaned, 0) + amount
     return dict(sorted(totals.items()))
 
 
