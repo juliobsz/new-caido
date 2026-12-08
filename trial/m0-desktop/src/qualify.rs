@@ -283,7 +283,8 @@ impl Qualifier {
 
         // Resize: shrink, verify, restore, verify. Platform resizes apply
         // asynchronously, so each check waits for later frames.
-        let original = bounds.size;
+        // `resize` sets the content size; outer bounds include a title bar on macOS.
+        let original = window.viewport_size();
         let shrunk = size(px(900.), px(600.));
         window.resize(shrunk);
         let resize = cx.spawn_in(window, async move |this, cx| {
@@ -295,7 +296,7 @@ impl Qualifier {
                 .timer(Duration::from_millis(700))
                 .await;
             let _ = this.update_in(cx, |wb, window, cx| {
-                let now = window.bounds().size;
+                let now = window.viewport_size();
                 wb.metrics.check(
                     "resize_shrink_applied",
                     close(now, shrunk),
@@ -312,7 +313,7 @@ impl Qualifier {
                 .timer(Duration::from_millis(700))
                 .await;
             let _ = this.update_in(cx, |wb, window, cx| {
-                let now = window.bounds().size;
+                let now = window.viewport_size();
                 wb.metrics.check(
                     "resize_restore_applied",
                     close(now, original),

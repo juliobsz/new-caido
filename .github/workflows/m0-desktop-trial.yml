@@ -9,6 +9,8 @@ on:
     branches: [mvp/m0-1-desktop-trial]
     paths:
       - trial/m0-desktop/**
+      - "!trial/m0-desktop/evidence/**"
+      - "!trial/m0-desktop/*.md"
       - .github/workflows/m0-desktop-trial.yml
   workflow_dispatch:
     inputs:

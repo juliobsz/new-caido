@@ -167,6 +167,8 @@ pub struct Workbench {
     pub qualifier: Option<Qualifier>,
     pub last_select_ms: Option<f64>,
     pub max_detail_bytes: usize,
+    rss_display: u64,
+    rss_read_at: Option<Instant>,
     frame_builds: Rc<std::cell::RefCell<Vec<Duration>>>,
 }
 
@@ -228,6 +230,8 @@ impl Workbench {
             qualifier: None,
             last_select_ms: None,
             max_detail_bytes: 0,
+            rss_display: 0,
+            rss_read_at: None,
             frame_builds: Rc::default(),
         };
         if let Some(q) = qualifier {
@@ -238,6 +242,15 @@ impl Workbench {
     }
 
     fn append_tick(&mut self, cx: &mut Context<Self>) {
+        // Reading process memory is costly on some platforms (Linux parses
+        // /proc/self/smaps), so the status line uses a value refreshed once per second.
+        if self
+            .rss_read_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            self.rss_read_at = Some(Instant::now());
+            self.rss_display = metrics::rss_bytes();
+        }
         if !self.appending {
             return;
         }
@@ -947,7 +960,7 @@ impl Render for Workbench {
             },
             self.appended,
             self.history.resident(),
-            human_size(metrics::rss_bytes()),
+            human_size(self.rss_display),
             self.last_select_ms
                 .map_or("—".into(), |ms| format!("{ms:.1} ms"))
         );
