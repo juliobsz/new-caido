@@ -24,7 +24,29 @@ const log = (m) => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const osa = (script) => execFileSync("osascript", ["-e", script], { encoding: "utf8" }).trim();
 
-const result = { phrases_after: {} };
+const result = { phrases_after: {}, ax_focus_after: {} };
+
+// The element the macOS accessibility API reports as focused in the app,
+// independent of where the VoiceOver cursor is.
+const axFocus = (pid) => {
+  const script = `
+tell application "System Events"
+  set p to first process whose unix id is ${pid}
+  try
+    set f to value of attribute "AXFocusedUIElement" of p
+  on error e
+    return "no focused element: " & e
+  end try
+  set out to ""
+  repeat with a in {"AXRole", "AXRoleDescription", "AXTitle", "AXDescription", "AXValue", "AXSelected"}
+    try
+      set out to out & a & "=" & (value of attribute a of f as text) & "; "
+    end try
+  end repeat
+  return out
+end tell`;
+  try { return osa(script); } catch (e) { return `error: ${e.message.split("\n")[0]}`; }
+};
 let app;
 try {
   await voiceOver.start();
@@ -42,7 +64,9 @@ try {
     await sleep(1500);
     const last = await voiceOver.lastSpokenPhrase().catch((e) => `error: ${e.message}`);
     result.phrases_after[label] = last;
-    log(`${label} -> ${JSON.stringify(last)}`);
+    const ax = app ? axFocus(app.pid) : "no app";
+    result.ax_focus_after[label] = ax;
+    log(`${label} -> ${JSON.stringify(last)} | AX focus: ${ax.slice(0, 200)}`);
   };
   await mark("start");
   await voiceOver.press("Control+l"); await mark("ctrl+l");

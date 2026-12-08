@@ -24,6 +24,31 @@ public static class Win32Focus {
 '@
 
 New-Item -ItemType Directory -Force $Out | Out-Null
+if (-not ([System.Management.Automation.PSTypeName]'FocusRecorder').Type) {
+Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase -TypeDefinition @"
+using System.Collections.Generic;
+using System.Windows.Automation;
+public static class FocusRecorder {
+public static readonly List<string> Events = new List<string>();
+public static int OtherProcesses;
+public static int Pid;
+static AutomationFocusChangedEventHandler handler;
+public static void Start(int pid) {
+    Pid = pid;
+    handler = (s, e) => {
+        try {
+            var el = s as AutomationElement;
+            if (el == null) return;
+            if (el.Current.ProcessId != Pid) { lock (Events) OtherProcesses++; return; }
+            lock (Events) Events.Add(el.Current.ControlType.ProgrammaticName + " | " + el.Current.Name);
+        } catch { }
+    };
+    Automation.AddAutomationFocusChangedEventHandler(handler);
+}
+public static void Stop() { Automation.RemoveAutomationFocusChangedEventHandler(handler); }
+}
+"@
+}
 $results = [ordered]@{}
 $proc = Start-Process -FilePath $Exe -PassThru
 try {
@@ -60,29 +85,7 @@ try {
 
     # Record UI Automation focus-changed events, the push notifications screen
     # readers such as NVDA and Narrator follow (as opposed to polling focus).
-    Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase -TypeDefinition @"
-using System.Collections.Generic;
-using System.Windows.Automation;
-public static class FocusRecorder {
-    public static readonly List<string> Events = new List<string>();
-    public static int OtherProcesses;
-    public static int Pid;
-    static AutomationFocusChangedEventHandler handler;
-    public static void Start(int pid) {
-        Pid = pid;
-        handler = (s, e) => {
-            try {
-                var el = s as AutomationElement;
-                if (el == null) return;
-                if (el.Current.ProcessId != Pid) { lock (Events) OtherProcesses++; return; }
-                lock (Events) Events.Add(el.Current.ControlType.ProgrammaticName + " | " + el.Current.Name);
-            } catch { }
-        };
-        Automation.AddAutomationFocusChangedEventHandler(handler);
-    }
-    public static void Stop() { Automation.RemoveAutomationFocusChangedEventHandler(handler); }
-}
-"@
+    [FocusRecorder]::Events.Clear(); [FocusRecorder]::OtherProcesses = 0
     [FocusRecorder]::Start($proc.Id)
 
     $results.window_name = $root.Current.Name
@@ -127,7 +130,10 @@ public static class FocusRecorder {
     $clip = Get-Clipboard -Raw
     $results.clipboard_after_ctrl_c = $clip
     $parsed = @()
-    if ($clip) { $parsed = $clip.Trim() -split '\s+' | ForEach-Object { [Convert]::ToByte($_, 16) } }
+    if ($clip) {
+        try { $parsed = @($clip.Trim() -split '\s+' | ForEach-Object { [Convert]::ToByte($_, 16) }) }
+        catch { $parsed = @(); $results.clipboard_parse_error = $_.Exception.Message }
+    }
     $results.clipboard_bytes = $parsed.Count
 
     # Ctrl+T switches to decoded text; the status describes encoding and errors.

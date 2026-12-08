@@ -28,7 +28,7 @@ using System;
 using System.Runtime.InteropServices;
 public static class Dpi {
     [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint a, int p, IntPtr v, uint w);
-    [DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint a, uint p, ref int v, uint w);
+    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")] public static extern bool SpiGetInt(uint a, uint p, ref int v, uint w);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
     [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
@@ -37,7 +37,7 @@ public static class Dpi {
 # Per-monitor-v2 aware, so screenshots are in physical pixels.
 [Dpi]::SetThreadDpiAwarenessContext([IntPtr](-4)) | Out-Null
 
-function Get-Override { $v = 0; [Dpi]::SystemParametersInfo(0x009E, 0, [ref]$v, 0) | Out-Null; $v }
+function Get-Override { $v = 0; [Dpi]::SpiGetInt(0x009E, 0, [ref]$v, 0) | Out-Null; $v }
 function Set-Override([int]$rel) { [Dpi]::SystemParametersInfo(0x009F, $rel, [IntPtr]::Zero, 1) }
 function Shot([string]$path) {
     $w = [Dpi]::GetSystemMetrics(0); $h = [Dpi]::GetSystemMetrics(1)
