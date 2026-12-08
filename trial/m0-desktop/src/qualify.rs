@@ -364,6 +364,18 @@ impl Qualifier {
             .note("stale_results_discarded", wb.stale_discarded.to_string());
         wb.metrics
             .note("reads_skipped_after_cancel", wb.reads_skipped.to_string());
+        wb.metrics.note(
+            "reads_cancelled_by_newer_selection",
+            wb.cancelled_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .to_string(),
+        );
+        let idle_queued = wb.queued_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        wb.metrics.check(
+            "queued_bytes_drain_at_idle",
+            idle_queued == 0,
+            format!("{idle_queued} queued read bytes after the idle period"),
+        );
         wb.metrics
             .note("run_duration_s", q.duration.as_secs().to_string());
         let _ = std::fs::create_dir_all(&q.out);

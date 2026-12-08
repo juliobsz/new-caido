@@ -79,6 +79,30 @@ pub enum BodyView {
     Text,
 }
 
+/// Accounts for an in-flight body read. Dropping it without `finish` means the
+/// owning task was cancelled; the queued bytes are released either way.
+struct ReadTicket {
+    queued: Arc<AtomicU64>,
+    cancelled: Arc<AtomicU64>,
+    bytes: u64,
+    finished: bool,
+}
+
+impl ReadTicket {
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for ReadTicket {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(self.bytes, Ordering::Relaxed);
+        if !self.finished {
+            self.cancelled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct BodyWindowBytes {
     pub offset: u64,
     pub bytes: Rc<Vec<u8>>,
@@ -119,6 +143,8 @@ pub struct Workbench {
     generation: u64,
     current_generation: Arc<AtomicU64>,
     pub queued_bytes: Arc<AtomicU64>,
+    /// Reads whose task was dropped (superseded by a newer selection or window).
+    pub cancelled_reads: Arc<AtomicU64>,
     pub detail: DetailState,
     detail_task: Option<Task<()>>,
     window_task: Option<Task<()>>,
@@ -179,6 +205,7 @@ impl Workbench {
             generation: 0,
             current_generation: Arc::new(AtomicU64::new(0)),
             queued_bytes: Arc::new(AtomicU64::new(0)),
+            cancelled_reads: Arc::new(AtomicU64::new(0)),
             detail: DetailState::Empty,
             detail_task: None,
             window_task: None,
@@ -280,12 +307,11 @@ impl Workbench {
         });
         let store = self.store.clone();
         let current = self.current_generation.clone();
-        let queued = self.queued_bytes.clone();
-        let want = summary.response_len.min(BODY_WINDOW);
+        let ticket = self.read_ticket(summary.response_len.min(BODY_WINDOW));
+        let want = ticket.bytes;
         // Dropping the previous task cancels it; the generation check below also
         // skips a read that a background thread has not started yet.
         self.detail_task = Some(cx.spawn(async move |this, cx| {
-            queued.fetch_add(want, Ordering::Relaxed);
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -300,7 +326,7 @@ impl Workbench {
                     Some((read, preview))
                 })
                 .await;
-            queued.fetch_sub(want, Ordering::Relaxed);
+            ticket.finish();
             let _ = this.update(cx, |this, cx| {
                 let Some((read, preview)) = result else {
                     this.reads_skipped += 1;
@@ -327,6 +353,16 @@ impl Workbench {
             });
         }));
         cx.notify();
+    }
+
+    fn read_ticket(&self, bytes: u64) -> ReadTicket {
+        self.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
+        ReadTicket {
+            queued: self.queued_bytes.clone(),
+            cancelled: self.cancelled_reads.clone(),
+            bytes,
+            finished: false,
+        }
     }
 
     fn select_row(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -372,10 +408,9 @@ impl Workbench {
         let store = self.store.clone();
         let generation = self.generation;
         let current = self.current_generation.clone();
-        let queued = self.queued_bytes.clone();
-        let want = (summary.response_len - aligned).min(BODY_WINDOW);
+        let ticket = self.read_ticket((summary.response_len - aligned).min(BODY_WINDOW));
+        let want = ticket.bytes;
         self.window_task = Some(cx.spawn(async move |this, cx| {
-            queued.fetch_add(want, Ordering::Relaxed);
             let read = cx
                 .background_executor()
                 .spawn(async move {
@@ -383,7 +418,7 @@ impl Workbench {
                         .then(|| store.read(&summary, aligned, want))
                 })
                 .await;
-            queued.fetch_sub(want, Ordering::Relaxed);
+            ticket.finish();
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation || this.window_pending != Some(aligned) {
                     this.stale_discarded += 1;
@@ -1220,4 +1255,33 @@ pub fn top_row(handle: &UniformListScrollHandle) -> usize {
         return 0;
     }
     (-state.base_handle.offset().y.as_f32() / item_h).max(0.0) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReadTicket;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn read_ticket_releases_bytes_and_counts_cancellation() {
+        let queued = Arc::new(AtomicU64::new(0));
+        let cancelled = Arc::new(AtomicU64::new(0));
+        let ticket = |bytes| {
+            queued.fetch_add(bytes, Ordering::Relaxed);
+            ReadTicket {
+                queued: queued.clone(),
+                cancelled: cancelled.clone(),
+                bytes,
+                finished: false,
+            }
+        };
+        let a = ticket(100);
+        let b = ticket(50);
+        assert_eq!(queued.load(Ordering::Relaxed), 150);
+        a.finish();
+        drop(b); // task dropped before its read completed
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+        assert_eq!(cancelled.load(Ordering::Relaxed), 1);
+    }
 }
