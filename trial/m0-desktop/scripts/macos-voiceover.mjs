@@ -68,18 +68,33 @@ try {
     result.ax_focus_after[label] = ax;
     log(`${label} -> ${JSON.stringify(last)} | AX focus: ${ax.slice(0, 200)}`);
   };
-  await mark("start");
-  await voiceOver.press("Control+l"); await mark("ctrl+l");
-  await voiceOver.type("status:404"); await voiceOver.press("Enter"); await mark("filter enter");
-  await voiceOver.press("Tab"); await mark("tab");
-  for (const n of [1, 2, 3]) { await voiceOver.press("Down"); await mark(`down ${n}`); }
-  await voiceOver.press("Control+Digit2"); await mark("ctrl+2");
-  await voiceOver.press("Shift+Down"); await mark("shift+down");
-  await voiceOver.press("Control+c"); await mark("ctrl+c");
-  result.clipboard = execFileSync("pbpaste", { encoding: "utf8" }).slice(0, 200);
-  log(`clipboard: ${result.clipboard}`);
-  await voiceOver.press("Control+t"); await mark("ctrl+t");
-  await voiceOver.press("Shift+Tab"); await mark("shift+tab");
+  // Pass A runs as launched. Pass B runs after the window loses and regains
+  // key status, which makes GPUI report the view focus state to AccessKit.
+  const path = async (p) => {
+    await mark(`${p} start`);
+    await voiceOver.press("Control+l"); await mark(`${p} ctrl+l`);
+    await voiceOver.type("status:404"); await voiceOver.press("Enter"); await mark(`${p} filter enter`);
+    await voiceOver.press("Tab"); await mark(`${p} tab`);
+    for (const n of [1, 2, 3]) { await voiceOver.press("Down"); await mark(`${p} down ${n}`); }
+    await voiceOver.press("Control+Digit2"); await mark(`${p} ctrl+2`);
+    await voiceOver.press("Shift+Down"); await mark(`${p} shift+down`);
+    await voiceOver.press("Control+c"); await mark(`${p} ctrl+c`);
+    result[`${p}_clipboard`] = execFileSync("pbpaste", { encoding: "utf8" }).slice(0, 200);
+    log(`${p} clipboard: ${result[`${p}_clipboard`]}`);
+    await voiceOver.press("Control+t"); await mark(`${p} ctrl+t`);
+    await voiceOver.press("Shift+Tab"); await mark(`${p} shift+tab`);
+  };
+  await path("A");
+  try {
+    osa('tell application "Finder" to activate');
+    await sleep(2000);
+    osa(`tell application "System Events" to set frontmost of (first process whose unix id is ${app.pid}) to true`);
+    log("re-activated app window (Finder, then app)");
+  } catch (e) {
+    log(`re-activation failed: ${e.message.split("\n")[0]}`);
+  }
+  await sleep(2000);
+  await path("B");
   result.spoken_phrase_log = await voiceOver.spokenPhraseLog();
   result.item_text_log = await voiceOver.itemTextLog().catch(() => []);
   log(`spoken phrases: ${result.spoken_phrase_log.length}`);
