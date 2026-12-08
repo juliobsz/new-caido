@@ -1,9 +1,9 @@
-name: Orchestration Drill Check
+name: Orchestration Drill Manual Check
 
 on:
   pull_request:
     branches:
-      - orchestration-drill/base
+      - orchestration-drill/manual-base
     types:
       - opened
       - synchronize
@@ -13,12 +13,26 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   drill-fixture:
-    name: Drill fixture tests
+    name: Drill fixture tests (manual)
     runs-on: ubuntu-latest
+    timeout-minutes: 6
     steps:
       - name: Checkout PR head
         uses: actions/checkout@v4
+      - name: Bounded pending-CI window on ready_for_review
+        if: github.event.action == 'ready_for_review'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+        run: |
+          echo "Starting bounded 240s pending-CI window (event=${EVENT_NAME}, action=${EVENT_ACTION})."
+          sleep 240
+          echo "Bounded 240s pending-CI window complete."
       - name: Run deterministic drill fixture suite
         run: python3 -m unittest discover -s orchestration-drill -p "test_*.py" -v
