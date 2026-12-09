@@ -1,0 +1,19 @@
+# M4.2 live backup/restore qualification fixture (trial only, not a product crate).
+# Standalone: the empty [workspace] keeps it out of the product workspace and CI.
+[package]
+name = "m42-live-backup-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "m42-live-backup"
+path = "src/main.rs"
+
+[dependencies]
+workbench-core = { path = "../../crates/workbench-core" }
+# Same rusqlite/bundled SQLite build as workbench-core (Cargo.lock copied from main@a8b67ed).
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup"] }
+ring = "0.17.14"

@@ -1,0 +1,44 @@
+work dir: C:\Users\Julio\AppData\Local\Temp\m42-live-backup-6668
+[PASS] second writer on live source is refused (Busy): Project::open while writer holds the lock
+[PASS] S1 single-step backup completes under live writer: 113.5259 ms, 2315 pages
+[PASS] S1: snapshot length is an acknowledged commit boundary: committed_len=270391
+[PASS] S1: snapshot not older than last ack before backup start: committed_len=270391 >= floor=204554
+[PASS] S1: in-progress body captured as in_progress: Some("in_progress")
+[PASS] S1 writer kept committing during backup: acks 21 -> 34
+[PASS] S1b VACUUM INTO: refused on read-only reader, valid from read-write connection: read-only: Some("attempt to write a readonly database"); read-write: 147.1 ms, Ok(Some(450650))
+[PASS] S2 stepwise backup does not publish a partial copy: timed out: no completed copy after 2675 steps / 1449 restarts in 15000 ms (timed_out); dest absent, temp removed
+[PASS] S3 killed backup publishes nothing at the destination: child killed after 5 steps (exit code: 1); dest exists=false
+[PASS] S3 destination not openable as a project after kill: Err("C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\backups\\killed.wbproj does not exist.")
+[PASS] S3 live writer unaffected by killed backup reader: acks 3226 -> 3260
+[PASS] S3 retry: snapshot length is an acknowledged commit boundary: committed_len=36695204
+[PASS] S3 retry: snapshot not older than last ack before backup start: committed_len=36695204 >= floor=36691107
+[PASS] S3 retry: in-progress body captured as in_progress: Some("in_progress")
+[PASS] S3 retry after killed backup succeeds at the same destination: 260.59130000000005 ms
+[PASS] S4 abandoned backup leaves neither destination nor temp: Some("abandoned: caller abandoned after 3 steps (12691 of 12707 pages left)"); leftovers=[]
+[PASS] S4 retry after abandon succeeds: 273.04089999999997 ms
+[PASS] S5a existing project destination refused and byte-identical: Some("collision: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\collide\\existing.wbproj already exists"); reopen exchange_count=Ok(1)
+[PASS] S5b foreign file destination refused and unchanged: Some("collision: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\collide\\notes.txt already exists")
+[PASS] S5c stale -wal at destination refused and left untouched: Some("collision: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\collide\\stale-wal.wbproj-wal already exists")
+[PASS] S5c2 hazard recorded: naive publish beside a foreign -wal: Project::open refused: C:\Users\Julio\AppData\Local\Temp\m42-live-backup-6668\collide\naive.wbproj cannot be opened as a project because the database file is truncated. The file was not changed.; foreign wal 70072 bytes
+[PASS] S5d publish race refused by no-clobber link, racer preserved, temp removed: Some("collision: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\collide\\racy.wbproj appeared before publish (no-clobber link refused)")
+[PASS] S5e restore onto the live source path refused: Some("collision: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\src\\live.wbproj already exists")
+[PASS] S5f missing destination folder refused: Some("io: destination folder does not exist")
+[PASS] S5g retry to a fresh destination after collisions succeeds: 300.8115 ms
+[PASS] source preserved: reopens with no recovery and complete full-length body: RecoveryReport { connections_interrupted: 0, exchanges_interrupted: 0, revisions_interrupted: 0, bodies_interrupted: 0 }, committed_len=41640068, latest_ack=41640068
+[PASS] S6 restore copy to fresh destination validates and publishes: 40.0432 ms
+[PASS] S6 published backup unchanged by restore: 87
+[PASS] S6 first open of restored project marks in-progress records interrupted: RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 }
+[PASS] S6 restored body keeps exact committed prefix: len=270391 completeness=Interrupted sha256=e12a5d6ec22774fd2ec8f2a4c988cd63d9e5c68109bd9b90ccdc4c77dcce9440
+[PASS] S6 restored exchange/request/sibling states: target=Interrupted req=Complete resp=Some(Interrupted) sibling=Complete
+[PASS] S6 restored project keeps source project ID and credential reference: id=63d48adc7677f968ca2f04c0e5da507a (same as source: duplicate identity on disk)
+[PASS] S6 restored project on a machine without the key reports MissingPrivateKey: CA: rebind needed
+[PASS] S6 fresh exchange records after restore with next sequence: seq=163 count=163
+[PASS] S6 second restore onto the same destination refused, existing restore unchanged: Some("collision: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\restored\\restored.wbproj already exists")
+[PASS] S7 no private-key material in any project, backup, temp or restored file: scanned 23 files; hits=[]; scalar_extracted=true
+[oracle PASS] source-final: len=41640068 complete []
+[oracle PASS] published-backup-single-step: len=270391 in_progress []
+[oracle PASS] restored-after-recovery: len=270391 interrupted []
+[PASS] independent Python oracle accepts every artifact: Ok(ExitStatus(ExitStatus(0)))
+wrote evidence/windows-run.json
+
+37 checks, 0 failed

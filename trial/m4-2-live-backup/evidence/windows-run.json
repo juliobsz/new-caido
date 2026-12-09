@@ -1,0 +1,297 @@
+{
+  "fixture": "m42-backup-a8b67ed-opus-01",
+  "base": "main@a8b67ed",
+  "platform": {
+    "os": "windows",
+    "arch": "x86_64",
+    "sqlite_rust_bundled": "3.54.1",
+    "project_format_version": 3
+  },
+  "results": {
+    "source": {
+      "path": "C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\src\\live.wbproj",
+      "project_id": "63d48adc7677f968ca2f04c0e5da507a",
+      "build_ms": 3297.600,
+      "db_bytes_before_stream": 8495104,
+      "wal_bytes_before_stream": 4161232,
+      "target_body_id": 162,
+      "filler_exchanges": 160,
+      "filler_body_len": 49152,
+      "chunk_limit": 4096
+    },
+    "s1_single_step": {
+      "dest": "C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\backups\\single-step.wbproj",
+      "steps": 1,
+      "restarts": 0,
+      "busy_or_locked": 0,
+      "pages": 2315,
+      "elapsed_ms": 113.526,
+      "header_bytes_18_19": [
+        2,
+        2
+      ],
+      "integrity_check": "ok",
+      "foreign_key_violations": 0,
+      "user_version": 3,
+      "exchange_count": 162,
+      "target_committed_len": 270391,
+      "target_completeness": "in_progress",
+      "temp_user_private": false
+    },
+    "s1b_vacuum_into": {
+      "read_only_reader": "attempt to write a readonly database",
+      "read_write_elapsed_ms": 147.087,
+      "read_write_bytes": 9547776,
+      "read_write_target_committed_len": 450650,
+      "note": "comparison only: needs a writable source connection and writes the destination directly (no temp/no-clobber publish); backup API step(-1) is the recommended path"
+    },
+    "s2_stepwise": {
+      "outcome": "timed_out",
+      "detail": "timed out: no completed copy after 2675 steps / 1449 restarts in 15000 ms"
+    },
+    "s3_killed_backup": {
+      "steps_before_kill": 5,
+      "exit_status": "exit code: 1",
+      "stale_temp_files": [
+        ".killed.wbproj.m42-tmp.18528.0"
+      ],
+      "stale_temp_bytes": 0,
+      "stale_temp_open_outcome": "refused: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\collide\\stale-copy.wbproj cannot be opened as a project because the file is empty. The file was not changed.",
+      "retry": {
+        "dest": "C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\backups\\killed.wbproj",
+        "steps": 1,
+        "restarts": 0,
+        "busy_or_locked": 0,
+        "pages": 12407,
+        "elapsed_ms": 260.591,
+        "header_bytes_18_19": [
+          2,
+          2
+        ],
+        "integrity_check": "ok",
+        "foreign_key_violations": 0,
+        "user_version": 3,
+        "exchange_count": 162,
+        "target_committed_len": 36695204,
+        "target_completeness": "in_progress",
+        "temp_user_private": false
+      }
+    },
+    "s5c_naive_publish_next_to_stale_wal": "Project::open refused: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\collide\\naive.wbproj cannot be opened as a project because the database file is truncated. The file was not changed.; foreign wal 70072 bytes",
+    "s5_collisions": {
+      "existing_project_hashes": {
+        "-shm": "32768:6d9c8b51f14d682cb5065c6aba98612ad14aa65d89c4cb724dffad5a4bf28db2",
+        "-wal": "0:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ".lock": "0:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "db": "102400:adfacd7cc582cdaee6877728df6b9de598725b4ab6f4e770c607debc9947e75b"
+      },
+      "foreign_file_hashes": {
+        "db": "27:584e47577ddfe952adc57ebcbcce40e064b4b03d65241a69850ce0397b6b1992"
+      },
+      "stale_wal_hashes": {
+        "-wal": "70072:f18454d854e89fe8b69e17cb561508a11c49c0d52d1ebd6510c98a3dbdb93b1e"
+      }
+    },
+    "writer": {
+      "commits": 3698,
+      "final_committed_len": 41640068,
+      "final_prefix_sha256": "bd1a15f937b29e6e608424837e5e0ac4e42c7475dd13fa5d0d284224867cd193"
+    },
+    "s7_credential_boundary": {
+      "files_scanned": 23,
+      "hits": [],
+      "credential_ref": "wb-ca-v1-fc5b7b1a09f4e7d9509a5998e431198c",
+      "ca_fingerprint_sha256": "c041caad95ef8bd7a212f63430a7f87ef8e5e2215bbcb92c40e86580a495a805",
+      "os_credential_store_touched": false
+    }
+  },
+  "checks": [
+    {
+      "name": "second writer on live source is refused (Busy)",
+      "pass": true,
+      "detail": "Project::open while writer holds the lock"
+    },
+    {
+      "name": "S1 single-step backup completes under live writer",
+      "pass": true,
+      "detail": "113.5259 ms, 2315 pages"
+    },
+    {
+      "name": "S1: snapshot length is an acknowledged commit boundary",
+      "pass": true,
+      "detail": "committed_len=270391"
+    },
+    {
+      "name": "S1: snapshot not older than last ack before backup start",
+      "pass": true,
+      "detail": "committed_len=270391 >= floor=204554"
+    },
+    {
+      "name": "S1: in-progress body captured as in_progress",
+      "pass": true,
+      "detail": "Some(\"in_progress\")"
+    },
+    {
+      "name": "S1 writer kept committing during backup",
+      "pass": true,
+      "detail": "acks 21 -> 34"
+    },
+    {
+      "name": "S1b VACUUM INTO: refused on read-only reader, valid from read-write connection",
+      "pass": true,
+      "detail": "read-only: Some(\"attempt to write a readonly database\"); read-write: 147.1 ms, Ok(Some(450650))"
+    },
+    {
+      "name": "S2 stepwise backup does not publish a partial copy",
+      "pass": true,
+      "detail": "timed out: no completed copy after 2675 steps / 1449 restarts in 15000 ms (timed_out); dest absent, temp removed"
+    },
+    {
+      "name": "S3 killed backup publishes nothing at the destination",
+      "pass": true,
+      "detail": "child killed after 5 steps (exit code: 1); dest exists=false"
+    },
+    {
+      "name": "S3 destination not openable as a project after kill",
+      "pass": true,
+      "detail": "Err(\"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-live-backup-6668\\\\backups\\\\killed.wbproj does not exist.\")"
+    },
+    {
+      "name": "S3 live writer unaffected by killed backup reader",
+      "pass": true,
+      "detail": "acks 3226 -> 3260"
+    },
+    {
+      "name": "S3 retry: snapshot length is an acknowledged commit boundary",
+      "pass": true,
+      "detail": "committed_len=36695204"
+    },
+    {
+      "name": "S3 retry: snapshot not older than last ack before backup start",
+      "pass": true,
+      "detail": "committed_len=36695204 >= floor=36691107"
+    },
+    {
+      "name": "S3 retry: in-progress body captured as in_progress",
+      "pass": true,
+      "detail": "Some(\"in_progress\")"
+    },
+    {
+      "name": "S3 retry after killed backup succeeds at the same destination",
+      "pass": true,
+      "detail": "260.59130000000005 ms"
+    },
+    {
+      "name": "S4 abandoned backup leaves neither destination nor temp",
+      "pass": true,
+      "detail": "Some(\"abandoned: caller abandoned after 3 steps (12691 of 12707 pages left)\"); leftovers=[]"
+    },
+    {
+      "name": "S4 retry after abandon succeeds",
+      "pass": true,
+      "detail": "273.04089999999997 ms"
+    },
+    {
+      "name": "S5a existing project destination refused and byte-identical",
+      "pass": true,
+      "detail": "Some(\"collision: C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-live-backup-6668\\\\collide\\\\existing.wbproj already exists\"); reopen exchange_count=Ok(1)"
+    },
+    {
+      "name": "S5b foreign file destination refused and unchanged",
+      "pass": true,
+      "detail": "Some(\"collision: C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-live-backup-6668\\\\collide\\\\notes.txt already exists\")"
+    },
+    {
+      "name": "S5c stale -wal at destination refused and left untouched",
+      "pass": true,
+      "detail": "Some(\"collision: C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-live-backup-6668\\\\collide\\\\stale-wal.wbproj-wal already exists\")"
+    },
+    {
+      "name": "S5c2 hazard recorded: naive publish beside a foreign -wal",
+      "pass": true,
+      "detail": "Project::open refused: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-live-backup-6668\\collide\\naive.wbproj cannot be opened as a project because the database file is truncated. The file was not changed.; foreign wal 70072 bytes"
+    },
+    {
+      "name": "S5d publish race refused by no-clobber link, racer preserved, temp removed",
+      "pass": true,
+      "detail": "Some(\"collision: C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-live-backup-6668\\\\collide\\\\racy.wbproj appeared before publish (no-clobber link refused)\")"
+    },
+    {
+      "name": "S5e restore onto the live source path refused",
+      "pass": true,
+      "detail": "Some(\"collision: C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-live-backup-6668\\\\src\\\\live.wbproj already exists\")"
+    },
+    {
+      "name": "S5f missing destination folder refused",
+      "pass": true,
+      "detail": "Some(\"io: destination folder does not exist\")"
+    },
+    {
+      "name": "S5g retry to a fresh destination after collisions succeeds",
+      "pass": true,
+      "detail": "300.8115 ms"
+    },
+    {
+      "name": "source preserved: reopens with no recovery and complete full-length body",
+      "pass": true,
+      "detail": "RecoveryReport { connections_interrupted: 0, exchanges_interrupted: 0, revisions_interrupted: 0, bodies_interrupted: 0 }, committed_len=41640068, latest_ack=41640068"
+    },
+    {
+      "name": "S6 restore copy to fresh destination validates and publishes",
+      "pass": true,
+      "detail": "40.0432 ms"
+    },
+    {
+      "name": "S6 published backup unchanged by restore",
+      "pass": true,
+      "detail": "87"
+    },
+    {
+      "name": "S6 first open of restored project marks in-progress records interrupted",
+      "pass": true,
+      "detail": "RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 }"
+    },
+    {
+      "name": "S6 restored body keeps exact committed prefix",
+      "pass": true,
+      "detail": "len=270391 completeness=Interrupted sha256=e12a5d6ec22774fd2ec8f2a4c988cd63d9e5c68109bd9b90ccdc4c77dcce9440"
+    },
+    {
+      "name": "S6 restored exchange/request/sibling states",
+      "pass": true,
+      "detail": "target=Interrupted req=Complete resp=Some(Interrupted) sibling=Complete"
+    },
+    {
+      "name": "S6 restored project keeps source project ID and credential reference",
+      "pass": true,
+      "detail": "id=63d48adc7677f968ca2f04c0e5da507a (same as source: duplicate identity on disk)"
+    },
+    {
+      "name": "S6 restored project on a machine without the key reports MissingPrivateKey",
+      "pass": true,
+      "detail": "CA: rebind needed"
+    },
+    {
+      "name": "S6 fresh exchange records after restore with next sequence",
+      "pass": true,
+      "detail": "seq=163 count=163"
+    },
+    {
+      "name": "S6 second restore onto the same destination refused, existing restore unchanged",
+      "pass": true,
+      "detail": "Some(\"collision: C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-live-backup-6668\\\\restored\\\\restored.wbproj already exists\")"
+    },
+    {
+      "name": "S7 no private-key material in any project, backup, temp or restored file",
+      "pass": true,
+      "detail": "scanned 23 files; hits=[]; scalar_extracted=true"
+    },
+    {
+      "name": "independent Python oracle accepts every artifact",
+      "pass": true,
+      "detail": "Ok(ExitStatus(ExitStatus(0)))"
+    }
+  ],
+  "failed": 0,
+  "oracle_raw": "{\r\n  \"python\": \"3.13.15\",\r\n  \"sqlite_python\": \"3.53.4\",\r\n  \"artifacts\": [\r\n    {\r\n      \"label\": \"source-final\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-live-backup-6668\\\\src\\\\live.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 13935,\r\n      \"target_committed_len\": 41640068,\r\n      \"target_completeness\": \"complete\",\r\n      \"target_chunks\": 12014,\r\n      \"target_prefix_sha256\": \"bd1a15f937b29e6e608424837e5e0ac4e42c7475dd13fa5d0d284224867cd193\",\r\n      \"oracle_prefix_sha256\": \"bd1a15f937b29e6e608424837e5e0ac4e42c7475dd13fa5d0d284224867cd193\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"published-backup-single-step\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-live-backup-6668\\\\backups\\\\single-step.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 2000,\r\n      \"target_committed_len\": 270391,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 79,\r\n      \"target_prefix_sha256\": \"e12a5d6ec22774fd2ec8f2a4c988cd63d9e5c68109bd9b90ccdc4c77dcce9440\",\r\n      \"oracle_prefix_sha256\": \"e12a5d6ec22774fd2ec8f2a4c988cd63d9e5c68109bd9b90ccdc4c77dcce9440\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"restored-after-recovery\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-live-backup-6668\\\\restored\\\\restored.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 163,\r\n      \"chunks\": 2000,\r\n      \"target_committed_len\": 270391,\r\n      \"target_completeness\": \"interrupted\",\r\n      \"target_chunks\": 79,\r\n      \"target_prefix_sha256\": \"e12a5d6ec22774fd2ec8f2a4c988cd63d9e5c68109bd9b90ccdc4c77dcce9440\",\r\n      \"oracle_prefix_sha256\": \"e12a5d6ec22774fd2ec8f2a4c988cd63d9e5c68109bd9b90ccdc4c77dcce9440\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    }\r\n  ],\r\n  \"pass\": true\r\n}"
+}
