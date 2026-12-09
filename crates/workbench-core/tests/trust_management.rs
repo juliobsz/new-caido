@@ -79,6 +79,7 @@ impl FaultyStore {
         self.fail_get_unavailable.store(fail, Ordering::SeqCst);
     }
 
+    #[cfg(feature = "test-faults")]
     fn set_fail_delete(&self, fail: bool) {
         self.fail_delete.store(fail, Ordering::SeqCst);
     }
@@ -587,6 +588,19 @@ fn partial_failures_rollback_cleanly_and_keep_prior_ca_intact() {
         TrustStatus::Ready { identity, .. } if identity.fingerprint_sha256 == ca1.fingerprint_sha256
     ));
     store.set_fail_put(false);
+}
+
+#[cfg(feature = "test-faults")]
+#[test]
+fn sqlite_commit_failure_rolls_back_new_credential_and_reports_cleanup_error() {
+    let dir = TempDir::new("partial-fail-sqlite");
+    let store = Arc::new(FaultyStore::new());
+    let project_path = dir.join("partial-sqlite.wbproj");
+
+    let mut core = WorkbenchCore::with_credential_store(store.clone());
+    core.create_project(&project_path).unwrap();
+    let ca1 = core.create_project_ca().unwrap();
+    assert_eq!(store.inner.len(), 1);
 
     // Case C: OS store write succeeds, then SQLite commit fails -> newly created
     // credential reference is deleted from store (no orphan!) and CA #1 stays intact!
@@ -692,6 +706,131 @@ fn key_mismatch_and_store_unavailable_report_actionable_states_and_recover() {
     assert_ne!(ca2.fingerprint_sha256, ca1.fingerprint_sha256);
     verify_certificate_der(&ca2.certificate_der, &ca2.fingerprint_sha256).unwrap();
     assert!(matches!(core.trust_status(), TrustStatus::Ready { .. }));
+}
+
+#[test]
+fn stale_refresh_after_regeneration_or_newer_refresh_is_discarded_and_matches_export() {
+    let dir = TempDir::new("stale-refresh");
+    let store = Arc::new(FaultyStore::new());
+    let project_path = dir.join("stale-refresh.wbproj");
+
+    let mut core = WorkbenchCore::with_credential_store(store.clone());
+    core.create_project(&project_path).unwrap();
+    let ca1 = core.create_project_ca().unwrap();
+    assert_eq!(ca1.generation, 1);
+
+    // Start two refreshes against gen #1 before regeneration begins.
+    let stale_during_regen = core.begin_refresh_trust().unwrap();
+    let stale_after_regen = core.begin_refresh_trust().unwrap();
+
+    // Start regeneration off-thread: new refreshes while a trust mutation is in
+    // flight are refused, and a stale refresh finishing mid-mutation is ignored.
+    let regen_job = core.begin_regenerate_ca().unwrap();
+    assert!(matches!(
+        core.begin_refresh_trust(),
+        Err(TrustError::ActionInProgress { .. })
+    ));
+    let _ = core.drain_notifications();
+    let during_outcome = stale_during_regen.run();
+    let _ = core.finish_trust_refresh(during_outcome);
+    assert!(core.trust_busy());
+    assert!(
+        core.drain_notifications().notifications.is_empty(),
+        "stale refresh completing during in-flight regeneration must emit no update"
+    );
+
+    // Finish regeneration -> gen #2 Ready while gen #1's credential ref remains
+    // preserved in the store for copy isolation.
+    let ca2 = core.finish_trust_job(regen_job.run()).unwrap();
+    assert_eq!(ca2.generation, 2);
+    assert_ne!(ca2.fingerprint_sha256, ca1.fingerprint_sha256);
+    assert!(
+        store.inner.contains(&ca1.credential_ref),
+        "copy isolation must preserve gen #1 credential reference"
+    );
+    assert!(store.inner.contains(&ca2.credential_ref));
+    let _ = core.drain_notifications();
+
+    // Complete the pre-regeneration refresh after gen #2 is Ready. Because gen #1's
+    // key still exists in the store, the stale refresh evaluates to Ready(gen #1),
+    // yet must be discarded so active state and export remain on gen #2.
+    let stale_outcome = stale_after_regen.run();
+    let status = core.finish_trust_refresh(stale_outcome);
+    assert!(
+        matches!(
+            &status,
+            TrustStatus::Ready { identity, .. }
+                if identity.generation == 2 && identity.fingerprint_sha256 == ca2.fingerprint_sha256
+        ),
+        "stale gen #1 refresh must not overwrite gen #2 Ready status: {status:?}"
+    );
+    assert_eq!(core.trust_status(), &status);
+    assert!(
+        core.drain_notifications().notifications.is_empty(),
+        "discarded stale refresh must not emit TrustUpdated"
+    );
+
+    let export_gen2 = dir.join("gen2.crt");
+    let receipt2 = core
+        .export_project_ca_certificate(&export_gen2, ExportFormat::Pem)
+        .unwrap();
+    let active_gen2 = core.trust_status().identity().unwrap();
+    assert_eq!(receipt2.fingerprint_sha256, active_gen2.fingerprint_sha256);
+    let pem2 = fs::read(&export_gen2).unwrap();
+    verify_public_export_bytes(&pem2, ExportFormat::Pem, &active_gen2.fingerprint_sha256).unwrap();
+
+    // Also cover MissingPrivateKey -> begin refresh -> rebind -> finish stale refresh.
+    core.close_project().unwrap();
+    let empty_store = Arc::new(FaultyStore::new());
+    let mut reopened = WorkbenchCore::with_credential_store(empty_store.clone());
+    reopened.open_project(&project_path).unwrap();
+    assert!(matches!(
+        reopened.trust_status(),
+        TrustStatus::MissingPrivateKey { identity, .. }
+            if identity.generation == 2 && identity.fingerprint_sha256 == ca2.fingerprint_sha256
+    ));
+    let stale_missing_refresh = reopened.begin_refresh_trust().unwrap();
+    let ca3 = reopened.regenerate_project_ca().unwrap();
+    assert_eq!(ca3.generation, 3);
+    let _ = reopened.drain_notifications();
+    let after_missing = reopened.finish_trust_refresh(stale_missing_refresh.run());
+    assert!(
+        matches!(
+            &after_missing,
+            TrustStatus::Ready { identity, .. }
+                if identity.generation == 3 && identity.fingerprint_sha256 == ca3.fingerprint_sha256
+        ),
+        "stale MissingPrivateKey refresh must not overwrite rebound gen #3: {after_missing:?}"
+    );
+    assert!(reopened.drain_notifications().notifications.is_empty());
+
+    // Out-of-order concurrent refreshes: an older StoreUnavailable check finishing
+    // after a newer Ready check must not downgrade Ready back to StoreUnavailable.
+    empty_store.set_fail_get_unavailable(true);
+    let slow_unavail = reopened.begin_refresh_trust().unwrap().run();
+    empty_store.set_fail_get_unavailable(false);
+    let fast_ready = reopened.begin_refresh_trust().unwrap().run();
+    let ready_status = reopened.finish_trust_refresh(fast_ready);
+    assert!(matches!(
+        &ready_status,
+        TrustStatus::Ready { identity, .. } if identity.fingerprint_sha256 == ca3.fingerprint_sha256
+    ));
+    let _ = reopened.drain_notifications();
+    let after_slow = reopened.finish_trust_refresh(slow_unavail);
+    assert!(matches!(
+        &after_slow,
+        TrustStatus::Ready { identity, .. } if identity.fingerprint_sha256 == ca3.fingerprint_sha256
+    ));
+    assert!(reopened.drain_notifications().notifications.is_empty());
+
+    let export_gen3 = dir.join("gen3.crt");
+    let receipt3 = reopened
+        .export_project_ca_certificate(&export_gen3, ExportFormat::Pem)
+        .unwrap();
+    let active_gen3 = reopened.trust_status().identity().unwrap();
+    assert_eq!(receipt3.fingerprint_sha256, active_gen3.fingerprint_sha256);
+    let pem3 = fs::read(&export_gen3).unwrap();
+    verify_public_export_bytes(&pem3, ExportFormat::Pem, &active_gen3.fingerprint_sha256).unwrap();
 }
 
 /// Guard that deletes test-owned OS credential entries even if a test panics.

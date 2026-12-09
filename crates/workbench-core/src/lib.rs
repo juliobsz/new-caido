@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(any(test, feature = "test-faults"))]
 pub use capture::StorageFaults;
@@ -341,6 +342,12 @@ pub struct WorkbenchCore {
     credential_store: Arc<dyn CredentialStore>,
     /// Current trust state of the open project's local CA.
     trust: TrustStatus,
+    /// Monotonic epoch bumped whenever project or CA mutation state transitions,
+    /// invalidating in-flight read-only trust refreshes started before it.
+    trust_epoch: u64,
+    /// Monotonic identifier of the most recently started trust refresh job so
+    /// out-of-order refresh completions cannot overwrite a newer check.
+    latest_trust_refresh: AtomicU64,
     /// Activity of the trust mutation job in flight, if any.
     trust_job: Option<String>,
     /// Latest actionable trust operation error, kept visible until cleared.
@@ -409,6 +416,8 @@ impl WorkbenchCore {
             project_job: None,
             credential_store,
             trust: TrustStatus::NoProject,
+            trust_epoch: 0,
+            latest_trust_refresh: AtomicU64::new(0),
             trust_job: None,
             trust_error: None,
             listener: ListenerState::Stopped,
@@ -631,6 +640,7 @@ impl WorkbenchCore {
             TrustAction::Create => "Creating local project CA…".to_string(),
             TrustAction::Regenerate => "Regenerating local project CA…".to_string(),
         };
+        self.trust_epoch = self.trust_epoch.wrapping_add(1);
         self.trust_job = Some(activity.clone());
         self.status_line = activity;
         Ok(TrustJob {
@@ -643,6 +653,7 @@ impl WorkbenchCore {
     /// Applies the outcome of a [`TrustJob`] run off the UI thread.
     pub fn finish_trust_job(&mut self, outcome: TrustJobOutcome) -> Result<CaIdentity, TrustError> {
         self.trust_job = None;
+        self.trust_epoch = self.trust_epoch.wrapping_add(1);
         let project_id = outcome.project.info().id.clone();
         self.project = Some(outcome.project);
         self.trust = outcome.status.clone();
@@ -687,6 +698,11 @@ impl WorkbenchCore {
                 running: running.clone(),
             });
         }
+        if let Some(running) = &self.trust_job {
+            return Err(TrustError::ActionInProgress {
+                running: running.clone(),
+            });
+        }
         let info = self
             .open_project_info
             .as_ref()
@@ -697,17 +713,29 @@ impl WorkbenchCore {
                 source: Box::new(source),
                 credential_cleanup_error: None,
             })?;
+        let refresh_id = self
+            .latest_trust_refresh
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         Ok(TrustRefreshJob {
             project_id: info.id.clone(),
+            trust_epoch: self.trust_epoch,
+            refresh_id,
             identity,
             store: Arc::clone(&self.credential_store),
         })
     }
 
     /// Applies the outcome of a [`TrustRefreshJob`], discarding stale results
-    /// from an earlier project.
+    /// from an earlier project, a superseded refresh, or a trust state that has
+    /// since changed (for example due to CA creation or regeneration).
     pub fn finish_trust_refresh(&mut self, outcome: TrustRefreshOutcome) -> TrustStatus {
-        if self.open_project_info.as_ref().map(|i| &i.id) != Some(&outcome.project_id) {
+        if self.project_job.is_some()
+            || self.trust_job.is_some()
+            || self.open_project_info.as_ref().map(|i| &i.id) != Some(&outcome.project_id)
+            || outcome.trust_epoch != self.trust_epoch
+            || outcome.refresh_id != self.latest_trust_refresh.load(Ordering::Acquire)
+        {
             return self.trust.clone();
         }
         self.trust = outcome.status.clone();
@@ -1139,6 +1167,7 @@ impl WorkbenchCore {
         self.last_recovery_report = None;
         self.pre_upgrade_backup = None;
         self.trust = TrustStatus::NoProject;
+        self.trust_epoch = self.trust_epoch.wrapping_add(1);
         self.trust_error = None;
         self.exchange_count = 0;
         Ok(ProjectJob {
@@ -1159,6 +1188,7 @@ impl WorkbenchCore {
         outcome: ProjectJobOutcome,
     ) -> Result<Option<ProjectInfo>, ProjectError> {
         self.project_job = None;
+        self.trust_epoch = self.trust_epoch.wrapping_add(1);
         let ProjectJobOutcome {
             action,
             stopped_capture,

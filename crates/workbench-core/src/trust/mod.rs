@@ -531,6 +531,8 @@ pub struct TrustJobOutcome {
 #[must_use = "run the job and pass its outcome to `finish_trust_refresh`"]
 pub struct TrustRefreshJob {
     pub(crate) project_id: crate::project::ProjectId,
+    pub(crate) trust_epoch: u64,
+    pub(crate) refresh_id: u64,
     pub(crate) identity: Option<CaIdentity>,
     pub(crate) store: Arc<dyn CredentialStore>,
 }
@@ -540,6 +542,8 @@ impl TrustRefreshJob {
         let status = evaluate_trust_status(self.identity.as_ref(), self.store.as_ref());
         TrustRefreshOutcome {
             project_id: self.project_id,
+            trust_epoch: self.trust_epoch,
+            refresh_id: self.refresh_id,
             status,
         }
     }
@@ -549,6 +553,8 @@ impl TrustRefreshJob {
 #[derive(Debug)]
 pub struct TrustRefreshOutcome {
     pub(crate) project_id: crate::project::ProjectId,
+    pub(crate) trust_epoch: u64,
+    pub(crate) refresh_id: u64,
     pub(crate) status: TrustStatus,
 }
 

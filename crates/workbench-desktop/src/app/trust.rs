@@ -128,12 +128,20 @@ impl WorkbenchView {
         cx.spawn(async move |this, cx| {
             let outcome = work.await;
             this.update(cx, |this, cx| {
-                this.core.finish_trust_refresh(outcome);
-                this.refresh(cx);
+                this.finish_trust_refresh(outcome, cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    pub(super) fn finish_trust_refresh(
+        &mut self,
+        outcome: workbench_core::TrustRefreshOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.core.finish_trust_refresh(outcome);
+        self.refresh(cx);
     }
 
     pub(super) fn prompt_export_ca_cert(&mut self, cx: &mut Context<Self>) {
@@ -432,7 +440,7 @@ impl WorkbenchView {
                         "Re-check OS credential store",
                         "Re-check store",
                         rgb(0x6c7086),
-                        true,
+                        !busy,
                         cx.listener(|this, _, _w, cx| this.refresh_trust_status(cx)),
                     ));
             }
@@ -442,7 +450,7 @@ impl WorkbenchView {
                     "Re-check OS credential store",
                     "Re-check store",
                     rgb(0xf9e2af),
-                    true,
+                    !busy,
                     cx.listener(|this, _, _w, cx| this.refresh_trust_status(cx)),
                 ));
                 if identity.is_some() {
