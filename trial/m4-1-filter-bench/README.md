@@ -60,7 +60,7 @@ cargo build --release --offline
 
 **Zero body reads.** The authorizer recorded 0 `body_chunks`, `bodies` and `message_headers` reads across all filter and cursor queries. As a positive control, reading `body_chunks` recorded 2 reads and returned 38 bytes. Product `ReadStats` after a page showed `body_chunk_rows` 0, and the control showed 1.
 
-**First page, warm p50 / p95 in ms (run1; run2 is in `windows-run2.*`).**
+**Run1, first page, warm p50 / p95 in ms (noisy; see run2 below).**
 
 | Filter | rows | seq_only | shipped | shipped + composites | shipped + ANALYZE |
 | --- | ---: | --- | --- | --- | --- |
@@ -75,8 +75,21 @@ cargo build --release --offline
 | method=TRACE (none) | 0 | 90.0 / 161 | 0.08 / 0.13 | 0.08 / 0.12 | 0.09 / 0.11 |
 | absent host ∧ 200 (none) | 0 | 68.5 / 113 | 37.8 / 71.5 | 0.08 / 0.10 | 0.11 / 0.29 |
 
+**Run2** is the primary timing source. It was built with isolated worktree-local target and build dirs and ran with no other harness running. Its correctness and controls match run1 exactly: oracle match, 4/4 dropped-predicate cases caught, `OFFSET` paging re-serving 20 rows caught, 0 body reads.
+
+First page, warm p50 / p95 in ms:
+
+| Filter | seq_only | shipped | shipped + composites | shipped + ANALYZE |
+| --- | --- | --- | --- | --- |
+| single field (F1–F3) | 0.41–0.67 / ≤0.8 | 0.24 / ≤0.3 | 0.24–0.48 / ≤0.5 | 0.28–0.29 / 0.3 |
+| two-field (F4, F5) | 4.3–5.7 / ≤8.2 | 2.0–2.4 / ≤2.5 | 0.26–0.44 / 0.5 | 2.6–3.0 / ≤3.5 |
+| triple (F6, F7) | 29.4–30.8 / ≤41.7 | 11.0–12.2 / ≤13.3 | 0.26–0.47 / ≤0.6 | 10.3–12.3 / ≤12.7 |
+| no match (F8, F9) | 27.3–27.4 / ≤41.8 | 0.04–14.2 / ≤15.2 | 0.08–0.10 / 0.1 | 0.05–0.10 / 0.1 |
+
+Run1's p95 values are 3–7× higher than run2's for the same plans and VM step counts. Other agents' builds were sharing the machine at the time, so treat run1 timings as noisy. The plans and correctness results agree between the two runs.
+
 - No plan used a full scan or a temp B-tree for `ORDER BY`. The per-variant `EXPLAIN QUERY PLAN` output, VM steps, fresh-connection and full-drain timings are in the JSON.
-- With the shipped single-column `(field, seq DESC)` indexes, the planner (no `sqlite_stat1`) uses one index and filters the rest. A rare or empty conjunction therefore walks the whole run of the chosen index: 46k–126k VM steps for about 35–44 ms p50 on this machine. The composite indexes cost +7.1 MB at 100k and remove this. ANALYZE did not consistently help.
+- With the shipped single-column `(field, seq DESC)` indexes, the planner (no `sqlite_stat1`) uses one index and filters the rest. A rare or empty conjunction therefore walks the whole run of the chosen index: 46k–126k VM steps, which takes 11–14 ms p50 in run2 on this machine (run1: 35–44 ms under load). The cost grows with the size of that run, not the result size. The composite indexes cost +7.1 MB at 100k and remove this. ANALYZE did not consistently help.
 - Every case stays below the proposed 250 ms first-page target. Per the spec ("measure before adding an index"), this is data for that decision, not a recommendation to ship composites.
 - Run1 caveat: a 3k-row smoke run overlapped the start of the `seq_only` measurements. The run1 binary was also built before the shared `build.build-dir` was removed from the inherited config. Run2 was built with worktree-local target and build dirs and ran alone.
 
@@ -99,6 +112,8 @@ cargo build --release --offline
 
 ## Limits
 
+- The machine was shared with other agents' builds, and their load was neither controlled nor recorded. Run1 and run2 differ by up to 7× at p95.
+- PR #15 product timings come from a single run (`pr15-bab6d58-windows-run1`), so run-to-run variance is not measured for the product path.
 - One Windows machine only; Linux and macOS are unverified. No cold OS cache, no CPU frequency pinning, and timings are noisy at p95.
 - The dataset has 16 authorities and 6 methods, uniformly distributed. Real traffic skew can change plan choice and run lengths.
 - The bench's candidate SQL is not the PR's SQL. The product path is measured only through `pr15-check`.
