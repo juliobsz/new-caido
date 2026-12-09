@@ -54,7 +54,7 @@ pub(super) enum BodyView {
 pub(super) struct Browse {
     pub(super) session: BrowseSession,
     pub(super) history_reader: SharedReader,
-    detail_reader: SharedReader,
+    pub(super) detail_reader: SharedReader,
     detail_task: Option<Task<()>>,
     window_task: Option<Task<()>>,
     /// Read activity of the history connection, as of the last page read.
@@ -393,6 +393,7 @@ impl WorkbenchView {
         browse.window_task = None;
         self.reset_body_cursor();
         self.spawn_detail(request, cx);
+        self.load_annotation(cx);
         cx.notify();
     }
 
@@ -852,6 +853,7 @@ impl WorkbenchView {
                     .text_color(rgb(0xf5e0dc))
                     .child(title),
             )
+            .child(self.render_annotation(summary.id, window, cx))
             .child(
                 div()
                     .id("headers")
