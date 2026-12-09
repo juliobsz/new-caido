@@ -1,6 +1,12 @@
-//! Baseline GPUI workbench window shell backed by `workbench-core`.
+//! GPUI workbench window backed by `workbench-core`: project lifecycle,
+//! paged history table and request/response inspector.
+
+mod browse;
+#[cfg(test)]
+mod tests;
 
 use crate::StartupProject;
+use browse::{BodyView, Browse};
 use gpui_kit::{prelude::*, *};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -24,8 +30,25 @@ actions!(
         NewProject,
         OpenProject,
         CloseProject,
+        SelectNext,
+        SelectPrev,
+        PageNext,
+        PagePrev,
+        SelectFirst,
+        SelectLast,
+        ExtendNext,
+        ExtendPrev,
+        ToggleBodyView,
+        ToggleDirection,
+        NextWindow,
+        PrevWindow,
+        CopyBytes,
+        RetryHistory,
     ]
 );
+
+/// History rows moved by Page Up/Page Down.
+const PAGE_ROWS: isize = 25;
 
 #[cfg(target_os = "windows")]
 const MONO: &str = "Consolas";
@@ -46,6 +69,24 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-n", NewProject, None),
         KeyBinding::new("ctrl-o", OpenProject, None),
         KeyBinding::new("ctrl-shift-w", CloseProject, None),
+        KeyBinding::new("down", SelectNext, None),
+        KeyBinding::new("up", SelectPrev, None),
+        KeyBinding::new("pagedown", PageNext, None),
+        KeyBinding::new("pageup", PagePrev, None),
+        KeyBinding::new("home", SelectFirst, None),
+        KeyBinding::new("end", SelectLast, None),
+        KeyBinding::new("shift-down", ExtendNext, None),
+        KeyBinding::new("shift-up", ExtendPrev, None),
+        KeyBinding::new("ctrl-t", ToggleBodyView, None),
+        KeyBinding::new("ctrl-r", ToggleDirection, None),
+        KeyBinding::new("ctrl-pagedown", NextWindow, None),
+        KeyBinding::new("ctrl-pageup", PrevWindow, None),
+        KeyBinding::new("ctrl-c", CopyBytes, Some("Detail")),
+        // Reads failed history pages again, from anywhere in the window; the
+        // focused Retry button also takes Enter and Space.
+        KeyBinding::new("f5", RetryHistory, None),
+        KeyBinding::new("enter", RetryHistory, Some("RetryButton")),
+        KeyBinding::new("space", RetryHistory, Some("RetryButton")),
     ]);
 }
 
@@ -53,9 +94,26 @@ pub struct WorkbenchView {
     core: WorkbenchCore,
     snapshot: WorkbenchSnapshot,
     filter_focus: FocusHandle,
+    /// Retry button of the history failure banner, between the filter and
+    /// the history in the Tab order while a page read has failed.
+    retry_focus: FocusHandle,
     history_focus: FocusHandle,
     detail_focus: FocusHandle,
+    /// History and detail of the open project.
+    browse: Option<Browse>,
+    /// Why the open project's history cannot be read, if it cannot.
+    browse_error: Option<String>,
+    /// Last browse session number; every open gets a new one.
+    next_session: u64,
+    list_scroll: UniformListScrollHandle,
+    body_scroll: UniformListScrollHandle,
+    body_view: BodyView,
+    /// Focused body row and, while extending a hex selection, its anchor.
+    body_cursor: usize,
+    body_anchor: Option<usize>,
     smoke_launch: bool,
+    /// History row the smoke launch selects after paging the history.
+    smoke_row: usize,
     smoke_completed: Rc<Cell<bool>>,
     /// The running project job is the startup `--create`/`--open`.
     startup_pending: bool,
@@ -69,6 +127,7 @@ pub struct WorkbenchView {
 impl WorkbenchView {
     pub fn new(
         smoke_launch: bool,
+        smoke_row: usize,
         startup: Option<StartupProject>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -76,17 +135,28 @@ impl WorkbenchView {
         let core = WorkbenchCore::new();
         let snapshot = core.snapshot();
         let filter_focus = cx.focus_handle().tab_index(0).tab_stop(true);
-        let history_focus = cx.focus_handle().tab_index(1).tab_stop(true);
-        let detail_focus = cx.focus_handle().tab_index(2).tab_stop(true);
+        let retry_focus = cx.focus_handle().tab_index(1).tab_stop(true);
+        let history_focus = cx.focus_handle().tab_index(2).tab_stop(true);
+        let detail_focus = cx.focus_handle().tab_index(3).tab_stop(true);
         window.focus(&history_focus, cx);
 
         let mut this = Self {
             core,
             snapshot,
             filter_focus,
+            retry_focus,
             history_focus,
             detail_focus,
+            browse: None,
+            browse_error: None,
+            next_session: 0,
+            list_scroll: UniformListScrollHandle::new(),
+            body_scroll: UniformListScrollHandle::new(),
+            body_view: BodyView::Hex,
+            body_cursor: 0,
+            body_anchor: None,
             smoke_launch,
+            smoke_row,
             smoke_completed: Rc::new(Cell::new(false)),
             startup_pending: false,
             startup_failed: false,
@@ -226,17 +296,28 @@ impl WorkbenchView {
     /// project with a large WAL can take seconds. The core refuses another
     /// project action until this one finishes, while the window keeps
     /// rendering and handling input.
+    ///
+    /// The history and detail readers of the previous project are closed
+    /// first, on the same background task, after any read in flight ends.
     fn start_project_job(&mut self, action: ProjectAction, cx: &mut Context<Self>) {
         let job = self.core.begin_project_job(action);
         self.refresh(cx);
         let Ok(job) = job else {
             return;
         };
-        let work = cx.background_executor().spawn(async move { job.run() });
+        let readers = self.browse.take().map(|b| b.readers()).unwrap_or_default();
+        self.browse_error = None;
+        let work = cx.background_executor().spawn(async move {
+            browse::close_readers(readers);
+            job.run()
+        });
         cx.spawn(async move |this, cx| {
             let outcome = work.await;
             this.update(cx, |this, cx| {
                 let result = this.core.finish_project_job(outcome);
+                if this.core.project_info().is_some() && !this.quit_requested {
+                    this.start_browse(cx);
+                }
                 if std::mem::take(&mut this.startup_pending) {
                     this.startup_failed = result.is_err();
                 }
@@ -310,12 +391,23 @@ impl Render for WorkbenchView {
             self.snapshot.filter_query.clone()
         };
 
+        let retry_hint = if self.history_failure().is_some() {
+            " · F5 retry history"
+        } else {
+            ""
+        };
         let status_text = format!(
-            "{} · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle",
+            "{}{retry_hint} · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle · Up/Down select",
             self.snapshot.status_line
         );
+        let history_failure = self.render_history_failure(window, cx);
         let project_open = matches!(self.snapshot.project, ProjectState::Open(_));
         let project_label = self.snapshot.project.label();
+        let history = self.render_history(cx);
+        let detail = self.render_detail(window, cx);
+        // Field filters arrive with M4.1; until then the history is unfiltered.
+        let filter_note = (!self.snapshot.filter_query.trim().is_empty() && self.browse.is_some())
+            .then_some("Field filters are not available yet; the history shows every exchange.");
 
         let el = div()
             .id("workbench")
@@ -332,6 +424,11 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &NewProject, _w, cx| this.prompt_new_project(cx)))
             .on_action(cx.listener(|this, _: &OpenProject, _w, cx| this.prompt_open_project(cx)))
             .on_action(cx.listener(|this, _: &CloseProject, _w, cx| this.close_project(cx)))
+            .on_action(cx.listener(|this, _: &ToggleBodyView, _w, cx| this.toggle_body_view(cx)))
+            .on_action(cx.listener(|this, _: &ToggleDirection, _w, cx| this.toggle_direction(cx)))
+            .on_action(cx.listener(|this, _: &NextWindow, _w, cx| this.step_window(1, cx)))
+            .on_action(cx.listener(|this, _: &PrevWindow, _w, cx| this.step_window(-1, cx)))
+            .on_action(cx.listener(|this, _: &RetryHistory, w, cx| this.retry_history(w, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -380,11 +477,14 @@ impl Render for WorkbenchView {
                             .aria_label(self.snapshot.listener.label())
                             .child(self.snapshot.listener.label()),
                     )
-                    .child(
-                        div()
-                            .text_color(rgb(0x9399b2))
-                            .child(format!("{} exchanges", self.snapshot.exchange_count)),
-                    ),
+                    .child(div().text_color(rgb(0x9399b2)).child(match &self.browse {
+                        Some(b) if !b.session.exhausted() => format!(
+                            "{} exchanges · {} paged",
+                            self.snapshot.exchange_count,
+                            b.session.row_count()
+                        ),
+                        _ => format!("{} exchanges", self.snapshot.exchange_count),
+                    })),
             )
             .child(
                 div()
@@ -444,6 +544,21 @@ impl Render for WorkbenchView {
                             .child(filter_display),
                     ),
             )
+            .when_some(filter_note, |d, note| {
+                d.child(
+                    div()
+                        .id("filter-note")
+                        .role(Role::Status)
+                        .aria_label(note)
+                        .px_3()
+                        .text_xs()
+                        .text_color(rgb(0xf9e2af))
+                        .child(note),
+                )
+            })
+            // Outside the history listbox, so its Retry button is not read
+            // as part of the list.
+            .children(history_failure)
             .child(
                 div()
                     .flex()
@@ -452,14 +567,35 @@ impl Render for WorkbenchView {
                     .child(
                         div()
                             .id("history")
+                            .test_support()
                             .role(Role::ListBox)
                             .aria_label("Exchange history")
                             .key_context("History")
                             .track_focus(&self.history_focus)
+                            .on_action(
+                                cx.listener(|this, _: &SelectNext, _, cx| {
+                                    this.move_selection(1, cx)
+                                }),
+                            )
+                            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
+                                this.move_selection(-1, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &PageNext, _, cx| {
+                                this.move_selection(PAGE_ROWS, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &PagePrev, _, cx| {
+                                this.move_selection(-PAGE_ROWS, cx)
+                            }))
+                            .on_action(
+                                cx.listener(|this, _: &SelectFirst, _, cx| this.select_row(0, cx)),
+                            )
+                            .on_action(
+                                cx.listener(|this, _: &SelectLast, _, cx| this.select_last(cx)),
+                            )
                             .on_click(
                                 cx.listener(|this, _, w, cx| w.focus(&this.history_focus, cx)),
                             )
-                            .w(relative(0.55))
+                            .w(relative(0.5))
                             .flex()
                             .flex_col()
                             .border_r_1()
@@ -478,22 +614,14 @@ impl Render for WorkbenchView {
                                     .font_family(MONO)
                                     .text_xs()
                                     .text_color(rgb(0x9399b2))
-                                    .child(div().w(px(48.)).child("#"))
+                                    .child(div().w(px(56.)).child("#"))
                                     .child(div().w(px(64.)).child("Method"))
-                                    .child(div().w(px(140.)).child("Host"))
+                                    .child(div().w(px(150.)).child("Host"))
                                     .child(div().flex_1().child("Path"))
-                                    .child(div().w(px(52.)).child("Status"))
-                                    .child(div().w(px(72.)).child("Size")),
+                                    .child(div().w(px(44.)).child("Status"))
+                                    .child(div().w(px(136.)).child("State")),
                             )
-                            .child(
-                                div()
-                                    .id("history-empty")
-                                    .role(Role::Status)
-                                    .aria_label(self.snapshot.empty_history.message())
-                                    .p_4()
-                                    .text_color(rgb(0x9399b2))
-                                    .child(self.snapshot.empty_history.message()),
-                            ),
+                            .child(history),
                     )
                     .child(
                         div()
@@ -502,19 +630,34 @@ impl Render for WorkbenchView {
                             .aria_label("Exchange detail")
                             .key_context("Detail")
                             .track_focus(&self.detail_focus)
+                            .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
+                                this.move_body_cursor(1, false, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
+                                this.move_body_cursor(-1, false, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &ExtendNext, _, cx| {
+                                this.move_body_cursor(1, true, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| {
+                                this.move_body_cursor(-1, true, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &PageNext, _, cx| {
+                                this.move_body_cursor(PAGE_ROWS, false, cx)
+                            }))
+                            .on_action(cx.listener(|this, _: &PagePrev, _, cx| {
+                                this.move_body_cursor(-PAGE_ROWS, false, cx)
+                            }))
+                            .on_action(
+                                cx.listener(|this, _: &CopyBytes, _, cx| this.copy_body_bytes(cx)),
+                            )
                             .on_click(cx.listener(|this, _, w, cx| w.focus(&this.detail_focus, cx)))
                             .flex_1()
                             .min_w_0()
+                            .flex()
+                            .flex_col()
                             .when(detail_focused, |d| d.border_1().border_color(rgb(0xf5c2e7)))
-                            .child(
-                                div()
-                                    .id("detail-empty")
-                                    .role(Role::Status)
-                                    .aria_label(self.snapshot.detail.message())
-                                    .p_4()
-                                    .text_color(rgb(0x9399b2))
-                                    .child(self.snapshot.detail.message()),
-                            ),
+                            .child(detail),
                     ),
             )
             .child(
@@ -588,6 +731,22 @@ impl Render for WorkbenchView {
                                 if failed {
                                     // A failed startup action leaves nothing open.
                                     std::process::exit(1);
+                                }
+                                let browse_row = view
+                                    .read_with(cx, |this, _| {
+                                        this.core.project_info().map(|_| this.smoke_row)
+                                    })
+                                    .ok()
+                                    .flatten();
+                                if let Some(row) = browse_row {
+                                    let (lines, ok) =
+                                        browse::smoke_browse(view.clone(), row, cx).await;
+                                    for line in lines {
+                                        eprintln!("workbench-desktop: {line}");
+                                    }
+                                    if !ok {
+                                        std::process::exit(1);
+                                    }
                                 }
                                 // Quit through the window-close path: an open
                                 // project is closed (checkpoint and writer

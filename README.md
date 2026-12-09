@@ -49,6 +49,18 @@ A project is one SQLite database (schema v1, see [ADR 0002](docs/adr/0002-local-
 - **Permissions.** The project, its `-wal` and `-shm` files and the lock file are created owner-only: mode `0600` on Linux and macOS, and on Windows a protected ACL that grants only your account access, whatever the folder's own ACL. SQLite keeps temporary tables and indices in memory, so it writes no temporary files elsewhere.
 - **Responsiveness.** The desktop runs New, Open and Close in the background; opening or closing a project with a large WAL can take seconds, and the window stays responsive while the status bar reports progress. Closing the window while a project is open or an action is running waits for the action to finish and closes the project in the background before the app exits.
 
+### Browsing stored history
+
+Opening a project pages its exchanges newest first into a virtualized history table (200 summaries per page, at most 8 pages held; pages scrolled far away are read again by their cursor). Up/Down, Page Up/Down, Home and End move the selection; selecting an exchange reads its request and response headers first, then one body window of at most 64 KiB. In the detail pane (Ctrl+2) Ctrl+R switches between request and response body, Ctrl+T between hex and decoded UTF-8 text, Ctrl+PgUp/PgDn moves to the previous or next window, Shift+Up/Down selects hex rows and Ctrl+C copies their exact bytes as hex pairs. Missing responses, empty bodies and truncated, interrupted or still-streaming bodies are labelled with their committed length. If a history page cannot be read, a banner above the table says why; F5, or its Retry button (reachable with Shift+Tab from the history), reads the failed pages again. Field filters arrive in M4.1; the filter field does not filter yet.
+
+```sh
+# Generate a project from the deterministic fixture through the core write path
+cargo run --locked -p workbench-core --example generate_history -- /tmp/history.wbproj --rows 10000 --large-bodies --leave-last-active
+
+# Open it, page the whole history, select row N and log read counters (exits 1 if paging read body data)
+cargo run --locked -p workbench-desktop -- --smoke-launch --open /tmp/history.wbproj --smoke-row 0
+```
+
 Platform limitations recorded in [ADR 0001](docs/adr/0001-desktop-first.md) remain in effect (Linux enables X11 only with Wayland unverified; Windows intermittent screen-reader focus and macOS VoiceOver focus/HiDPI remain open items). The M0.1 trial report and raw evidence remain under [`trial/m0-desktop/REPORT.md`](trial/m0-desktop/REPORT.md) and [`trial/m0-desktop/evidence/`](trial/m0-desktop/evidence) for [ADR 0001](docs/adr/0001-desktop-first.md); the throwaway M0.1 trial crate, scripts and workflows were retired in M0.2, while the deterministic synthetic release fixture (100,000 summaries, 16 MiB binary body and 4 MiB single-line text body) was carried forward into [`crates/workbench-core/src/fixture.rs`](crates/workbench-core/src/fixture.rs).
 
 Created in [T3 Code](https://t3.codes).

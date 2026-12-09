@@ -357,6 +357,269 @@ fn manifest_text(seed: u64) -> String {
     )
 }
 
+// --- stored project history ----------------------------------------------------
+
+/// Header carrying the fixture row ID on every stored request, so tests can map
+/// a stored exchange back to the generated row.
+pub const STORED_ROW_HEADER: &str = "X-Fixture-Row-Id";
+
+/// Size of each append while storing the large bodies.
+const STORE_APPEND_LEN: usize = 1 << 20;
+
+/// Largest small response body stored by [`store_history`].
+const SMALL_BODY_CAP: u64 = 8_192;
+
+/// How a generated row is stored by [`store_history`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredShape {
+    /// Request and response complete.
+    Complete,
+    /// The response was never recorded; the exchange failed.
+    NoResponse,
+    /// The response body ended early: half of it is committed, marked truncated.
+    TruncatedResponse,
+    /// Left active with half of the response body committed, or with no
+    /// response when the row has none. The next open recovers it as
+    /// interrupted.
+    LeftActive,
+}
+
+/// Options for [`store_history`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreOptions {
+    pub seed: u64,
+    /// Rows `1..=rows` are stored in ascending order.
+    pub rows: u64,
+    /// Store the 16 MiB binary and 4 MiB text bodies for [`BINARY_ID`] and
+    /// [`TEXT_ID`] when those rows are included. Otherwise they get a small
+    /// body like the other rows.
+    pub large_bodies: bool,
+    /// Leave the last row active, with a partial response body if it has a
+    /// response.
+    pub leave_last_active: bool,
+}
+
+/// Result of [`store_history`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreReport {
+    pub exchanges: u64,
+    pub body_bytes: u64,
+}
+
+fn large(options: &StoreOptions, s: &Summary) -> bool {
+    options.large_bodies && (s.id == BINARY_ID || s.id == TEXT_ID)
+}
+
+/// Shape of row `s` under `options`.
+pub fn stored_shape(options: &StoreOptions, s: &Summary) -> StoredShape {
+    if options.leave_last_active && s.id == options.rows {
+        StoredShape::LeftActive
+    } else if s.status == 0 {
+        StoredShape::NoResponse
+    } else if s.id % 97 == 13 && stored_response_len(options, s) > 1 {
+        StoredShape::TruncatedResponse
+    } else {
+        StoredShape::Complete
+    }
+}
+
+/// Full intended response body length of row `s`.
+pub fn stored_response_len(options: &StoreOptions, s: &Summary) -> u64 {
+    if large(options, s) {
+        s.response_len
+    } else {
+        s.response_len.min(SMALL_BODY_CAP)
+    }
+}
+
+/// Length of the response body prefix [`store_history`] commits for `s`.
+pub fn stored_committed_len(options: &StoreOptions, s: &Summary) -> u64 {
+    let full = stored_response_len(options, s);
+    match stored_shape(options, s) {
+        StoredShape::TruncatedResponse | StoredShape::LeftActive => full / 2,
+        StoredShape::NoResponse => 0,
+        StoredShape::Complete => full,
+    }
+}
+
+/// Bytes `[offset, offset + buf.len())` of the intended response body of `s`.
+pub fn stored_response_bytes(options: &StoreOptions, s: &Summary, offset: u64, buf: &mut [u8]) {
+    match s.id {
+        BINARY_ID if large(options, s) => binary_bytes(options.seed, offset, buf),
+        TEXT_ID if large(options, s) => text_bytes(options.seed, offset, buf),
+        _ => {
+            let mut small = s.clone();
+            small.response_len = stored_response_len(options, s);
+            let body = small_body(options.seed, &small);
+            let start = offset as usize;
+            buf.copy_from_slice(&body[start..start + buf.len()]);
+        }
+    }
+}
+
+/// Request body of row `s`: small JSON for methods that carry one, with a NUL
+/// and an invalid UTF-8 byte on every seventh row.
+pub fn stored_request_body(s: &Summary) -> Option<Vec<u8>> {
+    if !matches!(s.method, "POST" | "PUT" | "PATCH") {
+        return None;
+    }
+    let mut body = format!("{{\"row\":{},\"path\":\"{}\"}}", s.id, s.path).into_bytes();
+    if s.id.is_multiple_of(7) {
+        body.extend_from_slice(b"\0\xff");
+    }
+    Some(body)
+}
+
+/// Ordered request header fields of row `s`. Every fiftieth row adds duplicate
+/// `Cookie` fields and a value that is not valid UTF-8.
+pub fn stored_request_headers(s: &Summary) -> Vec<crate::HeaderField> {
+    use crate::HeaderField;
+    let mut h = vec![
+        HeaderField::text("Host", s.host),
+        HeaderField::text("User-Agent", "fixture-client/1.0"),
+        HeaderField::text("Accept", "*/*"),
+        HeaderField::text(STORED_ROW_HEADER, s.id.to_string()),
+    ];
+    if s.id.is_multiple_of(50) {
+        h.push(HeaderField::text("Cookie", "a=1"));
+        h.push(HeaderField::text("cookie", "b=2"));
+        h.push(HeaderField::new("X-Raw", b"\xff\x00raw".to_vec()));
+    }
+    if let Some(body) = stored_request_body(s) {
+        h.push(HeaderField::text("Content-Type", "application/json"));
+        h.push(HeaderField::text("Content-Length", body.len().to_string()));
+    }
+    h
+}
+
+/// Stores rows `1..=options.rows` of the deterministic fixture through the
+/// core write path in ascending order: complete exchanges, missing
+/// responses, truncated and (optionally) active partial bodies, binary and
+/// text bodies, duplicate and non-UTF-8 header fields. Large bodies are
+/// appended in bounded 1 MiB steps.
+pub fn store_history(
+    project: &mut crate::Project,
+    options: &StoreOptions,
+) -> Result<StoreReport, crate::ProjectError> {
+    use crate::{
+        BodyCaptureLayer, ErrorCategory, FinishExchange, FinishMessage, HeaderFidelity,
+        HeaderField, NewBody, NewRequest, NewResponse, TerminalOutcome,
+    };
+    let mut report = StoreReport::default();
+    let mut buf = vec![0u8; STORE_APPEND_LEN];
+    for id in 1..=options.rows {
+        let s = summary(options.seed, id);
+        let shape = stored_shape(options, &s);
+        let request_body = stored_request_body(&s);
+        let started_at_ms = s.started_ms as i64;
+        let duration_ms = u64::from(s.duration_ms);
+        let ended_at_ms = Some(started_at_ms + i64::from(s.duration_ms));
+        let started = project.begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: s.method.to_string(),
+            authority: s.host.to_string(),
+            path: s.path.clone(),
+            protocol_version: "HTTP/1.1".to_string(),
+            headers: stored_request_headers(&s),
+            fidelity: HeaderFidelity::ParsedFields,
+            started_at_ms,
+            body: request_body.as_ref().map(|b| NewBody {
+                capture_layer: BodyCaptureLayer::SyntheticUnframed,
+                expected_len: Some(b.len() as u64),
+                chunk_limit: None,
+            }),
+        })?;
+        if let (Some(body_id), Some(body)) = (started.request_body_id, &request_body) {
+            project.append_body_bytes(body_id, body)?;
+            report.body_bytes += body.len() as u64;
+        }
+        project.finish_message(started.request_revision_id, &FinishMessage::complete())?;
+        report.exchanges += 1;
+        if shape == StoredShape::LeftActive && s.status == 0 {
+            // Active with only the request recorded.
+            continue;
+        }
+        if shape == StoredShape::NoResponse {
+            project.finish_exchange(
+                started.exchange_id,
+                &FinishExchange {
+                    outcome: TerminalOutcome::Failed,
+                    ended_at_ms,
+                    duration_ms: Some(duration_ms),
+                    error_category: Some(ErrorCategory::UpstreamDisconnected),
+                    reason: Some("upstream closed before a response".to_string()),
+                },
+            )?;
+            continue;
+        }
+        let full_len = stored_response_len(options, &s);
+        let mut headers = Vec::new();
+        if !s.content_type.is_empty() {
+            headers.push(HeaderField::text("Content-Type", s.content_type));
+        }
+        headers.push(HeaderField::text("Content-Length", full_len.to_string()));
+        let response = project.begin_response(
+            started.exchange_id,
+            &NewResponse {
+                status_code: s.status,
+                reason_phrase: Some(status_text(s.status).to_string()),
+                protocol_version: "HTTP/1.1".to_string(),
+                headers,
+                fidelity: HeaderFidelity::ParsedFields,
+                recorded_at_ms: started_at_ms + 1,
+                body: (full_len > 0).then_some(NewBody {
+                    capture_layer: BodyCaptureLayer::SyntheticUnframed,
+                    expected_len: Some(full_len),
+                    chunk_limit: None,
+                }),
+            },
+        )?;
+        let committed_len = stored_committed_len(options, &s);
+        if let Some(body_id) = response.body_id {
+            let mut offset = 0;
+            while offset < committed_len {
+                let n = (committed_len - offset).min(STORE_APPEND_LEN as u64) as usize;
+                stored_response_bytes(options, &s, offset, &mut buf[..n]);
+                project.append_body_bytes(body_id, &buf[..n])?;
+                offset += n as u64;
+            }
+            report.body_bytes += committed_len;
+        }
+        match shape {
+            StoredShape::LeftActive => {}
+            StoredShape::TruncatedResponse => {
+                project.finish_message(
+                    response.revision_id,
+                    &FinishMessage {
+                        outcome: TerminalOutcome::Truncated,
+                        error_category: Some(ErrorCategory::LimitExceeded),
+                        reason: Some("capture body limit reached".to_string()),
+                    },
+                )?;
+                project.finish_exchange(
+                    started.exchange_id,
+                    &FinishExchange {
+                        outcome: TerminalOutcome::Truncated,
+                        ended_at_ms,
+                        duration_ms: Some(duration_ms),
+                        error_category: Some(ErrorCategory::LimitExceeded),
+                        reason: Some("capture body limit reached".to_string()),
+                    },
+                )?;
+            }
+            StoredShape::Complete | StoredShape::NoResponse => {
+                project.finish_message(response.revision_id, &FinishMessage::complete())?;
+                project.finish_exchange(
+                    started.exchange_id,
+                    &FinishExchange::complete(ended_at_ms, Some(duration_ms)),
+                )?;
+            }
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,1178 @@
+//! Paged history browsing and bounded exchange detail (M1.3,
+//! `docs/specs/desktop.md` and `docs/specs/projects.md`).
+//!
+//! [`BrowseSession`] is the UI-independent state behind the history table and
+//! the request/response inspector of one open project. It never performs I/O
+//! itself. It hands out small request values ([`PageRequest`],
+//! [`DetailRequest`], [`BodyWindowRequest`]) that a caller runs on a
+//! [`ProjectReader`] off the UI thread, then accepts the results back. Every
+//! request is tagged with the browse session, the selection generation and,
+//! for body windows, the revision and body it targets, so a result that
+//! arrives after the project, selection or view changed is discarded instead
+//! of being shown.
+//!
+//! Read discipline:
+//!
+//! - History pages read `exchanges` summary rows only, newest first, through a
+//!   keyset cursor below the oldest loaded sequence. The first page fixes a
+//!   high-water sequence; rows inserted later have a larger sequence and are
+//!   never spliced into, duplicated in or skipped by later pages. At most
+//!   [`DEFAULT_RESIDENT_PAGES`] pages are held; an evicted page is read again
+//!   with its recorded cursor (page 0 below the high-water mark), so its rows
+//!   and their positions are the same. Showing arrivals above the high-water
+//!   mark is left to live capture (M2), which can read them in ascending order
+//!   from the high-water sequence.
+//! - Selecting an exchange first reads its metadata, ordered headers and body
+//!   metadata ([`ProjectReader::read_exchange`]), with no body bytes. Only
+//!   then is one bounded body window of at most [`BODY_WINDOW_LEN`] bytes read.
+//!   The session holds a single window at a time.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::ops::Range;
+
+use crate::project::{
+    BodyCaptureLayer, BodyCompleteness, BodyId, BodyMeta, BodyRange, ExchangeDetail, ExchangeId,
+    ExchangeState, ExchangeSummary, ListOrder, MessageDirection, MessageRevision, ProjectError,
+    ProjectId, ProjectReader, RevisionId,
+};
+
+/// Summary rows requested per history page.
+pub const DEFAULT_PAGE_SIZE: usize = 200;
+/// Upper bound on body bytes read and held for one detail view.
+pub const BODY_WINDOW_LEN: usize = 64 * 1024;
+/// Bytes per hex row.
+pub const HEX_ROW_LEN: usize = 16;
+/// Long decoded lines are split into visual rows of at most this many
+/// characters so the text view can be virtualized.
+pub const TEXT_ROW_CHARS: usize = 160;
+
+// --- requests ----------------------------------------------------------------
+
+/// One history page to read: up to `limit` summaries with sequence below
+/// `before_seq` (all rows when `None`), newest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRequest {
+    pub session: u64,
+    /// Page index within the session.
+    pub page: usize,
+    pub before_seq: Option<i64>,
+    pub limit: usize,
+}
+
+impl PageRequest {
+    /// Reads the page. Touches summary rows only, never body chunks.
+    pub fn run(&self, reader: &ProjectReader) -> Result<Vec<ExchangeSummary>, ProjectError> {
+        reader.list_exchanges(ListOrder::Descending, Some(self.limit), self.before_seq)
+    }
+}
+
+/// Metadata, headers and body metadata of the selected exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetailRequest {
+    pub session: u64,
+    pub generation: u64,
+    pub exchange_id: ExchangeId,
+}
+
+impl DetailRequest {
+    /// Reads the detail. Loads no body bytes.
+    pub fn run(&self, reader: &ProjectReader) -> Result<ExchangeDetail, ProjectError> {
+        reader.read_exchange(self.exchange_id)
+    }
+}
+
+/// One bounded window of a message body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyWindowRequest {
+    pub session: u64,
+    pub generation: u64,
+    pub exchange_id: ExchangeId,
+    pub direction: MessageDirection,
+    pub revision_id: RevisionId,
+    pub body_id: BodyId,
+    pub offset: u64,
+    pub len: usize,
+}
+
+impl BodyWindowRequest {
+    /// Reads the window and prepares its decoded text off the UI thread.
+    pub fn run(&self, reader: &ProjectReader) -> Result<BodyWindow, ProjectError> {
+        let range = reader.read_body_range(self.body_id, self.offset, self.len)?;
+        Ok(BodyWindow::from_range(range))
+    }
+}
+
+// --- detail state ------------------------------------------------------------
+
+/// A loaded body window: the exact stored bytes of `[offset, offset + len)`
+/// with the body's committed state at read time, plus its decoded preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyWindow {
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+    pub committed_len: u64,
+    pub expected_len: Option<u64>,
+    pub completeness: BodyCompleteness,
+    pub terminal_reason: Option<String>,
+    pub capture_layer: BodyCaptureLayer,
+    pub text: TextPreview,
+}
+
+impl BodyWindow {
+    pub fn from_range(range: BodyRange) -> Self {
+        let end = range.requested_offset + range.bytes.len() as u64;
+        let more_follows = end < range.committed_len;
+        let text = decode_text_window(&range.bytes, range.requested_offset, more_follows);
+        Self {
+            offset: range.requested_offset,
+            bytes: range.bytes,
+            committed_len: range.committed_len,
+            expected_len: range.expected_len,
+            completeness: range.completeness,
+            terminal_reason: range.terminal_reason,
+            capture_layer: range.capture_layer,
+            text,
+        }
+    }
+
+    /// Absolute end offset of the window.
+    pub fn end(&self) -> u64 {
+        self.offset + self.bytes.len() as u64
+    }
+
+    /// Number of hex rows in the window.
+    pub fn hex_row_count(&self) -> usize {
+        self.bytes.len().div_ceil(HEX_ROW_LEN)
+    }
+
+    /// Bytes of hex row `row` within the window.
+    pub fn hex_row_bytes(&self, row: usize) -> &[u8] {
+        let start = (row * HEX_ROW_LEN).min(self.bytes.len());
+        let end = (start + HEX_ROW_LEN).min(self.bytes.len());
+        &self.bytes[start..end]
+    }
+
+    /// Formatted hex row `row`, labelled with its absolute byte offset.
+    pub fn hex_row(&self, row: usize) -> String {
+        hex_row(
+            self.offset + (row * HEX_ROW_LEN) as u64,
+            self.hex_row_bytes(row),
+        )
+    }
+
+    /// Exact bytes of hex rows `first..=last` (clamped), for copying.
+    pub fn hex_rows_bytes(&self, first: usize, last: usize) -> (u64, &[u8]) {
+        let (a, b) = (first.min(last), first.max(last));
+        let start = (a * HEX_ROW_LEN).min(self.bytes.len());
+        let end = ((b + 1) * HEX_ROW_LEN).min(self.bytes.len());
+        (self.offset + start as u64, &self.bytes[start..end])
+    }
+}
+
+/// What the body area of the detail view shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyPane {
+    /// The selected direction has no message or no body; the text explains.
+    Absent(String),
+    /// Body has no committed bytes; nothing needs to be read.
+    Empty,
+    /// A window read is in flight.
+    Loading {
+        offset: u64,
+    },
+    Ready(Box<BodyWindow>),
+    Failed(String),
+}
+
+/// A loaded exchange detail and the body window of the selected direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedDetail {
+    pub detail: ExchangeDetail,
+    pub direction: MessageDirection,
+    pub body: BodyPane,
+}
+
+impl LoadedDetail {
+    /// Revision whose body is shown, if that message exists.
+    pub fn revision(&self) -> Option<&MessageRevision> {
+        match self.direction {
+            MessageDirection::Request => Some(&self.detail.request),
+            MessageDirection::Response => self.detail.response.as_ref(),
+        }
+    }
+
+    /// Body metadata of the shown direction, if it has a body.
+    pub fn body_meta(&self) -> Option<&BodyMeta> {
+        self.revision().and_then(|r| r.body.as_ref())
+    }
+}
+
+/// Visible state of the request/response inspector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetailPane {
+    /// Nothing selected.
+    Empty,
+    /// Headers are being read for the selected exchange.
+    Loading {
+        exchange_id: ExchangeId,
+    },
+    Failed {
+        exchange_id: ExchangeId,
+        message: String,
+    },
+    Loaded(Box<LoadedDetail>),
+}
+
+/// Whether an accepted result was applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accepted {
+    Applied,
+    /// Tagged with a previous session, selection, revision or window and
+    /// discarded.
+    Stale,
+}
+
+/// Pages kept in memory by default. Pages scrolled far away are evicted and
+/// read again by their recorded cursor when they come back into view, so the
+/// table never holds a whole large history.
+pub const DEFAULT_RESIDENT_PAGES: usize = 8;
+
+/// One history page: its keyset cursor, size and rows when resident.
+#[derive(Debug)]
+struct PageSlot {
+    /// Cursor the page is read with. Page 0 is read below `high_water + 1`
+    /// after the first load, so a refetch never includes later arrivals.
+    before_seq: Option<i64>,
+    len: usize,
+    last_seq: i64,
+    rows: Option<Vec<ExchangeSummary>>,
+    /// Why the last refill of this evicted page failed. A failed page is not
+    /// read again until [`BrowseSession::retry_failed_pages`].
+    error: Option<String>,
+}
+
+/// History and detail browsing state of one open project.
+#[derive(Debug)]
+pub struct BrowseSession {
+    session: u64,
+    project_id: ProjectId,
+    page_size: usize,
+    max_resident_pages: usize,
+    pages: Vec<PageSlot>,
+    row_count: usize,
+    /// Row index of every resident exchange.
+    index: HashMap<ExchangeId, usize>,
+    high_water: Option<i64>,
+    exhausted: bool,
+    appending: Option<PageRequest>,
+    refilling: Vec<PageRequest>,
+    /// Why the last append failed. No further page is appended until
+    /// [`BrowseSession::retry_failed_pages`].
+    append_error: Option<String>,
+    viewport: Range<usize>,
+    selected: Option<ExchangeId>,
+    selected_row: Option<usize>,
+    generation: u64,
+    detail: DetailPane,
+    window_in_flight: Option<BodyWindowRequest>,
+    stale_discarded: u64,
+}
+
+impl BrowseSession {
+    /// Starts browsing a project. `session` must differ from every earlier
+    /// session of the same process, including a reopen of the same project,
+    /// so late results of an old session are recognized.
+    pub fn new(session: u64, project_id: ProjectId, page_size: usize) -> Self {
+        Self::with_residency(session, project_id, page_size, DEFAULT_RESIDENT_PAGES)
+    }
+
+    /// Like [`new`](Self::new) with an explicit bound on resident pages
+    /// (at least 2).
+    pub fn with_residency(
+        session: u64,
+        project_id: ProjectId,
+        page_size: usize,
+        max_resident_pages: usize,
+    ) -> Self {
+        Self {
+            session,
+            project_id,
+            page_size: page_size.max(1),
+            max_resident_pages: max_resident_pages.max(2),
+            pages: Vec::new(),
+            row_count: 0,
+            index: HashMap::new(),
+            high_water: None,
+            exhausted: false,
+            appending: None,
+            refilling: Vec::new(),
+            append_error: None,
+            viewport: 0..0,
+            selected: None,
+            selected_row: None,
+            generation: 0,
+            detail: DetailPane::Empty,
+            window_in_flight: None,
+            stale_discarded: 0,
+        }
+    }
+
+    pub const fn session(&self) -> u64 {
+        self.session
+    }
+
+    pub fn project_id(&self) -> &ProjectId {
+        &self.project_id
+    }
+
+    pub const fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    // --- history ---------------------------------------------------------
+
+    /// Next page to append below the oldest loaded row, or `None` when the
+    /// history is exhausted, an append is in flight or the last append
+    /// failed. Pass the result to [`accept_page`](Self::accept_page).
+    pub fn next_page_request(&mut self) -> Option<PageRequest> {
+        if self.exhausted || self.appending.is_some() || self.append_error.is_some() {
+            return None;
+        }
+        let request = PageRequest {
+            session: self.session,
+            page: self.pages.len(),
+            before_seq: self.pages.last().map(|p| p.last_seq),
+            limit: self.page_size,
+        };
+        self.appending = Some(request);
+        Some(request)
+    }
+
+    /// Records the rows the table shows and returns the page reads they need:
+    /// evicted pages under or next to the viewport, and the next page once
+    /// the viewport nears the end of the loaded history. A page whose read
+    /// failed is not requested again: the failure stays shown at its rows
+    /// until [`retry_failed_pages`](Self::retry_failed_pages), so repainting
+    /// the same rows issues no reads.
+    pub fn show_rows(&mut self, rows: Range<usize>) -> Vec<PageRequest> {
+        self.viewport = rows.clone();
+        let mut requests = Vec::new();
+        if !self.pages.is_empty() {
+            let first = (rows.start / self.page_size).saturating_sub(1);
+            let last = (rows.end / self.page_size + 1).min(self.pages.len() - 1);
+            for page in first..=last {
+                let slot = &self.pages[page];
+                if slot.rows.is_none()
+                    && slot.error.is_none()
+                    && !self.refilling.iter().any(|r| r.page == page)
+                {
+                    let request = PageRequest {
+                        session: self.session,
+                        page,
+                        before_seq: slot.before_seq,
+                        limit: self.page_size,
+                    };
+                    self.refilling.push(request);
+                    requests.push(request);
+                }
+            }
+        }
+        if rows.end + self.page_size / 2 >= self.row_count
+            && let Some(request) = self.next_page_request()
+        {
+            requests.push(request);
+        }
+        requests
+    }
+
+    /// Rows last reported by [`show_rows`](Self::show_rows).
+    pub fn viewport(&self) -> Range<usize> {
+        self.viewport.clone()
+    }
+
+    /// Reads every failed page again, wherever the viewport is: each failed
+    /// refill and the failed append. Clears a failure only when its read is
+    /// returned, so an empty result means nothing was failed. Pass each
+    /// result to [`accept_page`](Self::accept_page); a page read that fails
+    /// again records its failure again.
+    pub fn retry_failed_pages(&mut self) -> Vec<PageRequest> {
+        let mut requests = Vec::new();
+        for page in 0..self.pages.len() {
+            let slot = &mut self.pages[page];
+            if slot.error.is_none() || self.refilling.iter().any(|r| r.page == page) {
+                continue;
+            }
+            slot.error = None;
+            if slot.rows.is_some() {
+                continue;
+            }
+            let request = PageRequest {
+                session: self.session,
+                page,
+                before_seq: slot.before_seq,
+                limit: self.page_size,
+            };
+            self.refilling.push(request);
+            requests.push(request);
+        }
+        if self.append_error.take().is_some()
+            && let Some(request) = self.next_page_request()
+        {
+            requests.push(request);
+        }
+        requests
+    }
+
+    fn fail_page(&mut self, request: PageRequest, appended: bool, error: String) {
+        if appended {
+            self.append_error = Some(error);
+        } else {
+            self.pages[request.page].error = Some(error);
+        }
+    }
+
+    /// Applies a history page read for `request`.
+    pub fn accept_page(
+        &mut self,
+        request: PageRequest,
+        result: Result<Vec<ExchangeSummary>, ProjectError>,
+    ) -> Accepted {
+        let appended = self.appending == Some(request);
+        let refill = self.refilling.iter().position(|r| *r == request);
+        if request.session != self.session || (!appended && refill.is_none()) {
+            self.stale_discarded += 1;
+            return Accepted::Stale;
+        }
+        if appended {
+            self.appending = None;
+        }
+        if let Some(position) = refill {
+            self.refilling.swap_remove(position);
+        }
+        let page = match result {
+            Ok(page) => page,
+            Err(err) => {
+                self.fail_page(request, appended, err.to_string());
+                return Accepted::Applied;
+            }
+        };
+        let mut bound = request.before_seq;
+        for row in &page {
+            if bound.is_some_and(|b| row.seq >= b) {
+                let error = format!(
+                    "history page out of order at sequence {} (expected below {})",
+                    row.seq,
+                    bound.unwrap_or_default()
+                );
+                self.fail_page(request, appended, error);
+                return Accepted::Applied;
+            }
+            bound = Some(row.seq);
+        }
+        if appended {
+            if request.page == 0 {
+                self.high_water = page.first().map(|r| r.seq);
+            }
+            self.exhausted = page.len() < request.limit;
+            let Some(last) = page.last() else {
+                return Accepted::Applied;
+            };
+            let before_seq = if request.page == 0 {
+                self.high_water.map(|h| h + 1)
+            } else {
+                request.before_seq
+            };
+            let start = self.row_count;
+            self.row_count += page.len();
+            self.pages.push(PageSlot {
+                before_seq,
+                len: page.len(),
+                last_seq: last.seq,
+                rows: None,
+                error: None,
+            });
+            self.fill(request.page, start, page);
+        } else {
+            let slot = &self.pages[request.page];
+            if slot.rows.is_some() {
+                return Accepted::Applied;
+            }
+            if page.len() != slot.len || page.last().map(|r| r.seq) != Some(slot.last_seq) {
+                let error = format!(
+                    "history page {} changed between reads ({} rows ending at sequence {:?}, expected {} ending at {})",
+                    request.page,
+                    page.len(),
+                    page.last().map(|r| r.seq),
+                    slot.len,
+                    slot.last_seq
+                );
+                self.fail_page(request, false, error);
+                return Accepted::Applied;
+            }
+            self.fill(request.page, request.page * self.page_size, page);
+        }
+        self.evict();
+        Accepted::Applied
+    }
+
+    fn fill(&mut self, page: usize, start: usize, rows: Vec<ExchangeSummary>) {
+        for (offset, row) in rows.iter().enumerate() {
+            self.index.insert(row.id, start + offset);
+        }
+        if let Some(selected) = self.selected
+            && let Some(&row) = self.index.get(&selected)
+        {
+            self.selected_row = Some(row);
+        }
+        self.pages[page].rows = Some(rows);
+    }
+
+    /// Drops the resident pages farthest from the viewport beyond the
+    /// residency bound. Pages under the viewport stay.
+    fn evict(&mut self) {
+        let center = (self.viewport.start + self.viewport.end) / 2 / self.page_size;
+        let keep = self.viewport.start / self.page_size..=self.viewport.end / self.page_size;
+        loop {
+            let resident: Vec<usize> = (0..self.pages.len())
+                .filter(|&p| self.pages[p].rows.is_some())
+                .collect();
+            if resident.len() <= self.max_resident_pages {
+                return;
+            }
+            let Some(victim) = resident
+                .into_iter()
+                .filter(|p| !keep.contains(p))
+                .max_by_key(|&p| p.abs_diff(center))
+            else {
+                return;
+            };
+            if let Some(rows) = self.pages[victim].rows.take() {
+                for row in rows {
+                    self.index.remove(&row.id);
+                }
+            }
+        }
+    }
+
+    /// Highest sequence covered by this history, fixed by the first page.
+    /// Exchanges stored later have a larger sequence; they are not part of
+    /// this session's pages, including refetches of page 0.
+    pub const fn high_water(&self) -> Option<i64> {
+        self.high_water
+    }
+
+    pub const fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    pub fn page_loading(&self) -> bool {
+        self.appending.is_some() || !self.refilling.is_empty()
+    }
+
+    /// Pages appended so far.
+    pub fn pages_loaded(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Pages whose rows are currently held.
+    pub fn resident_pages(&self) -> usize {
+        self.pages.iter().filter(|p| p.rows.is_some()).count()
+    }
+
+    /// Summary rows currently held.
+    pub fn resident_rows(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Why the last append failed: no further page is read below the
+    /// loaded rows until [`retry_failed_pages`](Self::retry_failed_pages).
+    pub fn append_error(&self) -> Option<&str> {
+        self.append_error.as_deref()
+    }
+
+    /// Why the evicted page holding row `index` could not be read again.
+    pub fn row_error(&self, index: usize) -> Option<&str> {
+        self.pages.get(index / self.page_size)?.error.as_deref()
+    }
+
+    /// First paging failure, if any: the append failure, else the failure of
+    /// the lowest failed page.
+    pub fn page_error(&self) -> Option<&str> {
+        self.append_error
+            .as_deref()
+            .or_else(|| self.pages.iter().find_map(|p| p.error.as_deref()))
+    }
+
+    /// Whether every page of the history was read: the end was reached and
+    /// no page read is failed.
+    pub fn complete(&self) -> bool {
+        self.exhausted && self.page_error().is_none()
+    }
+
+    /// Rows paged so far, resident or not.
+    pub const fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// Summary at `index`, if its page is resident.
+    pub fn row(&self, index: usize) -> Option<&ExchangeSummary> {
+        self.pages
+            .get(index / self.page_size)?
+            .rows
+            .as_ref()?
+            .get(index % self.page_size)
+    }
+
+    /// Row index of a resident exchange.
+    pub fn row_of(&self, id: ExchangeId) -> Option<usize> {
+        self.index.get(&id).copied()
+    }
+
+    /// Results discarded because they arrived for an outdated request.
+    pub const fn stale_discarded(&self) -> u64 {
+        self.stale_discarded
+    }
+
+    // --- selection and detail -------------------------------------------
+
+    pub const fn selected(&self) -> Option<ExchangeId> {
+        self.selected
+    }
+
+    /// Row of the selection. Rows never move within a session, so this stays
+    /// valid while the selected row's page is evicted.
+    pub const fn selected_row(&self) -> Option<usize> {
+        self.selected_row
+    }
+
+    pub fn detail(&self) -> &DetailPane {
+        &self.detail
+    }
+
+    /// Selects the exchange at a resident row.
+    pub fn select_row(&mut self, row: usize) -> Option<DetailRequest> {
+        let id = self.row(row)?.id;
+        self.select(Some(id))
+    }
+
+    /// Changes the selection. Returns the detail read to run, or `None` when
+    /// the selection did not change or was cleared. Any detail or window read
+    /// for the previous selection becomes stale.
+    pub fn select(&mut self, id: Option<ExchangeId>) -> Option<DetailRequest> {
+        if self.selected == id {
+            return None;
+        }
+        self.selected = id;
+        self.selected_row = id.and_then(|id| self.row_of(id));
+        self.generation += 1;
+        self.window_in_flight = None;
+        let Some(exchange_id) = id else {
+            self.detail = DetailPane::Empty;
+            return None;
+        };
+        self.detail = DetailPane::Loading { exchange_id };
+        Some(DetailRequest {
+            session: self.session,
+            generation: self.generation,
+            exchange_id,
+        })
+    }
+
+    /// Applies a detail read. On success, returns the first body window to
+    /// read for the default direction: the response body when one was
+    /// recorded, else the request body.
+    pub fn accept_detail(
+        &mut self,
+        request: DetailRequest,
+        result: Result<ExchangeDetail, ProjectError>,
+    ) -> (Accepted, Option<BodyWindowRequest>) {
+        if !self.is_current(request.session, request.generation, request.exchange_id)
+            || !matches!(self.detail, DetailPane::Loading { exchange_id } if exchange_id == request.exchange_id)
+        {
+            self.stale_discarded += 1;
+            return (Accepted::Stale, None);
+        }
+        let detail = match result {
+            Ok(detail) if detail.summary.id == request.exchange_id => detail,
+            Ok(detail) => {
+                self.detail = DetailPane::Failed {
+                    exchange_id: request.exchange_id,
+                    message: format!(
+                        "read returned exchange {} instead of {}",
+                        detail.summary.id, request.exchange_id
+                    ),
+                };
+                return (Accepted::Applied, None);
+            }
+            Err(err) => {
+                self.detail = DetailPane::Failed {
+                    exchange_id: request.exchange_id,
+                    message: err.to_string(),
+                };
+                return (Accepted::Applied, None);
+            }
+        };
+        let direction = if detail
+            .response
+            .as_ref()
+            .is_some_and(|r| r.body.as_ref().is_some_and(|b| b.committed_len > 0))
+            || detail
+                .request
+                .body
+                .as_ref()
+                .is_none_or(|b| b.committed_len == 0)
+                && detail.response.is_some()
+        {
+            MessageDirection::Response
+        } else {
+            MessageDirection::Request
+        };
+        self.detail = DetailPane::Loaded(Box::new(LoadedDetail {
+            detail,
+            direction,
+            body: BodyPane::Empty,
+        }));
+        let window = self.request_window(0);
+        (Accepted::Applied, window)
+    }
+
+    /// Switches the body view to the other message direction and returns the
+    /// window to read, if any.
+    pub fn set_direction(&mut self, direction: MessageDirection) -> Option<BodyWindowRequest> {
+        let DetailPane::Loaded(loaded) = &mut self.detail else {
+            return None;
+        };
+        if loaded.direction == direction {
+            return None;
+        }
+        loaded.direction = direction;
+        self.window_in_flight = None;
+        self.request_window(0)
+    }
+
+    /// Moves the body window by `delta` windows within the committed body.
+    pub fn step_window(&mut self, delta: i64) -> Option<BodyWindowRequest> {
+        let DetailPane::Loaded(loaded) = &self.detail else {
+            return None;
+        };
+        let BodyPane::Ready(window) = &loaded.body else {
+            return None;
+        };
+        let len = BODY_WINDOW_LEN as u64;
+        let last_start = window.committed_len.saturating_sub(1) / len * len;
+        let target = if delta >= 0 {
+            window
+                .offset
+                .saturating_add(delta.unsigned_abs().saturating_mul(len))
+                .min(last_start)
+        } else {
+            window
+                .offset
+                .saturating_sub(delta.unsigned_abs().saturating_mul(len))
+        };
+        if target == window.offset {
+            return None;
+        }
+        self.request_window(target)
+    }
+
+    /// Requests the window containing absolute `offset` of the shown body.
+    /// The window start is aligned to [`BODY_WINDOW_LEN`], so hex rows keep
+    /// absolute 16-byte alignment.
+    pub fn request_window(&mut self, offset: u64) -> Option<BodyWindowRequest> {
+        let session = self.session;
+        let generation = self.generation;
+        let DetailPane::Loaded(loaded) = &mut self.detail else {
+            return None;
+        };
+        let exchange_id = loaded.detail.summary.id;
+        let direction = loaded.direction;
+        let Some(revision) = loaded.revision() else {
+            loaded.body = BodyPane::Absent(match loaded.detail.summary.state {
+                ExchangeState::Active => "No response recorded yet.".to_string(),
+                state => format!(
+                    "No response was recorded; the exchange ended as {}.",
+                    exchange_state_label(state)
+                ),
+            });
+            self.window_in_flight = None;
+            return None;
+        };
+        let revision_id = revision.id;
+        let Some(meta) = revision.body.as_ref() else {
+            loaded.body =
+                BodyPane::Absent(format!("The {} has no body.", direction_label(direction)));
+            self.window_in_flight = None;
+            return None;
+        };
+        if meta.committed_len == 0 {
+            loaded.body = BodyPane::Empty;
+            self.window_in_flight = None;
+            return None;
+        }
+        let len = BODY_WINDOW_LEN as u64;
+        let aligned = offset.min(meta.committed_len - 1) / len * len;
+        let request = BodyWindowRequest {
+            session,
+            generation,
+            exchange_id,
+            direction,
+            revision_id,
+            body_id: meta.id,
+            offset: aligned,
+            len: BODY_WINDOW_LEN,
+        };
+        loaded.body = BodyPane::Loading { offset: aligned };
+        self.window_in_flight = Some(request);
+        Some(request)
+    }
+
+    /// Applies a body window read.
+    pub fn accept_window(
+        &mut self,
+        request: BodyWindowRequest,
+        result: Result<BodyWindow, ProjectError>,
+    ) -> Accepted {
+        if !self.is_current(request.session, request.generation, request.exchange_id)
+            || self.window_in_flight != Some(request)
+        {
+            self.stale_discarded += 1;
+            return Accepted::Stale;
+        }
+        let DetailPane::Loaded(loaded) = &mut self.detail else {
+            self.stale_discarded += 1;
+            return Accepted::Stale;
+        };
+        let current = loaded
+            .revision()
+            .and_then(|r| r.body.as_ref().map(|b| (r.id, b.id)));
+        if loaded.direction != request.direction
+            || current != Some((request.revision_id, request.body_id))
+        {
+            self.stale_discarded += 1;
+            return Accepted::Stale;
+        }
+        self.window_in_flight = None;
+        loaded.body = match result {
+            Ok(window) if window.offset == request.offset => BodyPane::Ready(Box::new(window)),
+            Ok(window) => BodyPane::Failed(format!(
+                "read returned offset {} instead of {}",
+                window.offset, request.offset
+            )),
+            Err(err) => BodyPane::Failed(err.to_string()),
+        };
+        Accepted::Applied
+    }
+
+    fn is_current(&self, session: u64, generation: u64, exchange_id: ExchangeId) -> bool {
+        session == self.session
+            && generation == self.generation
+            && self.selected == Some(exchange_id)
+    }
+}
+
+// --- presentation helpers ----------------------------------------------------
+
+/// `00000010  48 65 6c 6c 6f 00 ff ..  |Hello..|`
+pub fn hex_row(offset: u64, bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(80);
+    let _ = write!(s, "{offset:08x}  ");
+    for i in 0..HEX_ROW_LEN {
+        match bytes.get(i) {
+            Some(b) => {
+                let _ = write!(s, "{b:02x} ");
+            }
+            None => s.push_str("   "),
+        }
+        if i == 7 {
+            s.push(' ');
+        }
+    }
+    s.push_str(" |");
+    for &b in bytes {
+        s.push(if b.is_ascii_graphic() || b == b' ' {
+            b as char
+        } else {
+            '.'
+        });
+    }
+    s.push('|');
+    s
+}
+
+/// Clipboard form of a byte range: lowercase hex pairs separated by spaces.
+/// Lossless for every byte value, including NUL and invalid UTF-8.
+pub fn hex_copy(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Inverse of [`hex_copy`].
+pub fn parse_hex_copy(text: &str) -> Option<Vec<u8>> {
+    text.split_ascii_whitespace()
+        .map(|p| u8::from_str_radix(p, 16).ok())
+        .collect()
+}
+
+/// Unambiguous display of a raw header value: valid UTF-8 text is shown as
+/// is, while control bytes, backslashes and invalid UTF-8 are escaped as
+/// `\xNN` (`\\` for a backslash), so distinct stored values never render the
+/// same.
+pub fn escape_header_value(value: &[u8]) -> String {
+    let mut out = String::with_capacity(value.len());
+    for chunk in value.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                c if c.is_control() && (c as u32) < 0x100 => {
+                    let _ = write!(out, "\\x{:02x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        for b in chunk.invalid() {
+            let _ = write!(out, "\\x{b:02x}");
+        }
+    }
+    out
+}
+
+/// Decoded text of one body window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextPreview {
+    /// Encoding the bytes were decoded with.
+    pub encoding: &'static str,
+    /// Visual rows, each at most [`TEXT_ROW_CHARS`] characters. NUL and other
+    /// C0 controls are shown as Unicode control pictures, invalid sequences
+    /// as U+FFFD. The source bytes are unchanged.
+    pub rows: Vec<String>,
+    /// Invalid UTF-8 sequences inside the window.
+    pub decode_errors: usize,
+    /// Absolute byte offset of the first invalid sequence.
+    pub first_error_offset: Option<u64>,
+    /// Continuation bytes at the window start that belong to a character
+    /// begun in the previous window.
+    pub leading_continuation: usize,
+    /// Bytes at the window end that begin a character completed in the next
+    /// window.
+    pub trailing_incomplete: usize,
+}
+
+/// Decodes a body window as UTF-8. `offset` is the window's absolute start;
+/// `more_follows` says whether committed bytes continue after it, so a
+/// character split across the window edge is not reported as an error.
+pub fn decode_text_window(bytes: &[u8], offset: u64, more_follows: bool) -> TextPreview {
+    let mut leading = 0;
+    if offset > 0 {
+        while leading < 3 && bytes.get(leading).is_some_and(|b| b & 0xC0 == 0x80) {
+            leading += 1;
+        }
+    }
+    let mut text = String::with_capacity(bytes.len());
+    for _ in 0..leading {
+        text.push('\u{FFFD}');
+    }
+    let mut errors = 0;
+    let mut first_error = None;
+    let mut trailing = 0;
+    let mut pos = leading;
+    let mut rest = &bytes[leading..];
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                push_visible(&mut text, s);
+                break;
+            }
+            Err(e) => {
+                let good = e.valid_up_to();
+                // `valid_up_to` guarantees this prefix is UTF-8.
+                push_visible(
+                    &mut text,
+                    std::str::from_utf8(&rest[..good]).unwrap_or_default(),
+                );
+                let bad = match e.error_len() {
+                    Some(bad) => bad,
+                    None if more_follows => {
+                        trailing = rest.len() - good;
+                        break;
+                    }
+                    // Incomplete sequence at the committed end of the body.
+                    None => rest.len() - good,
+                };
+                errors += 1;
+                first_error.get_or_insert(offset + (pos + good) as u64);
+                text.push('\u{FFFD}');
+                pos += good + bad;
+                rest = &rest[good + bad..];
+                if rest.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        let mut chars = line.chars().peekable();
+        if chars.peek().is_none() {
+            rows.push(String::new());
+        }
+        while chars.peek().is_some() {
+            rows.push(chars.by_ref().take(TEXT_ROW_CHARS).collect());
+        }
+    }
+    TextPreview {
+        encoding: "UTF-8",
+        rows,
+        decode_errors: errors,
+        first_error_offset: first_error,
+        leading_continuation: leading,
+        trailing_incomplete: trailing,
+    }
+}
+
+fn push_visible(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '\n' => out.push('\n'),
+            c if (c as u32) < 0x20 => {
+                out.push(char::from_u32(0x2400 + c as u32).unwrap_or('\u{FFFD}'))
+            }
+            '\u{7f}' => out.push('\u{2421}'),
+            c if c.is_control() => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+}
+
+pub const fn direction_label(direction: MessageDirection) -> &'static str {
+    match direction {
+        MessageDirection::Request => "request",
+        MessageDirection::Response => "response",
+    }
+}
+
+pub const fn exchange_state_label(state: ExchangeState) -> &'static str {
+    match state {
+        ExchangeState::Active => "in progress",
+        ExchangeState::Complete => "complete",
+        ExchangeState::Failed => "failed",
+        ExchangeState::Truncated => "truncated",
+        ExchangeState::Interrupted => "interrupted",
+    }
+}
+
+pub const fn capture_layer_label(layer: BodyCaptureLayer) -> &'static str {
+    match layer {
+        BodyCaptureLayer::PostTransferPreContentDecode => {
+            "after transfer framing, before content decoding"
+        }
+        BodyCaptureLayer::SyntheticUnframed => "synthetic, not observed on a wire",
+        BodyCaptureLayer::WireFramed => "raw wire-framed bytes",
+        BodyCaptureLayer::ContentDecoded => "content-decoded bytes",
+    }
+}
+
+/// Completeness of a body: complete, still streaming, or the committed prefix
+/// of a body that ended early, with its reason.
+pub fn body_completeness_label(meta: &BodyMeta) -> String {
+    body_state_text(
+        meta.committed_len,
+        meta.expected_len,
+        meta.completeness,
+        meta.terminal_reason.as_deref(),
+    )
+}
+
+pub fn body_state_text(
+    committed_len: u64,
+    expected_len: Option<u64>,
+    completeness: BodyCompleteness,
+    terminal_reason: Option<&str>,
+) -> String {
+    let of = expected_len.map_or(String::new(), |e| format!(" of {e} expected"));
+    let reason = terminal_reason.map_or(String::new(), |r| format!(" ({r})"));
+    match completeness {
+        BodyCompleteness::Complete => format!("complete, {committed_len} bytes"),
+        BodyCompleteness::InProgress => {
+            format!("still streaming, {committed_len}{of} bytes committed so far")
+        }
+        BodyCompleteness::Truncated => {
+            format!("truncated, {committed_len}{of} bytes committed{reason}")
+        }
+        BodyCompleteness::Interrupted => {
+            format!("interrupted, {committed_len}{of} bytes committed{reason}")
+        }
+        BodyCompleteness::Failed => {
+            format!("failed, {committed_len}{of} bytes committed{reason}")
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "browse_tests.rs"]
+mod store_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_copy_round_trips_every_byte() {
+        let all: Vec<u8> = (0..=255u8).chain([0, 0, 0xff, 0xc3, 0x28]).collect();
+        assert_eq!(parse_hex_copy(&hex_copy(&all)).unwrap(), all);
+    }
+
+    #[test]
+    fn hex_row_layout_uses_absolute_offsets() {
+        let row = hex_row(0x10010, b"Hello\0\xff");
+        assert!(row.starts_with("00010010  48 65 6c 6c 6f 00 ff"));
+        assert!(row.ends_with("|Hello..|"));
+    }
+
+    #[test]
+    fn header_escape_is_unambiguous() {
+        assert_eq!(escape_header_value(b"text/html"), "text/html");
+        assert_eq!(escape_header_value(b"a\xffb"), "a\\xffb");
+        assert_eq!(escape_header_value(b"a\\xffb"), "a\\\\xffb");
+        assert_eq!(escape_header_value(b"\0\t"), "\\x00\\x09");
+        assert_eq!(escape_header_value("café".as_bytes()), "café");
+    }
+
+    #[test]
+    fn decode_reports_errors_nul_and_offsets() {
+        let p = decode_text_window(b"ab\xc3(cd\0e", 100, false);
+        assert_eq!(p.decode_errors, 1);
+        assert_eq!(p.first_error_offset, Some(102));
+        assert_eq!(p.rows, vec!["ab\u{FFFD}(cd\u{2400}e".to_string()]);
+    }
+
+    #[test]
+    fn split_character_at_window_edges_is_not_an_error() {
+        let s = "aé".as_bytes(); // 61 c3 a9
+        let head = decode_text_window(&s[..2], 0, true);
+        assert_eq!(head.decode_errors, 0);
+        assert_eq!(head.trailing_incomplete, 1);
+        let tail = decode_text_window(&s[2..], 2, false);
+        assert_eq!(tail.decode_errors, 0);
+        assert_eq!(tail.leading_continuation, 1);
+        // At the committed end the incomplete sequence is an error.
+        let end = decode_text_window(&s[..2], 0, false);
+        assert_eq!(end.decode_errors, 1);
+        assert_eq!(end.first_error_offset, Some(1));
+    }
+
+    #[test]
+    fn long_line_is_split_into_bounded_rows() {
+        let big = vec![b'x'; TEXT_ROW_CHARS * 3 + 1];
+        let p = decode_text_window(&big, 0, false);
+        assert_eq!(p.rows.len(), 4);
+        assert!(p.rows.iter().all(|r| r.chars().count() <= TEXT_ROW_CHARS));
+    }
+}
