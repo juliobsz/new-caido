@@ -15,9 +15,12 @@
 //! 2. Detect the format read-only from the main file and committed WAL frames,
 //!    with no SQLite connection (see `inspect`).
 //! 3. Take the exclusive writer lock, then repeat detection under the claim.
-//! 4. Only then open SQLite read-write, keeping checkpoint-on-close disabled
-//!    until the project record validates. If SQLite still refuses the file,
-//!    the `-wal` and `-shm` files this open created are removed again.
+//! 4. Only then let SQLite validate the project record, on a probe connection
+//!    that never checkpoints or touches `-shm` (see `validate`). If SQLite
+//!    still refuses the file, the empty `-wal` and `-shm` files this open
+//!    created are removed again; the main file and existing sidecars are
+//!    byte-for-byte unchanged and only the `.lock` sidecar may remain.
+//! 5. Open the project's connection read-write.
 
 mod inspect;
 mod storage;
@@ -105,8 +108,9 @@ pub enum ProjectError {
     NotFound { path: PathBuf },
     /// Another writer, in this or another process, holds the project.
     Busy { path: PathBuf, lock_path: PathBuf },
-    /// A previous project action of this workbench is still running.
-    ActionInProgress { path: PathBuf },
+    /// A previous project action of this workbench is still running;
+    /// `running` describes it, for example `Opening a.wbproj…`.
+    ActionInProgress { running: String },
     /// The project was written by a newer format. Nothing was written.
     UnsupportedVersion {
         path: PathBuf,
@@ -157,18 +161,18 @@ impl ProjectError {
         }
     }
 
-    /// The path the failure refers to.
-    pub fn path(&self) -> &Path {
+    /// The path the failure refers to, if it concerns one project path.
+    pub fn path(&self) -> Option<&Path> {
         match self {
             Self::AlreadyExists { path }
             | Self::NotFound { path }
             | Self::Busy { path, .. }
-            | Self::ActionInProgress { path }
             | Self::UnsupportedVersion { path, .. }
             | Self::NotAProject { path, .. }
             | Self::NetworkFilesystem { path, .. }
             | Self::Io { path, .. }
-            | Self::Storage { path, .. } => path,
+            | Self::Storage { path, .. } => Some(path),
+            Self::ActionInProgress { .. } => None,
         }
     }
 }
@@ -189,10 +193,10 @@ impl fmt::Display for ProjectError {
                 path.display(),
                 lock_path.display()
             ),
-            Self::ActionInProgress { path } => write!(
+            Self::ActionInProgress { running } => write!(
                 f,
-                "Cannot act on {} yet: the previous project action is still running.",
-                path.display()
+                "Another project action is still running ({running}). \
+                 Try again when it finishes."
             ),
             Self::UnsupportedVersion {
                 path,
@@ -302,16 +306,17 @@ impl Project {
         check_format(&target, display)?;
 
         let created = storage::create_private_sidecars(&target, display)?;
-        match validate(&target, display) {
+        match validate(&target, display).and_then(|_| attach(&target, display)) {
             Ok((conn, info)) => Ok(Self {
                 conn,
                 _lock: lock,
                 info,
             }),
             Err(err) => {
-                // SQLite refused what the preflight accepted. The connection
-                // is closed without a checkpoint, so removing the empty
-                // sidecars this call created restores the directory.
+                // SQLite refused what the preflight accepted. Validation
+                // wrote nothing (see `validate`), so removing the empty
+                // sidecars this call created restores every file except the
+                // writer-lock sidecar, which is never deleted.
                 storage::remove_files(&created);
                 Err(err)
             }
@@ -345,12 +350,35 @@ fn check_format(target: &Path, display: &Path) -> Result<(), ProjectError> {
     }
 }
 
-/// Opens an existing project read-write and validates its record. The
-/// connection is dropped, without a checkpoint, if validation fails.
-fn validate(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo), ProjectError> {
+/// Reads and validates the project record on a probe connection that
+/// writes nothing, whether or not the project is accepted.
+///
+/// Exclusive locking mode, set before the first read, makes SQLite keep the
+/// WAL index in heap memory instead of the `-shm` file, so an existing
+/// `-shm` is never mapped or rewritten. Closing skips the checkpoint, and
+/// with the WAL persistent it neither truncates nor deletes the `-wal`.
+/// The caller opens the project's real connection only after this succeeds.
+fn validate(target: &Path, display: &Path) -> Result<ProjectInfo, ProjectError> {
     let conn = connect(target, display)?;
-    // Until the project validates, closing must not checkpoint the WAL into
-    // the main file.
+    set_checkpoint_on_close(&conn, false, display)?;
+    let mode: String = conn
+        .query_row("PRAGMA locking_mode = EXCLUSIVE", [], |row| row.get(0))
+        .map_err(|err| ProjectError::sqlite(display, err))?;
+    if !mode.eq_ignore_ascii_case("exclusive") {
+        return Err(ProjectError::NotAProject {
+            path: display.to_path_buf(),
+            reason: "SQLite refused exclusive access for validation",
+        });
+    }
+    read_info(&conn, target, display)
+}
+
+/// Opens the project's connection after [`validate`] accepted it. Reading
+/// the record again opens SQLite's WAL on this connection, which its close
+/// needs in order to checkpoint; until the read succeeds, closing must not
+/// checkpoint.
+fn attach(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo), ProjectError> {
+    let conn = connect(target, display)?;
     set_checkpoint_on_close(&conn, false, display)?;
     let info = read_info(&conn, target, display)?;
     set_checkpoint_on_close(&conn, true, display)?;

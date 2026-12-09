@@ -179,8 +179,8 @@ pub struct WorkbenchSnapshot {
 #[derive(Debug)]
 pub struct WorkbenchCore {
     project: Option<Project>,
-    /// Path and activity of the project job in flight, if any.
-    project_job: Option<(PathBuf, String)>,
+    /// Activity of the project job in flight, if any.
+    project_job: Option<String>,
     listener: ListenerState,
     filter_query: String,
     status_line: String,
@@ -248,7 +248,7 @@ impl WorkbenchCore {
     }
 
     fn project_state(&self) -> ProjectState {
-        if let Some((_, activity)) = &self.project_job {
+        if let Some(activity) = &self.project_job {
             return ProjectState::Busy(activity.clone());
         }
         self.project_info()
@@ -300,27 +300,26 @@ impl WorkbenchCore {
     /// then the snapshot reports [`ProjectState::Busy`] and further project
     /// actions are refused with [`ProjectError::ActionInProgress`].
     pub fn begin_project_job(&mut self, action: ProjectAction) -> Result<ProjectJob, ProjectError> {
-        if let Some((path, _)) = &self.project_job {
-            let err = ProjectError::ActionInProgress { path: path.clone() };
+        if let Some(running) = &self.project_job {
+            let err = ProjectError::ActionInProgress {
+                running: running.clone(),
+            };
             self.status_line = err.to_string();
             return Err(err);
         }
         let open = self.project_info();
-        let (path, activity) = match &action {
-            ProjectAction::Create(path) => (path.clone(), format!("Creating {}…", file_name(path))),
-            ProjectAction::Open(path) => (path.clone(), format!("Opening {}…", file_name(path))),
+        let activity = match &action {
+            ProjectAction::Create(path) => format!("Creating {}…", file_name(path)),
+            ProjectAction::Open(path) => format!("Opening {}…", file_name(path)),
             ProjectAction::Close => match open {
-                Some(info) => (
-                    info.path.clone(),
-                    format!("Closing {}…", info.display_name()),
-                ),
-                None => (PathBuf::new(), "Closing…".to_string()),
+                Some(info) => format!("Closing {}…", info.display_name()),
+                None => "Closing…".to_string(),
             },
         };
         if self.project.is_some() || !matches!(action, ProjectAction::Close) {
             self.status_line = activity.clone();
         }
-        self.project_job = Some((path, activity));
+        self.project_job = Some(activity);
         Ok(ProjectJob {
             previous: self.project.take(),
             action,

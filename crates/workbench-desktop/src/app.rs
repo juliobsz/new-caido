@@ -61,6 +61,9 @@ pub struct WorkbenchView {
     startup_pending: bool,
     /// Startup `--create`/`--open` failed; a smoke launch then exits 1.
     startup_failed: bool,
+    /// The window was asked to close while a project was open or a project
+    /// action was running; the app quits once the project is closed.
+    quit_requested: bool,
 }
 
 impl WorkbenchView {
@@ -87,7 +90,13 @@ impl WorkbenchView {
             smoke_completed: Rc::new(Cell::new(false)),
             startup_pending: false,
             startup_failed: false,
+            quit_requested: false,
         };
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            view.update(cx, |this, cx| this.request_quit(cx))
+                .unwrap_or(true)
+        });
         if let Some(startup) = startup {
             this.startup_pending = true;
             this.start_project_job(
@@ -116,6 +125,9 @@ impl WorkbenchView {
     }
 
     fn prompt_new_project(&mut self, cx: &mut Context<Self>) {
+        if self.quit_requested {
+            return;
+        }
         let suggested = format!("project.{PROJECT_FILE_EXTENSION}");
         let rx = cx.prompt_for_new_path(&self.dialog_directory(), Some(&suggested));
         cx.spawn(async move |this, cx| {
@@ -131,6 +143,9 @@ impl WorkbenchView {
     }
 
     fn prompt_open_project(&mut self, cx: &mut Context<Self>) {
+        if self.quit_requested {
+            return;
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -154,16 +169,57 @@ impl WorkbenchView {
     }
 
     // The core reports progress, success and failure in the status line.
+    // Once the window is closing, no new project action starts.
     fn create_project(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.start_project_job(ProjectAction::Create(path.to_path_buf()), cx);
+        if !self.quit_requested {
+            self.start_project_job(ProjectAction::Create(path.to_path_buf()), cx);
+        }
     }
 
     fn open_project(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.start_project_job(ProjectAction::Open(path.to_path_buf()), cx);
+        if !self.quit_requested {
+            self.start_project_job(ProjectAction::Open(path.to_path_buf()), cx);
+        }
     }
 
     fn close_project(&mut self, cx: &mut Context<Self>) {
-        self.start_project_job(ProjectAction::Close, cx);
+        if !self.quit_requested {
+            self.start_project_job(ProjectAction::Close, cx);
+        }
+    }
+
+    /// Handles a request to close the window, returning whether it may close
+    /// now. With nothing open and no project action running it may. Otherwise
+    /// the window stays up: a running action finishes, the open project is
+    /// closed (checkpointing its WAL and releasing the writer claim) on the
+    /// background executor, and then the app quits. A failed close still
+    /// quits; dropping the handle has released the claim by then.
+    fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.core.project_busy() && self.core.project_info().is_none() {
+            return true;
+        }
+        if !self.quit_requested {
+            self.quit_requested = true;
+            self.continue_quit(cx);
+        }
+        false
+    }
+
+    /// Advances a deferred quit after each finished project action.
+    fn continue_quit(&mut self, cx: &mut Context<Self>) {
+        if !self.quit_requested {
+            return;
+        }
+        if self.core.project_busy() {
+            self.report(
+                "Closing the window after the running project action finishes…".to_string(),
+                cx,
+            );
+        } else if self.core.project_info().is_some() {
+            self.start_project_job(ProjectAction::Close, cx);
+        } else {
+            cx.quit();
+        }
     }
 
     /// Runs a project action on the background executor; opening or closing a
@@ -185,6 +241,11 @@ impl WorkbenchView {
                     this.startup_failed = result.is_err();
                 }
                 this.refresh(cx);
+                if this.quit_requested && result.is_err() {
+                    // The window is about to go away with this message.
+                    eprintln!("workbench-desktop: {}", this.snapshot.status_line);
+                }
+                this.continue_quit(cx);
             })
             .ok();
         })
@@ -522,28 +583,19 @@ impl Render for WorkbenchView {
                                 eprintln!(
                                     "workbench-desktop: foreground ticks during startup project job: {ticks}"
                                 );
-                                // Close the project (checkpoint and release the
-                                // writer claim) off the UI thread before quitting.
-                                let job = view
-                                    .update(cx, |this, _| {
-                                        this.core.begin_project_job(ProjectAction::Close)
-                                    })
-                                    .ok()
-                                    .and_then(Result::ok);
-                                if let Some(job) = job {
-                                    let outcome = cx
-                                        .background_executor()
-                                        .spawn(async move { job.run() })
-                                        .await;
-                                    view.update(cx, |this, _| {
-                                        let _ = this.core.finish_project_job(outcome);
-                                    })
-                                    .ok();
-                                }
                                 if failed {
+                                    // A failed startup action leaves nothing open.
                                     std::process::exit(1);
                                 }
-                                cx.update(|cx| cx.quit());
+                                // Quit through the window-close path: an open
+                                // project is closed (checkpoint and writer
+                                // claim release) off the UI thread first.
+                                let close_now = view
+                                    .update(cx, |this, cx| this.request_quit(cx))
+                                    .unwrap_or(true);
+                                if close_now {
+                                    cx.update(|cx| cx.quit());
+                                }
                             })
                             .detach();
                         }

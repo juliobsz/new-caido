@@ -139,6 +139,21 @@ fn helper_process() {
             std::io::stdout().flush().unwrap();
             process::exit(0);
         }
+        // Try once to open the project and report the outcome.
+        "try-open" => {
+            let outcome = match Project::open(&path) {
+                Ok(project) => {
+                    project.close().unwrap();
+                    "opened".to_string()
+                }
+                Err(ProjectError::Busy { .. }) => "busy".to_string(),
+                Err(err) => format!("error {err}"),
+            };
+            println!(
+                "
+{READY} {outcome}"
+            );
+        }
         other => panic!("unknown helper mode {other}"),
     }
 }
@@ -201,6 +216,14 @@ impl Helper {
     fn wait(mut self) {
         assert!(self.child.wait().unwrap().success());
     }
+}
+
+/// What an independent process gets when it tries to open `path` once.
+fn external_open(path: &Path) -> String {
+    let helper = spawn_helper("try-open", path);
+    let outcome = helper.ready_line[READY.len()..].trim().to_string();
+    helper.wait();
+    outcome
 }
 
 /// The OS may take a moment to release a terminated process's locks.
@@ -682,6 +705,182 @@ fn damaged_and_rollback_journal_files_are_refused_before_the_lock() {
     assert_eq!(snapshot(&dir.0), before, "the project files stay unchanged");
 }
 
+/// Keeps `-wal` and `-shm` when `conn` closes, as projects do.
+fn persist_wal(conn: &Connection) {
+    use rusqlite::ffi;
+    let mut enabled: std::ffi::c_int = 1;
+    // SAFETY: `conn` owns a live handle and `enabled` outlives the call.
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&raw mut enabled).cast(),
+        )
+    };
+    assert_eq!(rc, ffi::SQLITE_OK);
+}
+
+/// A WAL-mode project-like database with `page_size` pages, checkpointed at
+/// `user_version = main_version`, then a commit setting `wal_version` that
+/// stays only in the persistent `-wal` file next to `-shm`.
+fn wal_fixture(path: &Path, page_size: u32, main_version: u32, wal_version: u32) {
+    let conn = Connection::open(path).unwrap();
+    persist_wal(&conn);
+    conn.execute_batch(&format!(
+        "PRAGMA page_size = {page_size};
+         PRAGMA journal_mode = WAL;
+         PRAGMA application_id = {PROJECT_APPLICATION_ID};
+         PRAGMA user_version = {main_version};
+         CREATE TABLE project (singleton INTEGER PRIMARY KEY, project_id TEXT, created_at_ms INTEGER);
+         INSERT INTO project VALUES (1, '0123456789abcdef0123456789abcdef', 1);
+         PRAGMA wal_checkpoint(TRUNCATE);"
+    ))
+    .unwrap();
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA wal_autocheckpoint = 0;
+         PRAGMA user_version = {wal_version};
+         CREATE TABLE later (x);"
+    ))
+    .unwrap();
+}
+
+/// Gemini B2: a newer main file next to a WAL with another page size. SQLite
+/// applies that WAL anyway and reads its old page 1, so it sees v1 and the
+/// open used to proceed and checkpoint into the v2 file. The newer version
+/// is refused and every file stays byte-identical, with no lock created.
+#[test]
+fn newer_main_file_with_a_mismatched_wal_is_refused_unchanged() {
+    let source_dir = TempDir::new("pagesize-source");
+    let small = source_dir.join("small.db");
+    wal_fixture(&small, 1024, 1, 1);
+    let small_wal = fs::read(with_suffix(&small, "-wal")).unwrap();
+    assert_eq!(be_u32(&small_wal, 8), 1024);
+
+    for main_version in [2, 1] {
+        let dir = TempDir::new("pagesize");
+        let path = dir.join("p.wbproj");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA page_size = 4096;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA application_id = {PROJECT_APPLICATION_ID};
+                 PRAGMA user_version = {main_version};
+                 CREATE TABLE future_sentinel (value TEXT);"
+            ))
+            .unwrap();
+        }
+        assert_eq!(header_u32(&path, 60), main_version);
+        assert_eq!(snapshot(&dir.0).len(), 1, "checkpointed, no sidecars");
+        assert_eq!(
+            sqlite_user_version(&path, Some(&small_wal)).unwrap(),
+            1,
+            "bundled SQLite reads the 1024-byte-page WAL over the 4096-byte-page file"
+        );
+        fs::write(with_suffix(&path, "-wal"), &small_wal).unwrap();
+
+        let before = snapshot(&dir.0);
+        let result = Project::open(&path);
+        if main_version == 2 {
+            assert_unsupported(result, 2);
+        } else {
+            match result {
+                Err(ProjectError::NotAProject { reason, .. }) => {
+                    assert!(reason.contains("page size"), "{reason}");
+                }
+                other => panic!("expected NotAProject, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            snapshot(&dir.0),
+            before,
+            "main v{main_version}: nothing may change or appear"
+        );
+    }
+}
+
+/// Gemini B2: a truncated main file passed preflight. SQLite refuses it as
+/// corrupt only after opening; the preflight now refuses it first.
+#[test]
+fn truncated_main_file_is_refused_before_the_lock() {
+    let source_dir = TempDir::new("truncated-source");
+    let source = source_dir.join("t.wbproj");
+    Project::create(&source).unwrap().close().unwrap();
+    {
+        let conn = Connection::open(&source).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bulk (data BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+             INSERT INTO bulk SELECT randomblob(3000) FROM n;",
+        )
+        .unwrap();
+    }
+    let page_size = u64::from(u16::from_be_bytes(
+        fs::read(&source).unwrap()[16..18].try_into().unwrap(),
+    ));
+    let full = fs::metadata(&source).unwrap().len();
+    assert!(full >= 4 * page_size);
+
+    for cut in [
+        page_size / 2,
+        page_size,
+        page_size + page_size / 2,
+        full - page_size,
+    ] {
+        let dir = TempDir::new("truncated");
+        let path = dir.join("t.wbproj");
+        fs::copy(&source, &path).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(cut)
+            .unwrap();
+        assert!(
+            sqlite_user_version(&path, None).is_err(),
+            "bundled SQLite refuses the file cut to {cut} bytes"
+        );
+        let before = snapshot(&dir.0);
+        match Project::open(&path) {
+            Err(ProjectError::NotAProject { reason, .. }) => {
+                assert!(reason.contains("truncated"), "{cut} bytes: {reason}");
+            }
+            other => panic!("{cut} bytes: expected NotAProject, got {other:?}"),
+        }
+        assert_eq!(snapshot(&dir.0), before, "{cut} bytes: nothing may change");
+    }
+}
+
+/// Gemini B2: schema formats SQLite refuses and text encodings a project is
+/// never created with passed preflight and were refused only by SQLite.
+#[test]
+fn invalid_schema_format_or_text_encoding_is_refused_before_the_lock() {
+    for (name, offset, value) in [
+        ("schema format 5", 44, 5u32),
+        ("schema format 0", 44, 0),
+        ("UTF-16le", 56, 2),
+        ("encoding 0", 56, 0),
+    ] {
+        let dir = TempDir::new("header-field");
+        let path = dir.join("f.wbproj");
+        Project::create(&path).unwrap().close().unwrap();
+        fs::remove_file(with_suffix(&path, LOCK_SUFFIX)).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        fs::write(&path, &bytes).unwrap();
+
+        let before = snapshot(&dir.0);
+        assert_not_a_project(Project::open(&path));
+        assert_eq!(snapshot(&dir.0), before, "{name}: nothing may change");
+    }
+}
+
 /// A file only SQLite can refuse: the header is a v1 WAL project, but the
 /// project record is missing. The open is refused after the claim; the
 /// sidecars it created are removed again and only the `.lock` file remains.
@@ -706,6 +905,54 @@ fn late_refusal_removes_the_sidecars_it_created() {
     let lock_name = format!("hollow.wbproj{LOCK_SUFFIX}");
     assert!(after.remove(&lock_name).is_some());
     assert_eq!(after, before);
+}
+
+/// Gemini B2: the same refusal with committed WAL frames and an existing
+/// `-shm` file. SQLite's read-write connection used to rewrite the `-shm`
+/// wal-index during the refusal. The only permitted effect of a refusal
+/// that only SQLite can make is a new, empty, user-private `.lock` sidecar;
+/// the main file, `-wal` and `-shm` stay byte-identical.
+#[test]
+fn late_refusal_leaves_existing_wal_and_shm_unchanged() {
+    let dir = TempDir::new("late-refusal-shm");
+    let path = dir.join("hollow.wbproj");
+    {
+        let conn = Connection::open(&path).unwrap();
+        persist_wal(&conn);
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA application_id = {PROJECT_APPLICATION_ID};
+             PRAGMA user_version = 1;
+             CREATE TABLE unrelated (x);
+             PRAGMA wal_checkpoint(TRUNCATE);"
+        ))
+        .unwrap();
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO unrelated VALUES (1);")
+            .unwrap();
+    }
+    let before = snapshot(&dir.0);
+    let len = |suffix: &str| before[&format!("hollow.wbproj{suffix}")].len();
+    assert!(len("-wal") > 32, "the WAL holds a commit");
+    assert!(len("-shm") > 0, "an existing wal-index");
+
+    for attempt in 0..2 {
+        assert_not_a_project(Project::open(&path));
+        let mut after = snapshot(&dir.0);
+        let lock = after
+            .remove(&format!("hollow.wbproj{LOCK_SUFFIX}"))
+            .expect("the writer-lock sidecar");
+        assert!(lock.is_empty());
+        assert!(is_user_private(&with_suffix(&path, LOCK_SUFFIX)).unwrap());
+        assert_eq!(
+            after, before,
+            "attempt {attempt}: files must be byte-identical"
+        );
+    }
 }
 
 // --- writer exclusion -----------------------------------------------------------
@@ -813,6 +1060,86 @@ fn second_writer_in_same_process_gets_busy() {
     Project::open(&path).unwrap();
 }
 
+/// Gemini B1: POSIX record locks belong to the process and the inode, and
+/// closing *any* descriptor of that inode drops them. A second name for a
+/// held lock file used to pass the path-keyed registry; the alias open then
+/// either "succeeded" as a second writer or, on closing, silently released
+/// the first writer's claim. Every alias must be refused, and an
+/// independent process must still find the project busy afterwards.
+#[test]
+fn aliases_of_a_held_lock_file_are_refused_and_keep_the_claim() {
+    let dir = TempDir::new("lock-alias");
+    let path = dir.join("held.wbproj");
+    Project::create(&path).unwrap().close().unwrap();
+    // A separate, valid project file whose lock sidecar is a second name
+    // for the held project's lock file.
+    let alias = dir.join("alias.wbproj");
+    fs::copy(&path, &alias).unwrap();
+    fs::hard_link(
+        with_suffix(&path, LOCK_SUFFIX),
+        with_suffix(&alias, LOCK_SUFFIX),
+    )
+    .unwrap();
+
+    let holder = Project::open(&path).unwrap();
+    for attempt in 0..3 {
+        let result = Project::open(&alias);
+        assert!(
+            matches!(result, Err(ProjectError::Busy { .. })),
+            "attempt {attempt}: an alias of a held lock file must be busy, got {result:?}"
+        );
+        drop(result);
+        assert_eq!(
+            external_open(&path),
+            "busy",
+            "attempt {attempt}: the alias attempt must not release the holder's claim"
+        );
+    }
+
+    // Another letter case names the same files on a case-insensitive volume
+    // (the Windows and macOS defaults).
+    let upper = dir.join("HELD.WBPROJ");
+    if upper.exists() {
+        let result = Project::open(&upper);
+        assert!(
+            matches!(result, Err(ProjectError::Busy { .. })),
+            "a case variant must be busy, got {result:?}"
+        );
+        drop(result);
+        assert_eq!(external_open(&path), "busy");
+    }
+
+    holder.close().unwrap();
+    assert_eq!(external_open(&path), "opened");
+    Project::open(&alias).unwrap().close().unwrap();
+}
+
+/// A hard link to the database itself would give one database two lock
+/// files and two WAL files. Both names are refused before any claim.
+#[test]
+fn hard_linked_database_is_refused_unchanged() {
+    let dir = TempDir::new("db-alias");
+    let path = dir.join("linked.wbproj");
+    Project::create(&path).unwrap().close().unwrap();
+    fs::remove_file(with_suffix(&path, LOCK_SUFFIX)).unwrap();
+    let link = dir.join("other-name.wbproj");
+    fs::hard_link(&path, &link).unwrap();
+
+    let before = snapshot(&dir.0);
+    for name in [&path, &link] {
+        match Project::open(name) {
+            Err(ProjectError::NotAProject { reason, .. }) => {
+                assert!(reason.contains("hard link"), "{reason}");
+            }
+            other => panic!("expected NotAProject, got {other:?}"),
+        }
+    }
+    assert_eq!(snapshot(&dir.0), before, "no lock or sidecar may appear");
+
+    fs::remove_file(&link).unwrap();
+    Project::open(&path).unwrap().close().unwrap();
+}
+
 #[test]
 fn independent_process_holding_project_gets_actionable_busy_error() {
     let dir = TempDir::new("busy-process");
@@ -905,7 +1232,19 @@ fn project_jobs_run_on_another_thread_while_the_core_stays_usable() {
         core.begin_project_job(ProjectAction::Close),
         Err(ProjectError::ActionInProgress { .. })
     ));
-    assert!(core.snapshot().status_line.contains("still running"));
+    // Gemini B3: the refusal names the running action, never a stale or
+    // empty path.
+    let status = core.snapshot().status_line;
+    assert!(status.contains("still running"), "{status}");
+    assert!(status.contains("(Opening big.wbproj…)"), "{status}");
+    let err = core
+        .begin_project_job(ProjectAction::Open(dir.join("other.wbproj")))
+        .unwrap_err();
+    assert!(err.path().is_none());
+    assert!(
+        err.to_string().contains("Opening big.wbproj") && !err.to_string().contains("other.wbproj"),
+        "{err}"
+    );
 
     let run_elsewhere = |core: &mut WorkbenchCore, job: workbench_core::ProjectJob| {
         let started = Instant::now();

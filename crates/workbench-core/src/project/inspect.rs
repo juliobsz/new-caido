@@ -15,6 +15,20 @@
 //! before it reads a schema, and the effective header must select WAL mode.
 //! A file SQLite would refuse, or open in another journal mode, is therefore
 //! refused here, before the writer lock or any sidecar is created.
+//!
+//! Some checks are stricter than SQLite, because SQLite would read the files
+//! in a way that can damage them:
+//!
+//! - A newer format version in *either* committed copy of page 1 refuses the
+//!   project. SQLite applies a WAL even when its page size differs from the
+//!   database's, so it can read an old page 1 over a newer main file and
+//!   then checkpoint that mix into it.
+//! - A WAL whose page size differs from the main file's is refused.
+//! - The database must hold at least one page and the page count its header
+//!   promises (SQLite reports a shorter file as corrupt only after opening
+//!   it), must use schema format 1 to 4 and must be UTF-8, the only encoding
+//!   a project is created with.
+//!
 //! <https://www.sqlite.org/fileformat2.html#walformat>
 
 use std::fs::File;
@@ -25,8 +39,12 @@ use super::{PROJECT_APPLICATION_ID, PROJECT_FORMAT_VERSION};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const HEADER_LEN: usize = 100;
+const PAGE_COUNT_OFFSET: usize = 28;
+const SCHEMA_FORMAT_OFFSET: usize = 44;
+const TEXT_ENCODING_OFFSET: usize = 56;
 const USER_VERSION_OFFSET: usize = 60;
 const APPLICATION_ID_OFFSET: usize = 68;
+const VERSION_VALID_FOR_OFFSET: usize = 92;
 
 const WAL_MAGIC_LE: u32 = 0x377f_0682;
 const WAL_MAGIC_BE: u32 = 0x377f_0683;
@@ -57,18 +75,52 @@ pub(crate) fn inspect(db: &Path) -> io::Result<Verdict> {
     }
 
     let mut main = Vec::with_capacity(HEADER_LEN);
-    File::open(db)?
-        .take(HEADER_LEN as u64)
-        .read_to_end(&mut main)?;
+    let file = File::open(db)?;
+    let main_len = file.metadata()?.len();
+    file.take(HEADER_LEN as u64).read_to_end(&mut main)?;
     if let Some(reason) = unusable_header(&main) {
         return Ok(Verdict::NotAProject(reason));
     }
     // SQLite reads committed WAL frames whenever a `-wal` file exists, even
     // if the main header still selects a rollback journal.
-    Ok(match latest_committed_page1(&sidecar(db, "-wal"))? {
-        Some(from_wal) => classify(&from_wal),
-        None => classify(&main),
-    })
+    let wal = read_wal(&sidecar(db, "-wal"))?;
+    let from_wal = wal.as_ref().and_then(|wal| wal.page1);
+
+    // A newer format in either copy of page 1 is refused first.
+    let newer = [Some(&main[..]), from_wal.as_ref().map(|h| &h[..])]
+        .into_iter()
+        .flatten()
+        .filter(|header| {
+            unusable_header(header).is_none()
+                && be_u32(header, APPLICATION_ID_OFFSET) == PROJECT_APPLICATION_ID
+        })
+        .map(|header| be_u32(header, USER_VERSION_OFFSET))
+        .filter(|&found| found > PROJECT_FORMAT_VERSION)
+        .max();
+    if let Some(found) = newer {
+        return Ok(Verdict::Newer { found });
+    }
+
+    let header = from_wal.as_ref().map_or(&main[..], |h| &h[..]);
+    let verdict = classify(header);
+    if verdict != Verdict::Supported {
+        return Ok(verdict);
+    }
+    let size = page_size(&main);
+    if page_size(header) != size || wal.as_ref().is_some_and(|w| w.page_size != size) {
+        return Ok(Verdict::NotAProject(
+            "its write-ahead log does not match the database page size",
+        ));
+    }
+    // SQLite's page count: the size recorded by the last WAL commit, else
+    // the main file's length rounded up to whole pages.
+    let pages = wal
+        .and_then(|wal| wal.db_pages)
+        .map_or(main_len.div_ceil(u64::from(size)), u64::from);
+    if main_len < u64::from(size) || header_page_count(header).is_some_and(|n| n > pages) {
+        return Ok(Verdict::NotAProject("the database file is truncated"));
+    }
+    Ok(Verdict::Supported)
 }
 
 /// Classifies the effective database header.
@@ -81,10 +133,33 @@ fn classify(header: &[u8]) -> Verdict {
     }
     match be_u32(header, USER_VERSION_OFFSET) {
         0 => Verdict::NotAProject("project creation did not finish"),
-        PROJECT_FORMAT_VERSION if header[18] == 2 && header[19] == 2 => Verdict::Supported,
-        PROJECT_FORMAT_VERSION => Verdict::NotAProject("it is not in WAL journal mode"),
+        PROJECT_FORMAT_VERSION if header[18] != 2 || header[19] != 2 => {
+            Verdict::NotAProject("it is not in WAL journal mode")
+        }
+        PROJECT_FORMAT_VERSION if !(1..=4).contains(&be_u32(header, SCHEMA_FORMAT_OFFSET)) => {
+            Verdict::NotAProject("its database header is damaged")
+        }
+        PROJECT_FORMAT_VERSION if be_u32(header, TEXT_ENCODING_OFFSET) != 1 => {
+            Verdict::NotAProject("it does not use UTF-8 text encoding")
+        }
+        PROJECT_FORMAT_VERSION => Verdict::Supported,
         found => Verdict::Newer { found },
     }
+}
+
+fn page_size(header: &[u8]) -> u32 {
+    match u16::from_be_bytes([header[16], header[17]]) {
+        1 => 65_536,
+        size => u32::from(size),
+    }
+}
+
+/// The in-header database size, when SQLite trusts it: nonzero and written
+/// by the same change as the change counter.
+fn header_page_count(header: &[u8]) -> Option<u64> {
+    let pages = be_u32(header, PAGE_COUNT_OFFSET);
+    let current = header[24..28] == header[VERSION_VALID_FOR_OFFSET..VERSION_VALID_FOR_OFFSET + 4];
+    (pages != 0 && current).then_some(u64::from(pages))
 }
 
 /// Why SQLite would refuse to read a database with this header, if it would.
@@ -96,10 +171,7 @@ fn unusable_header(header: &[u8]) -> Option<&'static str> {
     if header.len() < HEADER_LEN || &header[..16] != SQLITE_MAGIC {
         return Some("it is not a SQLite database");
     }
-    let page_size = match u16::from_be_bytes([header[16], header[17]]) {
-        1 => 65_536,
-        size => u32::from(size),
-    };
+    let page_size = page_size(header);
     let damaged = !page_size.is_power_of_two()
         || !(512..=65_536).contains(&page_size)
         || !(1..=2).contains(&header[18])
@@ -128,9 +200,18 @@ fn has_hot_journal(db: &Path) -> io::Result<bool> {
     }
 }
 
-/// Returns the first 100 bytes of the newest committed page 1 in `wal`, or
-/// `None` when the WAL is absent, invalid or commits no page-1 frame.
-fn latest_committed_page1(wal: &Path) -> io::Result<Option<[u8; HEADER_LEN]>> {
+/// What SQLite's recovery takes from a valid WAL file.
+struct WalState {
+    page_size: u32,
+    /// First 100 bytes of the newest committed page 1, if any.
+    page1: Option<[u8; HEADER_LEN]>,
+    /// Database size in pages recorded by the last commit frame, if any.
+    db_pages: Option<u32>,
+}
+
+/// Reads the committed state of `wal`, or `None` when the WAL is absent or
+/// has an invalid header, which SQLite ignores and resets.
+fn read_wal(wal: &Path) -> io::Result<Option<WalState>> {
     let file = match File::open(wal) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -162,6 +243,7 @@ fn latest_committed_page1(wal: &Path) -> io::Result<Option<[u8; HEADER_LEN]>> {
     let mut frame = vec![0u8; WAL_FRAME_HEADER_LEN + page_size];
     let mut pending: Option<[u8; HEADER_LEN]> = None;
     let mut committed = None;
+    let mut db_pages = None;
     while read_exact_or_eof(&mut reader, &mut frame)? {
         // SQLite's recovery stops at a zero page number or foreign salts.
         if be_u32(&frame, 0) == 0 || frame[8..16] != header[16..24] {
@@ -181,12 +263,17 @@ fn latest_committed_page1(wal: &Path) -> io::Result<Option<[u8; HEADER_LEN]>> {
         }
         if be_u32(&frame, 4) != 0 {
             // Commit frame: everything since the previous commit is durable.
+            db_pages = Some(be_u32(&frame, 4));
             if let Some(page1) = pending.take() {
                 committed = Some(page1);
             }
         }
     }
-    Ok(committed)
+    Ok(Some(WalState {
+        page_size: page_size as u32,
+        page1: committed,
+        db_pages,
+    }))
 }
 
 fn wal_checksum(big_endian: bool, data: &[u8], (mut s0, mut s1): (u32, u32)) -> (u32, u32) {
@@ -236,6 +323,8 @@ mod tests {
         h[..16].copy_from_slice(SQLITE_MAGIC);
         h[16..18].copy_from_slice(&4096u16.to_be_bytes());
         h[18..24].copy_from_slice(&[2, 2, 0, 64, 32, 32]);
+        h[SCHEMA_FORMAT_OFFSET..SCHEMA_FORMAT_OFFSET + 4].copy_from_slice(&4u32.to_be_bytes());
+        h[TEXT_ENCODING_OFFSET..TEXT_ENCODING_OFFSET + 4].copy_from_slice(&1u32.to_be_bytes());
         h[USER_VERSION_OFFSET..USER_VERSION_OFFSET + 4].copy_from_slice(&version.to_be_bytes());
         h[APPLICATION_ID_OFFSET..APPLICATION_ID_OFFSET + 4].copy_from_slice(&app_id.to_be_bytes());
         h
@@ -268,6 +357,47 @@ mod tests {
             classify(&rollback),
             Verdict::NotAProject("it is not in WAL journal mode")
         );
+        // Schema formats SQLite refuses or never writes, and any encoding a
+        // project is not created with.
+        let field = |offset: usize, value: u32| {
+            let mut h = header(PROJECT_APPLICATION_ID, 1);
+            h[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+            classify(&h)
+        };
+        for format in [0, 5, 255] {
+            assert_eq!(
+                field(SCHEMA_FORMAT_OFFSET, format),
+                Verdict::NotAProject("its database header is damaged"),
+                "schema format {format}"
+            );
+        }
+        for encoding in [0, 2, 3, 4] {
+            assert_eq!(
+                field(TEXT_ENCODING_OFFSET, encoding),
+                Verdict::NotAProject("it does not use UTF-8 text encoding"),
+                "text encoding {encoding}"
+            );
+        }
+        // A newer format is reported as such whatever its header fields.
+        let mut future = header(PROJECT_APPLICATION_ID, 2);
+        future[SCHEMA_FORMAT_OFFSET..SCHEMA_FORMAT_OFFSET + 4].copy_from_slice(&9u32.to_be_bytes());
+        assert_eq!(classify(&future), Verdict::Newer { found: 2 });
+    }
+
+    #[test]
+    fn trusted_header_page_count_needs_a_matching_change_counter() {
+        let mut h = header(PROJECT_APPLICATION_ID, 1);
+        assert_eq!(header_page_count(&h), None, "zero is never trusted");
+        h[PAGE_COUNT_OFFSET..PAGE_COUNT_OFFSET + 4].copy_from_slice(&7u32.to_be_bytes());
+        h[24..28].copy_from_slice(&3u32.to_be_bytes());
+        assert_eq!(
+            header_page_count(&h),
+            None,
+            "stale: written by an old version"
+        );
+        h[VERSION_VALID_FOR_OFFSET..VERSION_VALID_FOR_OFFSET + 4]
+            .copy_from_slice(&3u32.to_be_bytes());
+        assert_eq!(header_page_count(&h), Some(7));
     }
 
     #[test]

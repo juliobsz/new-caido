@@ -34,7 +34,27 @@ pub(crate) fn resolve_existing(display: &Path) -> Result<PathBuf, ProjectError> 
             reason: "it is not a regular file",
         });
     }
+    // The writer lock and SQLite's `-wal`/`-shm` files are named after the
+    // path, so a second hard link would give one database two independent
+    // locks and logs.
+    if hard_links(&target, &meta).map_err(|err| ProjectError::io(display, "inspect", err))? > 1 {
+        return Err(ProjectError::NotAProject {
+            path: display.to_path_buf(),
+            reason: "it has more than one hard link, so one writer lock cannot cover every name",
+        });
+    }
     Ok(target)
+}
+
+#[cfg(unix)]
+fn hard_links(_target: &Path, meta: &fs::Metadata) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(meta.nlink())
+}
+
+#[cfg(windows)]
+fn hard_links(target: &Path, _meta: &fs::Metadata) -> io::Result<u64> {
+    win::hard_links(target)
 }
 
 /// Resolves the destination of a new project. The path itself must not exist.
@@ -165,52 +185,91 @@ fn private_file(path: &Path, disposition: Disposition) -> io::Result<File> {
 /// exits.
 ///
 /// Record locks do not exclude the owning process, and closing *any*
-/// descriptor of the lock file in the process drops them. The process-wide
-/// `HELD` registry therefore provides in-process exclusion and guarantees
-/// that this module never opens a held lock file a second time. Nothing else
-/// in the process may open a `.lock` file. Windows uses `LockFileEx` through
-/// [`File::try_lock`], which is per handle and not inherited.
+/// descriptor of the lock file's inode in the process drops them. The
+/// process-wide `HELD` registry therefore provides in-process exclusion and
+/// guarantees that this module never opens a held lock file a second time.
+/// It is keyed by the lock file's device and inode, read with `stat` before
+/// any descriptor exists, so another name for the same file (a hard link, a
+/// bind mount or a different letter case on a case-insensitive volume) is
+/// refused without touching the held claim. Nothing else in the process may
+/// open a `.lock` file. Windows uses `LockFileEx` through [`File::try_lock`],
+/// which is per handle and not inherited, so a second handle is refused by
+/// the OS and closing it leaves the first claim intact.
 #[derive(Debug)]
 pub(crate) struct WriterLock {
     file: Option<File>,
-    lock_path: PathBuf,
+    key: LockKey,
+}
+
+/// Identity of a claimed lock file: device and inode on Unix, the path on
+/// Windows, where the OS lock itself refuses every other handle.
+#[cfg(unix)]
+type LockKey = (u64, u64);
+#[cfg(windows)]
+type LockKey = PathBuf;
+
+#[cfg(unix)]
+fn lock_key(meta: &fs::Metadata, _lock_path: &Path) -> LockKey {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(windows)]
+fn lock_key(_meta: &fs::Metadata, lock_path: &Path) -> LockKey {
+    lock_path.to_path_buf()
 }
 
 /// Lock files claimed by live [`WriterLock`]s in this process.
-static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static HELD: Mutex<Vec<LockKey>> = Mutex::new(Vec::new());
 
-fn held() -> MutexGuard<'static, Vec<PathBuf>> {
+fn held() -> MutexGuard<'static, Vec<LockKey>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl WriterLock {
     pub(crate) fn acquire(target: &Path, display: &Path) -> Result<Self, ProjectError> {
         let lock_path = sidecar(target, LOCK_SUFFIX);
+        let busy = || ProjectError::Busy {
+            path: display.to_path_buf(),
+            lock_path: lock_path.clone(),
+        };
         // Held across open and lock, so no thread in this process opens a
         // lock file whose record lock another handle here still owns.
         let mut held = held();
-        if held.contains(&lock_path) {
-            return Err(ProjectError::Busy {
-                path: display.to_path_buf(),
-                lock_path,
-            });
+        match fs::metadata(&lock_path) {
+            Ok(meta) if held.contains(&lock_key(&meta, &lock_path)) => return Err(busy()),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(ProjectError::io(
+                    display,
+                    "inspect the writer lock for",
+                    err,
+                ));
+            }
         }
         let file = private_file(&lock_path, Disposition::OpenOrCreate)
             .map_err(|err| ProjectError::io(display, "create the writer lock for", err))?;
+        let meta = file
+            .metadata()
+            .map_err(|err| ProjectError::io(display, "inspect the writer lock for", err))?;
+        let key = lock_key(&meta, &lock_path);
+        if held.contains(&key) {
+            // The name was switched to a held lock file between `stat` and
+            // `open`. Closing this descriptor would drop that claim, so leak
+            // it instead; this needs a concurrent rename of lock files.
+            std::mem::forget(file);
+            return Err(busy());
+        }
         match try_lock(&file) {
             Ok(true) => {}
-            Ok(false) => {
-                return Err(ProjectError::Busy {
-                    path: display.to_path_buf(),
-                    lock_path,
-                });
-            }
+            Ok(false) => return Err(busy()),
             Err(err) => return Err(ProjectError::io(display, "lock", err)),
         }
-        held.push(lock_path.clone());
+        held.push(key.clone());
         Ok(Self {
             file: Some(file),
-            lock_path,
+            key,
         })
     }
 }
@@ -218,9 +277,9 @@ impl WriterLock {
 impl Drop for WriterLock {
     fn drop(&mut self) {
         let mut held = held();
-        // Close, and so unlock, before the path can be claimed again here.
+        // Close, and so unlock, before the file can be claimed again here.
         drop(self.file.take());
-        held.retain(|path| path != &self.lock_path);
+        held.retain(|key| key != &self.key);
     }
 }
 
@@ -566,6 +625,20 @@ mod win {
         }
         // SAFETY: a fresh, owned file handle.
         Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    /// Number of hard links to the file at `path`.
+    pub(super) fn hard_links(path: &Path) -> io::Result<u64> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let file = File::open(path)?;
+        // SAFETY: all-zero is a valid `BY_HANDLE_FILE_INFORMATION`.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open for the call and `info` is a valid out pointer.
+        check(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) })?;
+        Ok(u64::from(info.nNumberOfLinks))
     }
 
     pub(super) fn is_user_private(path: &Path) -> io::Result<bool> {
