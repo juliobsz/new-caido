@@ -1,0 +1,17 @@
+# Standalone M4.1 filter qualification harness. Not a workspace member, so it
+# cannot change product builds; it links workbench-core by path.
+[package]
+name = "m41-filter-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+workbench-core = { path = "../../crates/workbench-core" }
+# Same pin as workbench-core; `hooks` adds the authorizer used for the body-read probe.
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup", "hooks"] }
+
+[profile.release]
+debug = false

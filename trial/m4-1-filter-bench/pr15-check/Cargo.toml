@@ -1,0 +1,15 @@
+# Product-path check of PR #15 (bab6d58) history filters on the 100k fixture.
+# Standalone: links an extracted, read-only copy of workbench-core at bab6d58
+# (see README `prepare` step); never builds or edits the product branch.
+[package]
+name = "m41-pr15-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+exclude = [".src-bab6d58"]
+
+[dependencies]
+workbench-core = { path = ".src-bab6d58/crates/workbench-core" }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup", "hooks"] }

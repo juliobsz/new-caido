@@ -1,0 +1,36 @@
+host index: before=false after=true user_version 3->3 first_open=366ms second_open=5ms quick_check=ok
+                                                                 rows=100000 pages=501 warm p50=0.382 p95=0.594 fresh p50=1.533 p95=1.961 drain=287.5ms
+method = GET                                                     rows= 16660 pages= 84 warm p50=0.453 p95=0.566 fresh p50=1.597 p95=2.577 drain=66.9ms
+host = api.fixture.test                                          rows=  6221 pages= 32 warm p50=0.369 p95=0.549 fresh p50=2.072 p95=2.808 drain=34.7ms
+status = 404                                                     rows=  8486 pages= 43 warm p50=0.490 p95=0.716 fresh p50=1.787 p95=2.279 drain=47.2ms
+method = POST and status = 500                                   rows=  1414 pages=  8 warm p50=3.174 p95=4.038 fresh p50=5.130 p95=6.948 drain=28.7ms
+method = GET and host = cdn.fixture.test                         rows=  1121 pages=  6 warm p50=4.370 p95=5.197 fresh p50=6.359 p95=7.790 drain=22.7ms
+method = DELETE and host = admin.fixture.test and status = 401   rows=    85 pages=  1 warm p50=14.635 p95=19.391 fresh p50=16.125 p95=20.404 drain=23.0ms
+method = GET and host = localhost and status = 200               rows=   250 pages=  2 warm p50=12.753 p95=19.080 fresh p50=27.693 p95=40.430 drain=13.5ms
+host = LOCALHOST                                                 rows=  6243 pages= 32 warm p50=0.564 p95=0.850 fresh p50=2.375 p95=4.017 drain=53.0ms
+host = localhost:8080                                            rows=     0 pages=  1 warm p50=0.108 p95=0.145 fresh p50=1.054 p95=1.269 drain=0.2ms
+host = 127.0.0.1                                                 rows=  6185 pages= 31 warm p50=0.457 p95=0.614 fresh p50=2.607 p95=5.171 drain=45.9ms
+method = get                                                     rows=     0 pages=  1 warm p50=0.082 p95=0.104 fresh p50=1.000 p95=1.161 drain=0.2ms
+method = TRACE                                                   rows=     0 pages=  1 warm p50=0.073 p95=0.086 fresh p50=0.901 p95=1.021 drain=0.1ms
+host = absent.invalid and status = 200                           rows=     0 pages=  1 warm p50=0.207 p95=0.238 fresh p50=1.244 p95=1.865 drain=0.4ms
+status = 404 and status = 500                                    rows=     0 pages=  1 warm p50=0.137 p95=0.259 fresh p50=0.929 p95=1.990 drain=0.1ms
+parse "method GET" -> offset 7: Expected '='
+parse "status = 4040" -> offset 9: Expected a three-digit status code
+parse "path = /x" -> offset 0: Expected method, host or status
+parse "method = GET and" -> offset 16: Expected a field after 'and'
+parse "method = GET or host = a" -> offset 13: Expected 'and'
+cursor method = GET                       hw=100000 rows=16660 inserted_between_pages=420 live_arrivals=200 prepended=200 requery=false
+cursor host = api.fixture.test            hw=100420 rows=6221 inserted_between_pages=160 live_arrivals=96 prepended=96 requery=false
+cursor status = 404                       hw=100580 rows=8486 inserted_between_pages=215 live_arrivals=129 prepended=129 requery=false
+cursor method = POST and status = 500     hw=100795 rows=1414 inserted_between_pages=40 live_arrivals=24 prepended=24 requery=false
+late status: hw=101647 watermark=195021 pages=46 rows=9015 late_404=6 late_in_bounded_pages=0 requery=true requeried_rows=9113
+read stats: summary_queries=1519 summary_rows=262205 body_chunk_rows=0 -> control body_chunk_rows=1 bytes=64
+sql-only host: rows=200 plan: SEARCH e USING INDEX idx_exchanges_host_seq (<expr>=?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+sql-only method_host_status_bounded: rows=200 plan: SEARCH e USING INDEX idx_exchanges_host_seq (<expr>=?) | SEARCH original EXISTS USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=? AND rowid<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+sql-only status_bounded: rows=200 plan: SEARCH e USING INDEX idx_exchanges_status_seq (status_code=?) | SEARCH original EXISTS USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=? AND rowid<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+sql-only body reads=0 control=1 run_dir_bytes=514940928
+results written to evidence/pr15-bab6d58-windows-run1.json
+
+real	0m16.339s
+user	0m0.000s
+sys	0m0.015s

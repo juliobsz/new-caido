@@ -1,0 +1,121 @@
+generated rows=100000 body_bytes=306226964 project_dir_bytes=510984192 elapsed_ms=762778
+oracle: stored key columns equal fixture::summary for all 100000 rows
+filter F0_unfiltered      expected=100000  
+filter F1_method          expected= 16660  method = GET
+filter F2_host            expected=  6221  host = api.fixture.test
+filter F3_status          expected=  8486  status = 404
+filter F4_method_status   expected=  1414  method = POST and status = 500
+filter F5_method_host     expected=  1121  method = GET and host = cdn.fixture.test
+filter F6_rare_triple     expected=    85  method = DELETE and host = admin.fixture.test and status = 401
+filter F7_common_triple   expected=   250  method = GET and host = localhost:8080 and status = 200
+filter F8_no_match        expected=     0  method = TRACE
+filter F9_no_match_conj   expected=     0  host = absent.invalid and status = 200
+
+variant seq_only (2 exchange indexes, db 487 MiB)
+  F0_unfiltered      rows=100000 pages=501 vm_steps=     6163 fullscan=     0 warm p50=   0.499 p95=   1.198 | fresh p50=   1.777 p95=  15.360 | drain p50=  416.938 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F1_method          rows= 16660 pages= 84 vm_steps=    11069 fullscan=     0 warm p50=   0.822 p95=   1.031 | fresh p50=   2.575 p95=  38.891 | drain p50=  126.116 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F2_host            rows=  6221 pages= 32 vm_steps=    18338 fullscan=     0 warm p50=   1.188 p95=   1.431 | fresh p50=   3.103 p95=   4.564 | drain p50=   94.770 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F3_status          rows=  8486 pages= 43 vm_steps=    14560 fullscan=     0 warm p50=   0.963 p95=   1.360 | fresh p50=   2.799 p95=  26.017 | drain p50=  180.281 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F4_method_status   rows=  1414 pages=  8 vm_steps=    68665 fullscan=     0 warm p50=  10.700 p95=  32.855 | fresh p50=  27.127 p95=  73.014 | drain p50=  169.060 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F5_method_host     rows=  1121 pages=  6 vm_steps=    84221 fullscan=     0 warm p50=  18.533 p95=  51.456 | fresh p50=  15.828 p95=  60.777 | drain p50=  155.017 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F6_rare_triple     rows=    85 pages=  1 vm_steps=   438016 fullscan=     0 warm p50=  71.374 p95= 189.144 | fresh p50=  64.517 p95= 146.754 | drain p50=   92.221 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F7_common_triple   rows=   250 pages=  2 vm_steps=   354518 fullscan=     0 warm p50=  63.179 p95= 121.704 | fresh p50=  68.861 p95= 138.933 | drain p50=  100.353 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F8_no_match        rows=     0 pages=  1 vm_steps=   400013 fullscan=     0 warm p50=  89.964 p95= 160.970 | fresh p50=  81.189 p95= 123.514 | drain p50=   64.240 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F9_no_match_conj   rows=     0 pages=  1 vm_steps=   400014 fullscan=     0 warm p50=  68.451 p95= 113.487 | fresh p50=  80.410 p95= 144.861 | drain p50=   83.669 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+
+variant shipped (5 exchange indexes, db 487 MiB)
+  F0_unfiltered      rows=100000 pages=501 vm_steps=     6163 fullscan=     0 warm p50=   0.425 p95=   0.482 | fresh p50=   1.657 p95=  12.854 | drain p50=  363.926 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F1_method          rows= 16660 pages= 84 vm_steps=     6362 fullscan=     0 warm p50=   0.422 p95=   0.530 | fresh p50=   1.979 p95=   7.619 | drain p50=   96.797 ms
+      plan: SEARCH e USING INDEX idx_exchanges_method_seq (method=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F2_host            rows=  6221 pages= 32 vm_steps=     6371 fullscan=     0 warm p50=   0.248 p95=   0.268 | fresh p50=   2.562 p95=  78.295 | drain p50=   65.800 ms
+      plan: SEARCH e USING INDEX idx_exchanges_authority_seq (authority=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F3_status          rows=  8486 pages= 43 vm_steps=     6413 fullscan=     0 warm p50=   0.371 p95=   0.410 | fresh p50=   2.191 p95=  14.622 | drain p50=   63.931 ms
+      plan: SEARCH e USING INDEX idx_exchanges_status_seq (status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F4_method_status   rows=  1414 pages=  8 vm_steps=    12119 fullscan=     0 warm p50=   2.028 p95=   3.555 | fresh p50=   7.340 p95=  18.667 | drain p50=   49.391 ms
+      plan: SEARCH e USING INDEX idx_exchanges_status_seq (status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F5_method_host     rows=  1121 pages=  6 vm_steps=    11426 fullscan=     0 warm p50=   2.343 p95=   3.436 | fresh p50=   8.628 p95=  30.471 | drain p50=   41.632 ms
+      plan: SEARCH e USING INDEX idx_exchanges_authority_seq (authority=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F6_rare_triple     rows=    85 pages=  1 vm_steps=    46332 fullscan=     0 warm p50=  44.265 p95= 106.819 | fresh p50=  43.478 p95= 110.759 | drain p50=   33.558 ms
+      plan: SEARCH e USING INDEX idx_exchanges_status_seq (status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F7_common_triple   rows=   250 pages=  2 vm_steps=   112920 fullscan=     0 warm p50=  34.960 p95=  60.270 | fresh p50=  34.543 p95=  74.304 | drain p50=   51.843 ms
+      plan: SEARCH e USING INDEX idx_exchanges_status_seq (status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F8_no_match        rows=     0 pages=  1 vm_steps=       14 fullscan=     0 warm p50=   0.084 p95=   0.133 | fresh p50=   1.072 p95=   2.119 | drain p50=    0.083 ms
+      plan: SEARCH e USING INDEX idx_exchanges_method_seq (method=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F9_no_match_conj   rows=     0 pages=  1 vm_steps=   125696 fullscan=     0 warm p50=  37.796 p95=  71.471 | fresh p50=  42.286 p95= 110.473 | drain p50=   46.016 ms
+      plan: SEARCH e USING INDEX idx_exchanges_status_seq (status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+
+variant shipped_plus_pairs (9 exchange indexes, db 494 MiB)
+  F0_unfiltered      rows=100000 pages=501 vm_steps=     6163 fullscan=     0 warm p50=   0.488 p95=   0.510 | fresh p50=   1.530 p95=  11.853 | drain p50=  342.524 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F1_method          rows= 16660 pages= 84 vm_steps=     6362 fullscan=     0 warm p50=   0.498 p95=   0.516 | fresh p50=   1.870 p95=   4.364 | drain p50=  108.622 ms
+      plan: SEARCH e USING INDEX idx_exchanges_method_seq (method=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F2_host            rows=  6221 pages= 32 vm_steps=     6371 fullscan=     0 warm p50=   0.478 p95=   0.587 | fresh p50=   2.323 p95=   5.264 | drain p50=   68.713 ms
+      plan: SEARCH e USING INDEX idx_exchanges_authority_seq (authority=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F3_status          rows=  8486 pages= 43 vm_steps=     6413 fullscan=     0 warm p50=   0.476 p95=   0.771 | fresh p50=   2.252 p95=  54.348 | drain p50=   82.203 ms
+      plan: SEARCH e USING INDEX idx_exchanges_status_seq (status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F4_method_status   rows=  1414 pages=  8 vm_steps=     6415 fullscan=     0 warm p50=   0.498 p95=   0.617 | fresh p50=   3.916 p95=   8.137 | drain p50=   36.152 ms
+      plan: SEARCH e USING INDEX bench_m_s_seq (method=? AND status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F5_method_host     rows=  1121 pages=  6 vm_steps=     6367 fullscan=     0 warm p50=   0.551 p95=   1.436 | fresh p50=   4.857 p95=  22.842 | drain p50=   21.907 ms
+      plan: SEARCH e USING INDEX bench_m_a_seq (method=? AND authority=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F6_rare_triple     rows=    85 pages=  1 vm_steps=     2739 fullscan=     0 warm p50=   0.312 p95=   0.681 | fresh p50=   2.626 p95=   5.819 | drain p50=    0.382 ms
+      plan: SEARCH e USING INDEX bench_m_a_s_seq (method=? AND authority=? AND status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F7_common_triple   rows=   250 pages=  2 vm_steps=     6417 fullscan=     0 warm p50=   0.536 p95=   1.749 | fresh p50=   6.021 p95=  16.989 | drain p50=    5.931 ms
+      plan: SEARCH e USING INDEX bench_m_a_s_seq (method=? AND authority=? AND status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F8_no_match        rows=     0 pages=  1 vm_steps=       14 fullscan=     0 warm p50=   0.081 p95=   0.115 | fresh p50=   1.109 p95=   3.706 | drain p50=    0.082 ms
+      plan: SEARCH e USING INDEX idx_exchanges_method_seq (method=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+  F9_no_match_conj   rows=     0 pages=  1 vm_steps=       17 fullscan=     0 warm p50=   0.077 p95=   0.099 | fresh p50=   1.140 p95=   7.228 | drain p50=    0.086 ms
+      plan: SEARCH e USING INDEX bench_a_s_seq (authority=? AND status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)
+
+variant shipped_analyzed (5 exchange indexes, db 494 MiB)
+  F0_unfiltered      rows=100000 pages=501 vm_steps=     6531 fullscan=     0 warm p50=   0.517 p95=   0.963 | fresh p50=   2.203 p95=   9.644 | drain p50=  396.437 ms
+      plan: SEARCH e USING INDEX sqlite_autoindex_exchanges_1 (seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_exchange (exchange_id=? AND direction=?)
+  F1_method          rows= 16660 pages= 84 vm_steps=     6728 fullscan=     0 warm p50=   0.575 p95=   0.594 | fresh p50=   2.462 p95=  14.127 | drain p50=  127.509 ms
+      plan: SEARCH e USING INDEX idx_exchanges_method_seq (method=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_exchange (exchange_id=? AND direction=?)
+  F2_host            rows=  6221 pages= 32 vm_steps=     6743 fullscan=     0 warm p50=   0.578 p95=   0.798 | fresh p50=   3.501 p95=   7.699 | drain p50=   70.866 ms
+      plan: SEARCH e USING INDEX idx_exchanges_authority_seq (authority=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_exchange (exchange_id=? AND direction=?)
+  F3_status          rows=  8486 pages= 43 vm_steps=     6813 fullscan=     0 warm p50=   0.541 p95=   0.731 | fresh p50=   3.129 p95=  11.992 | drain p50=  129.305 ms
+      plan: SEARCH e USING INDEX idx_exchanges_status_seq (status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_exchange (exchange_id=? AND direction=?)
+  F4_method_status   rows=  1414 pages=  8 vm_steps=    12519 fullscan=     0 warm p50=   6.367 p95=  22.333 | fresh p50=   8.413 p95=  13.248 | drain p50=   54.497 ms
+      plan: SEARCH e USING INDEX idx_exchanges_status_seq (status_code=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_exchange (exchange_id=? AND direction=?)
+  F5_method_host     rows=  1121 pages=  6 vm_steps=    11794 fullscan=     0 warm p50=   6.681 p95=  19.302 | fresh p50=  10.037 p95=  36.257 | drain p50=   67.848 ms
+      plan: SEARCH e USING INDEX idx_exchanges_authority_seq (authority=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_exchange (exchange_id=? AND direction=?)
+  F6_rare_triple     rows=    85 pages=  1 vm_steps=    35979 fullscan=     0 warm p50=  35.477 p95=  60.697 | fresh p50=  57.691 p95= 109.200 | drain p50=   49.419 ms
+      plan: SEARCH e USING INDEX idx_exchanges_authority_seq (authority=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_exchange (exchange_id=? AND direction=?)
+  F7_common_triple   rows=   250 pages=  2 vm_steps=    32958 fullscan=     0 warm p50=  62.069 p95= 141.394 | fresh p50=  44.483 p95=  62.865 | drain p50=   34.115 ms
+      plan: SEARCH e USING INDEX idx_exchanges_authority_seq (authority=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_exchange (exchange_id=? AND direction=?)
+  F8_no_match        rows=     0 pages=  1 vm_steps=       14 fullscan=     0 warm p50=   0.088 p95=   0.105 | fresh p50=   1.421 p95=   2.767 | drain p50=    0.108 ms
+      plan: SEARCH e USING INDEX idx_exchanges_method_seq (method=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_exchange (exchange_id=? AND direction=?)
+  F9_no_match_conj   rows=     0 pages=  1 vm_steps=       16 fullscan=     0 warm p50=   0.107 p95=   0.294 | fresh p50=   1.402 p95=   1.772 | drain p50=    0.099 ms
+      plan: SEARCH e USING INDEX idx_exchanges_authority_seq (authority=? AND seq<?) | CORRELATED SCALAR SUBQUERY 1 | SEARCH r USING INDEX idx_message_revisions_exchange (exchange_id=? AND direction=?)
+
+negative control: 4 dropped-predicate queries detected by the oracle
+
+probe positive control: body_chunks reads=2 bytes=38
+cursor F0_unfiltered      hw=100000 rows=100000 inserted_during=2505 new_matching_since_hw=2505 live_ok
+cursor F1_method          hw=102505 rows=17495 inserted_during=440 new_matching_since_hw=264 live_ok
+cursor F2_host            hw=102945 rows=6221 inserted_during=160 new_matching_since_hw=96 live_ok
+cursor F3_status          hw=103105 rows=9521 inserted_during=240 new_matching_since_hw=144 live_ok
+cursor F4_method_status   hw=103345 rows=1414 inserted_during=40 new_matching_since_hw=24 live_ok
+cursor F5_method_host     hw=103385 rows=1121 inserted_during=30 new_matching_since_hw=18 live_ok
+cursor F6_rare_triple     hw=103415 rows=85 inserted_during=5 new_matching_since_hw=3 live_ok
+cursor F7_common_triple   hw=103420 rows=250 inserted_during=10 new_matching_since_hw=6 live_ok
+cursor F8_no_match        hw=103430 rows=0 inserted_during=5 new_matching_since_hw=3 live_ok
+cursor F9_no_match_conj   hw=103435 rows=0 inserted_during=5 new_matching_since_hw=3 live_ok
+negative control: unanchored OFFSET paging re-served 20 rows under inserts (detected)
+cursor stability: 3465 rows committed between pages, body reads=0
+results written to evidence/windows-run1.json
+
+real	14m50.743s
+user	0m0.000s
+sys	0m0.046s
