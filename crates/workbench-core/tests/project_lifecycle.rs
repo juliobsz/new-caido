@@ -1758,6 +1758,17 @@ fn schema_v3_fixture_upgrades_to_v4_with_recoverable_snapshot_and_takes_annotati
     let dir = TempDir::new("v3-upgrade");
     let path = dir.join("legacy-v3.wbproj");
     let v3_id = create_v3_fixture_with_exchange(&path);
+    // An optional additive table installed by another v3-era feature (for
+    // example saved history filters) must survive the upgrade unchanged.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE additive_feature_marker (name TEXT NOT NULL) STRICT;
+             INSERT INTO additive_feature_marker VALUES ('kept');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
     assert_eq!(header_u32(&path, 60), 3, "fixture starts at schema v3");
 
     let store = std::sync::Arc::new(workbench_core::MemoryCredentialStore::new());
@@ -1806,6 +1817,14 @@ fn schema_v3_fixture_upgrades_to_v4_with_recoverable_snapshot_and_takes_annotati
     let detail = core.read_exchange(exchange).unwrap();
     assert_eq!(detail.request.headers.len(), 1);
     core.close_project().unwrap();
+
+    let conn = Connection::open(&path).unwrap();
+    let marker: String = conn
+        .query_row("SELECT name FROM additive_feature_marker", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(marker, "kept", "additive tables survive v3 → v4");
 }
 
 #[test]
