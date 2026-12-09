@@ -4,6 +4,7 @@
 
 mod browse;
 mod capture;
+mod export;
 #[cfg(test)]
 mod tests;
 pub(crate) mod trust;
@@ -105,6 +106,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", RetryHistory, Some("RetryButton")),
         KeyBinding::new("ctrl-shift-t", ToggleTrustPanel, None),
     ]);
+    export::bind_keys(cx);
 }
 
 pub struct WorkbenchView {
@@ -147,6 +149,8 @@ pub struct WorkbenchView {
     trust_panel_open: bool,
     /// Whether explicit two-step CA regeneration confirmation is active.
     trust_confirm_regen: bool,
+    /// Export marks, options and prepared plan (M4.2).
+    export: export::ExportUi,
     /// The running project job is the startup `--create`/`--open`.
     startup_pending: bool,
     /// Startup `--create`/`--open` failed; a smoke launch then exits 1.
@@ -262,6 +266,7 @@ impl WorkbenchView {
             smoke_completed: Rc::new(Cell::new(false)),
             trust_panel_open: false,
             trust_confirm_regen: false,
+            export: export::ExportUi::new(cx),
             startup_pending: false,
             startup_failed: false,
             quit_requested: false,
@@ -421,6 +426,7 @@ impl WorkbenchView {
         self.pending_updated_ids.clear();
         self.trust_panel_open = false;
         self.trust_confirm_regen = false;
+        self.reset_export();
         let readers = self.browse.take().map(|b| b.readers()).unwrap_or_default();
         self.browse_error = None;
         let work = cx.background_executor().spawn(async move {
@@ -531,7 +537,7 @@ impl Render for WorkbenchView {
             ""
         };
         let status_text = format!(
-            "{}{retry_hint} · Ctrl+Shift+T trust · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle · Up/Down select",
+            "{}{retry_hint} · Ctrl+Shift+E export · Ctrl+Shift+T trust · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle · Up/Down select",
             self.snapshot.status_line
         );
         let listener_controls = self.render_listener_controls(window, cx);
@@ -539,6 +545,8 @@ impl Render for WorkbenchView {
         let trust_button = self.render_trust_toolbar_button(cx);
         let trust_alert = self.render_trust_alert(cx);
         let trust_panel = self.render_trust_panel(cx);
+        let export_bar = self.render_export_bar(cx);
+        let export_panel = self.render_export_panel(window, cx);
         let history_failure = self.render_history_failure(window, cx);
         let project_open = matches!(self.snapshot.project, ProjectState::Open(_));
         let project_label = self.snapshot.project.label();
@@ -578,6 +586,7 @@ impl Render for WorkbenchView {
             .on_action(
                 cx.listener(|this, _: &ToggleTrustPanel, _w, cx| this.toggle_trust_panel(cx)),
             )
+            .map(|el| self.on_export_actions(el, cx))
             .size_full()
             .flex()
             .flex_col()
@@ -707,6 +716,8 @@ impl Render for WorkbenchView {
             // Outside the history listbox, so its Retry button is not read
             // as part of the list.
             .children(history_failure)
+            .children(export_bar)
+            .children(export_panel)
             .child(
                 div()
                     .flex()
@@ -740,6 +751,7 @@ impl Render for WorkbenchView {
                             .on_action(
                                 cx.listener(|this, _: &SelectLast, _, cx| this.select_last(cx)),
                             )
+                            .map(|el| self.on_history_export_actions(el, cx))
                             .on_click(
                                 cx.listener(|this, _, w, cx| w.focus(&this.history_focus, cx)),
                             )
@@ -762,6 +774,7 @@ impl Render for WorkbenchView {
                                     .font_family(MONO)
                                     .text_xs()
                                     .text_color(rgb(0x9399b2))
+                                    .child(div().w(px(16.)).child("✓"))
                                     .child(div().w(px(56.)).child("#"))
                                     .child(div().w(px(64.)).child("Method"))
                                     .child(div().w(px(150.)).child("Host"))
