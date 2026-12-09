@@ -255,7 +255,9 @@ async fn history_filter_keeps_last_valid_rows_and_restores_selection(cx: &mut Te
     });
 
     cx.update(|cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(" and status =".into()));
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            " and host = localhost:8080".into(),
+        ));
     });
     press(handle, cx, "ctrl-v");
     cx.wait_for(handle, WAIT, |window, _| {
@@ -263,13 +265,10 @@ async fn history_filter_keeps_last_valid_rows_and_restores_selection(cx: &mut Te
     })
     .await;
     view.read_with(cx, |this, _| {
-        let column = format!("method = {other_method} and status =").len() + 1;
-        assert!(
-            this.filter_error
-                .as_ref()
-                .unwrap()
-                .starts_with(&format!("Filter error at column {column}."))
-        );
+        let column = format!("method = {other_method} and host = localhost").len() + 1;
+        assert!(this.filter_error.as_ref().unwrap().starts_with(&format!(
+            "Filter error at column {column}. Remove the port."
+        )));
         let browse = this.browse.as_ref().unwrap();
         assert_eq!(browse.session.session(), filtered_session);
         assert_eq!(browse.session.row_count(), matching_rows);

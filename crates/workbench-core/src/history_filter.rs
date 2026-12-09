@@ -47,7 +47,16 @@ impl HistoryFilter {
             }
             filter.impossible |= match name.as_str() {
                 "method" => set_term(&mut filter.method, value.to_owned()),
-                "host" => set_term(&mut filter.host, value.to_ascii_lowercase()),
+                "host" => {
+                    let host_end = authority_host(value).len();
+                    if value[host_end..].starts_with(':') {
+                        return Err(error(
+                            at + host_end,
+                            "Remove the port. Use a host alone, such as example.test or [::1]",
+                        ));
+                    }
+                    set_term(&mut filter.host, value.to_ascii_lowercase())
+                }
                 _ => {
                     let status = value
                         .parse::<u16>()
@@ -136,5 +145,36 @@ impl<'a> Input<'a> {
 
     fn required(&mut self, message: &'static str) -> Result<(usize, &'a str), FilterError> {
         self.token().ok_or_else(|| error(self.len, message))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HistoryFilter;
+
+    #[test]
+    fn host_filters_report_the_port_separator() {
+        for (query, host) in [
+            ("host = localhost:8080", "localhost"),
+            ("method=GET and host=[2001:db8::1]:443", "[2001:db8::1]"),
+        ] {
+            let err = HistoryFilter::parse(query).unwrap_err();
+            assert_eq!(err.offset, query.find(host).unwrap() + host.len());
+            assert_eq!(
+                err.to_string(),
+                "Remove the port. Use a host alone, such as example.test or [::1]"
+            );
+        }
+    }
+
+    #[test]
+    fn host_filters_accept_hostnames_and_ip_addresses_without_ports() {
+        for host in ["LOCALHOST", "Example.TEST", "127.0.0.1", "[2001:DB8::1]"] {
+            let filter = HistoryFilter::parse(&format!("host={host}")).unwrap();
+            assert_eq!(
+                filter.host.as_deref(),
+                Some(host.to_ascii_lowercase().as_str())
+            );
+        }
     }
 }
