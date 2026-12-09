@@ -1,10 +1,17 @@
-//! Deterministic synthetic history fixture.
+//! Deterministic synthetic history fixture carried forward from the M0.1
+//! desktop trial for release regression checks (`docs/specs/desktop.md`).
 //!
-//! Every summary is a pure function of `(seed, id)`, so the history never has
-//! to be materialized as a whole. Only a compact columnar index (method,
-//! status and host per row, four bytes each) is held for filtering.
+//! Every summary is a pure function of `(seed, id)`, so a 100,000-row history
+//! never has to be materialized as a whole. The 16 MiB binary body and 4 MiB
+//! single-line text body can be materialized once to a fixture directory with
+//! [`BodyStore::prepare`] and read back by byte range; smaller bodies are
+//! generated deterministically on read.
 
 use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Fixture format version. Bump when generated content changes.
 pub const FIXTURE_VERSION: u32 = 1;
@@ -42,6 +49,9 @@ const RESOURCES: [&str; 10] = [
     "users", "orders", "items", "sessions", "files", "events", "carts", "reports", "tokens",
     "search",
 ];
+
+const BODIES_FILE: &str = "bodies.bin";
+const MANIFEST_FILE: &str = "manifest.txt";
 
 pub fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -86,7 +96,7 @@ pub fn row_key(seed: u64, id: u64) -> RowKey {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
     pub id: u64,
     pub method: &'static str,
@@ -261,9 +271,103 @@ pub fn text_bytes(seed: u64, offset: u64, buf: &mut [u8]) {
     }
 }
 
+/// Locally stored synthetic fixture bodies.
+///
+/// The 16 MiB binary and 4 MiB text bodies are written once to a fixture
+/// directory, outside any measured interval, and read back by byte range.
+/// Other bodies are small and generated deterministically on read.
+#[derive(Debug)]
+pub struct BodyStore {
+    seed: u64,
+    path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrepareReport {
+    pub generated: bool,
+    pub elapsed: Duration,
+    pub dir: PathBuf,
+}
+
+impl BodyStore {
+    /// Ensure the fixture bodies exist for `seed` in `dir`, generating them if needed.
+    pub fn prepare(dir: &Path, seed: u64) -> io::Result<(Self, PrepareReport)> {
+        let start = Instant::now();
+        fs::create_dir_all(dir)?;
+        let manifest = manifest_text(seed);
+        let bodies = dir.join(BODIES_FILE);
+        let current = fs::read_to_string(dir.join(MANIFEST_FILE)).ok();
+        let valid = current.as_deref() == Some(manifest.as_str())
+            && fs::metadata(&bodies).map(|m| m.len()).ok() == Some(BINARY_LEN + TEXT_LEN);
+        if !valid {
+            let _ = fs::remove_file(dir.join(MANIFEST_FILE));
+            let mut w = BufWriter::with_capacity(1 << 20, File::create(&bodies)?);
+            let mut buf = vec![0u8; 1 << 20];
+            let mut off = 0;
+            while off < BINARY_LEN {
+                binary_bytes(seed, off, &mut buf);
+                w.write_all(&buf)?;
+                off += buf.len() as u64;
+            }
+            off = 0;
+            while off < TEXT_LEN {
+                text_bytes(seed, off, &mut buf);
+                w.write_all(&buf)?;
+                off += buf.len() as u64;
+            }
+            w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            fs::write(dir.join(MANIFEST_FILE), &manifest)?;
+        }
+        Ok((
+            Self { seed, path: bodies },
+            PrepareReport {
+                generated: !valid,
+                elapsed: start.elapsed(),
+                dir: dir.to_path_buf(),
+            },
+        ))
+    }
+
+    /// Read `len` bytes of the response body of `s` starting at `offset`.
+    /// Opens the file per read so concurrent readers do not share a cursor.
+    pub fn read(&self, s: &Summary, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+        let end = (offset + len).min(s.response_len);
+        if offset >= end {
+            return Ok(Vec::new());
+        }
+        let base = match s.id {
+            BINARY_ID => 0,
+            TEXT_ID => BINARY_LEN,
+            _ => {
+                let body = small_body(self.seed, s);
+                return Ok(body[offset as usize..end as usize].to_vec());
+            }
+        };
+        let mut f = File::open(&self.path)?;
+        f.seek(SeekFrom::Start(base + offset))?;
+        let mut out = vec![0u8; (end - offset) as usize];
+        f.read_exact(&mut out)?;
+        Ok(out)
+    }
+}
+
+fn manifest_text(seed: u64) -> String {
+    format!(
+        "fixture_version={FIXTURE_VERSION}\nseed={seed:#x}\nbinary_id={BINARY_ID} offset=0 len={BINARY_LEN}\ntext_id={TEXT_ID} offset={BINARY_LEN} len={TEXT_LEN}\n",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn summaries_are_deterministic() {
@@ -276,13 +380,41 @@ mod tests {
 
     #[test]
     fn key_matches_summary() {
-        for id in [0, 1, 99, BINARY_ID, TEXT_ID, 99_999, 123_456] {
+        for id in [0, 1, 99, BINARY_ID, TEXT_ID, INITIAL_ROWS - 1, 123_456] {
             let k = row_key(DEFAULT_SEED, id);
             let s = summary(DEFAULT_SEED, id);
             assert_eq!(METHODS[k.method as usize], s.method);
             assert_eq!(HOSTS[k.host as usize], s.host);
             assert_eq!(k.status, s.status);
         }
+    }
+
+    #[test]
+    fn headers_cover_present_and_missing_responses() {
+        let bin = summary(DEFAULT_SEED, BINARY_ID);
+        let bin_headers = headers(DEFAULT_SEED, &bin);
+        assert!(
+            bin_headers
+                .iter()
+                .any(|(k, v)| k == "Response" && v == "HTTP/1.1 200 OK")
+        );
+        assert!(
+            bin_headers
+                .iter()
+                .any(|(k, v)| k == "Content-Length" && v == &BINARY_LEN.to_string())
+        );
+
+        let no_resp_id = (0..1_000)
+            .find(|&id| row_key(DEFAULT_SEED, id).status == 0)
+            .expect("fixture should include rows with no response");
+        let no_resp = summary(DEFAULT_SEED, no_resp_id);
+        let no_resp_headers = headers(DEFAULT_SEED, &no_resp);
+        assert!(
+            no_resp_headers
+                .iter()
+                .any(|(k, v)| k == "Response" && v == "(no response recorded)")
+        );
+        assert_eq!(status_text(0), "No response recorded");
     }
 
     #[test]
@@ -308,5 +440,49 @@ mod tests {
                 assert_eq!(small_body(DEFAULT_SEED, &s).len() as u64, s.response_len);
             }
         }
+    }
+
+    #[test]
+    fn stored_ranges_match_generator() {
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
+            "workbench-fixture-store-test-{}",
+            std::process::id()
+        )));
+        let _ = fs::remove_dir_all(&dir.0);
+
+        let (store, report) = BodyStore::prepare(&dir.0, DEFAULT_SEED).unwrap();
+        assert!(report.generated);
+        assert_eq!(report.dir, dir.0);
+        let (_, again) = BodyStore::prepare(&dir.0, DEFAULT_SEED).unwrap();
+        assert!(!again.generated, "valid fixture must be reused");
+
+        let bin = summary(DEFAULT_SEED, BINARY_ID);
+        let got = store.read(&bin, BINARY_LEN - 100, 1000).unwrap();
+        assert_eq!(got.len(), 100, "read is clamped to body length");
+        let mut want = vec![0u8; 100];
+        binary_bytes(DEFAULT_SEED, BINARY_LEN - 100, &mut want);
+        assert_eq!(got, want);
+
+        let txt = summary(DEFAULT_SEED, TEXT_ID);
+        let got = store.read(&txt, 65_000, 2_000).unwrap();
+        let mut want = vec![0u8; 2_000];
+        text_bytes(DEFAULT_SEED, 65_000, &mut want);
+        assert_eq!(got, want);
+
+        let small_id = (0..200)
+            .find(|&id| {
+                let s = summary(DEFAULT_SEED, id);
+                id != BINARY_ID && id != TEXT_ID && s.response_len >= 32
+            })
+            .expect("fixture should include non-empty small bodies");
+        let small = summary(DEFAULT_SEED, small_id);
+        let got = store.read(&small, 8, 16).unwrap();
+        assert_eq!(got, small_body(DEFAULT_SEED, &small)[8..24]);
+        assert!(
+            store
+                .read(&small, small.response_len, 16)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
