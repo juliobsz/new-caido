@@ -163,6 +163,11 @@ jobs:
             fi
             grep -q 'history paged: pages=6 rows=1200 ' "$dir/browse-$row.log"
             grep -q 'history connection after paging: .* body_range_reads=0 body_chunk_rows=0' "$dir/browse-$row.log"
+            grep -qE 'selected row='"$row"' seq=[0-9]+ exchange=[0-9]+ method=[A-Z]+ authority_bytes=[0-9]+ path_bytes=[0-9]+ status=' "$dir/browse-$row.log"
+            if grep -q 'first hex row' "$dir/browse-$row.log"; then
+              echo "browse smoke log must not print body hex previews" >&2
+              exit 1
+            fi
             grep -q '^workbench-desktop: check: paging read 0 body chunks' "$dir/browse-$row.log"
           done
           # A history page after page zero that cannot be read must fail the
@@ -196,15 +201,23 @@ jobs:
           project="$dir/capture.wbproj"
           launch --smoke-launch --create "$project" --smoke-capture 2>&1 | tee "$dir/capture.log"
           grep -q 'capture: listening on http://127.0.0.1:' "$dir/capture.log"
-          grep -q 'capture: live history row=0 seq=1 .* POST .*/m2.1/echo?case=binary status=201 .* bytes=256 history_body_chunks=0' "$dir/capture.log"
+          grep -qE 'capture: live history row=0 seq=1 id=[0-9]+ method=POST authority_bytes=[0-9]+ path_bytes=[0-9]+ status=201 .* bytes=256 history_body_chunks=0' "$dir/capture.log"
           grep -q 'capture: check: Stop while project open released 127.0.0.1:' "$dir/capture.log"
+          if grep -qiE '/m2\.1/echo|case=binary|first hex row|00 01 02 03 04 05 06 07' "$dir/capture.log"; then
+            echo "capture smoke log leaked captured target or body bytes" >&2
+            exit 1
+          fi
 
           # Reopen in a fresh desktop process and confirm the captured exchange survives.
           launch --smoke-launch --open "$project" --smoke-row 0 2>&1 | tee "$dir/reopen.log"
           grep -q 'history paged: pages=1 rows=1 ' "$dir/reopen.log"
-          grep -q 'selected row=0 seq=1 .* POST .*/m2.1/echo?case=binary status=201 state=complete' "$dir/reopen.log"
+          grep -qE 'selected row=0 seq=1 exchange=[0-9]+ method=POST authority_bytes=[0-9]+ path_bytes=[0-9]+ status=201 state=complete' "$dir/reopen.log"
           grep -q 'body window: offset=0x0 len=256 ' "$dir/reopen.log"
           grep -q '^workbench-desktop: check: paging read 0 body chunks' "$dir/reopen.log"
+          if grep -qiE '/m2\.1/echo|case=binary|first hex row|00 01 02 03 04 05 06 07' "$dir/reopen.log"; then
+            echo "reopen smoke log leaked captured target or body bytes" >&2
+            exit 1
+          fi
 
       - name: Smoke desktop Stop during streaming and reopen
         timeout-minutes: 5
@@ -225,12 +238,20 @@ jobs:
           grep -q 'interrupt: stopped mid-stream: row=0 state=interrupted category=shutdown committed=4096 ' "$dir/interrupt.log"
           grep -q 'interrupt: alert: Listener stopped without a clean drain: 1 connection(s)' "$dir/interrupt.log"
           grep -q 'interrupt: check: Stop mid-stream released 127.0.0.1:' "$dir/interrupt.log"
+          if grep -qiE '/m2\.2/stream|first hex row|00 01 02 03 04 05 06 07' "$dir/interrupt.log"; then
+            echo "interrupt smoke log leaked captured target or body bytes" >&2
+            exit 1
+          fi
 
           # A fresh process sees the interrupted exchange and its committed prefix
           # without needing crash recovery.
           launch --smoke-launch --open "$project" --smoke-row 0 2>&1 | tee "$dir/reopen.log"
-          grep -q 'selected row=0 seq=1 .* GET .*/m2.2/stream status=200 state=interrupted' "$dir/reopen.log"
+          grep -qE 'selected row=0 seq=1 exchange=[0-9]+ method=GET authority_bytes=[0-9]+ path_bytes=[0-9]+ status=200 state=interrupted' "$dir/reopen.log"
           grep -q 'body window: offset=0x0 len=4096 ' "$dir/reopen.log"
+          if grep -qiE '/m2\.2/stream|first hex row|00 01 02 03 04 05 06 07' "$dir/reopen.log"; then
+            echo "interrupt reopen smoke log leaked captured target or body bytes" >&2
+            exit 1
+          fi
           if grep -q 'recovered' "$dir/reopen.log"; then
             echo "reopen needed crash recovery; Stop should have finalized the exchange" >&2
             exit 1
