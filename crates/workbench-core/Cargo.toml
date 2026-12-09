@@ -62,3 +62,5 @@ rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"
 # Owned loopback TLS origin and explicit TLS client for the opaque CONNECT
 # tunnel tests (M3.2). The product relays tunnels without terminating TLS.
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+# Independent JSON parser that checks the hand-written export encoder (M4.2).
+serde_json = "1.0.157"

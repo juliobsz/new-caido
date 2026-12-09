@@ -8939,6 +8939,7 @@ dependencies = [
  "rustls",
  "secret-service",
  "security-framework",
+ "serde_json",
  "tokio",
  "windows-sys 0.61.2",
  "x509-parser",
