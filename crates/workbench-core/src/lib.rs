@@ -24,7 +24,10 @@ pub use capture::{
     CaptureConfig, CaptureError, CaptureEvent, CaptureSessionInfo, CaptureStartJob,
     CaptureStartOutcome, CaptureStopJob, CaptureStopOutcome, CaptureStopReport, CaptureWake,
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_LISTEN_ADDR, DEFAULT_MAX_QUEUED_BYTES,
-    DEFAULT_MAX_QUEUED_MESSAGES, DEFAULT_STORAGE_STALL_TIMEOUT, StopCause,
+    DEFAULT_MAX_QUEUED_MESSAGES, DEFAULT_STORAGE_STALL_TIMEOUT, InspectionConfigError,
+    InspectionTarget, MAX_UPSTREAM_ROOTS_FILE_BYTES, StopCause, UPSTREAM_TLS_HANDSHAKE_TIMEOUT,
+    UpstreamRoots, UpstreamRootsError, UpstreamTlsConnector, UpstreamTlsError,
+    UpstreamTrustCategory,
 };
 pub use project::{
     ActiveRecordsFinish, BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness,
