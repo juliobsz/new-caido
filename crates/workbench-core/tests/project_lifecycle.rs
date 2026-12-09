@@ -1725,6 +1725,49 @@ fn hollow_v3_database_missing_project_ca_is_refused_before_write() {
     assert_eq!(after, before);
 }
 
+// Written and cleanly closed by Project at c63b915 (schema v3), before
+// annotation storage existed. The source filter deliberately includes mixed
+// case and outer spaces. The request has two three-byte binary chunks.
+const SAVED_FILTER_V3: &[u8] = include_bytes!("fixtures/c63b915-saved-filter-v3.wbproj");
+
+#[test]
+fn v3_saved_filter_and_binary_request_survive_v4_upgrade() {
+    let dir = TempDir::new("v3-saved-filter-upgrade");
+    let path = dir.join("original.wbproj");
+    fs::write(&path, SAVED_FILTER_V3).unwrap();
+    assert_eq!(header_u32(&path, 60), 3);
+
+    let project = Project::open(&path).unwrap();
+    assert_eq!(project.info().format_version, 4);
+    let pre_upgrade = project.pre_upgrade_backup().unwrap().to_path_buf();
+    assert_eq!(header_u32(&pre_upgrade, 60), 3);
+    let expected = workbench_core::project::SavedHistoryFilter {
+        name: "IPv6 success".into(),
+        query: "  HOST = [::1] And status = 200  ".into(),
+        grammar_version: 1,
+    };
+    assert_eq!(
+        project.saved_history_filters().unwrap(),
+        std::slice::from_ref(&expected)
+    );
+    let exchange = project
+        .list_exchanges(workbench_core::ListOrder::Ascending, None, None)
+        .unwrap();
+    assert_eq!(exchange.len(), 1);
+    let detail = project.read_exchange(exchange[0].id).unwrap();
+    assert_eq!(detail.summary.path, "/synthetic-v3");
+    let body = detail.request.body.unwrap().id;
+    assert_eq!(
+        project.read_body_range(body, 0, 64).unwrap().bytes,
+        [0, 255, 65, 128, 0, 90]
+    );
+    project.close().unwrap();
+
+    let reopened = Project::open(&path).unwrap();
+    assert!(reopened.pre_upgrade_backup().is_none());
+    assert_eq!(reopened.saved_history_filters().unwrap(), [expected]);
+}
+
 #[test]
 fn saved_filters_persist_original_text_and_version_after_reopen() {
     use workbench_core::browse::HISTORY_FILTER_GRAMMAR_VERSION;
