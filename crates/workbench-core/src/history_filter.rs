@@ -2,6 +2,8 @@ use std::fmt;
 
 use crate::project::ExchangeSummary;
 
+pub const HISTORY_FILTER_GRAMMAR_VERSION: u32 = 1;
+
 /// The v1 history grammar consists of field equality terms joined by `and`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HistoryFilter {

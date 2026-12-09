@@ -2280,3 +2280,135 @@ async fn desktop_opaque_tunnel_shows_connection_metadata_only(cx: &mut TestAppCo
         }
     }
 }
+
+#[gpui_kit::test]
+async fn saved_filters_follow_project_and_keep_original_text(cx: &mut TestAppContext) {
+    let first = Fixture::new("saved-filter-first", 20);
+    let second = Fixture::new("saved-filter-second", 12);
+    connect(&second.path)
+        .execute(
+            "INSERT INTO saved_history_filters (name, query, grammar_version) VALUES (?1, ?2, ?3)",
+            ("Future filter", "method=GET", 2),
+        )
+        .unwrap();
+    let (handle, view) = open(cx, &first.path);
+    let (method, matches) = {
+        cx.wait_for(handle, WAIT, |_, cx| {
+            view.read(cx)
+                .browse
+                .as_ref()
+                .is_some_and(|b| b.session.row_count() == 20)
+        })
+        .await;
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            let method = session.row(0).unwrap().method.clone();
+            let matches = (0..20)
+                .filter(|&index| session.row(index).unwrap().method == method)
+                .count();
+            (method, matches)
+        })
+    };
+    let query = format!("  METHOD = {method}  ");
+    press(handle, cx, "ctrl-l");
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(query.clone())));
+    press(handle, cx, "ctrl-v");
+    press(handle, cx, "ctrl-shift-f");
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window
+            .try_find_by_label("Enter a name for the saved filter.")
+            .is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| window.input("First filter", cx))
+        .unwrap();
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find_by_label("Apply First filter").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| window.input("First filter", cx))
+        .unwrap();
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window
+            .try_find_by_label("A saved filter already has that name. Choose another name.")
+            .is_some()
+    })
+    .await;
+
+    view.update(cx, |this, cx| this.open_project(&second.path, cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 12)
+    })
+    .await;
+    press(handle, cx, "ctrl-shift-f");
+    cx.update_window(handle, |_, window, _| {
+        assert!(window.try_find_by_label("Apply First filter").is_none());
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("saved-filter-apply", 0usize), cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |window, _| {
+        window
+            .try_find("saved-filter-error")
+            .is_some_and(|element| {
+                element
+                    .label()
+                    .is_some_and(|label| label.contains("grammar version 2"))
+            })
+    })
+    .await;
+    view.read_with(cx, |this, _| assert!(this.filter_query.is_empty()));
+
+    view.update(cx, |this, cx| this.open_project(&first.path, cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 20)
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| window.click("saved-filters", cx))
+        .unwrap();
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find_by_label("Apply First filter").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("saved-filter-apply", 0usize), cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        this.filter_query == query && this.browse.as_ref().unwrap().session.row_count() == matches
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("saved-filter-remove", 0usize), cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find_by_label("Apply First filter").is_none()
+    })
+    .await;
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        !this.core.project_busy() && this.core.project_info().is_none()
+    })
+    .await;
+    assert!(
+        Project::open(&first.path)
+            .unwrap()
+            .saved_history_filters()
+            .unwrap()
+            .is_empty()
+    );
+}

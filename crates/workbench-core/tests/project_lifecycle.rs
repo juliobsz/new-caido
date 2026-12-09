@@ -1722,3 +1722,62 @@ fn hollow_v3_database_missing_project_ca_is_refused_before_write() {
     let after = snapshot(&dir.0);
     assert_eq!(after, before);
 }
+
+#[test]
+fn saved_filters_persist_original_text_and_version_after_reopen() {
+    use workbench_core::browse::HISTORY_FILTER_GRAMMAR_VERSION;
+    use workbench_core::project::SavedFilterError;
+
+    let dir = TempDir::new("saved-filter-reopen");
+    let path = dir.join("saved.wbproj");
+    let project = Project::create(&path).unwrap();
+    let version = project.info().format_version;
+    project.close().unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("DROP TABLE saved_history_filters")
+        .unwrap();
+    drop(raw);
+
+    let mut project = Project::open(&path).unwrap();
+    assert_eq!(project.info().format_version, version);
+    assert!(project.saved_history_filters().unwrap().is_empty());
+    assert!(matches!(
+        project.save_history_filter(" ", "method=GET"),
+        Err(SavedFilterError::EmptyName)
+    ));
+    assert!(matches!(
+        project.save_history_filter("empty", " "),
+        Err(SavedFilterError::EmptyQuery)
+    ));
+    assert!(
+        matches!(project.save_history_filter("invalid", "host=localhost:80"), Err(SavedFilterError::InvalidQuery(error)) if error.offset == 14)
+    );
+    let text = "  HOST = [::1] And status = 200  ";
+    let entry = project
+        .save_history_filter("  IPv6 success  ", text)
+        .unwrap();
+    assert_eq!(entry.name, "IPv6 success");
+    assert_eq!(entry.query, text);
+    assert_eq!(entry.grammar_version, HISTORY_FILTER_GRAMMAR_VERSION);
+    assert!(matches!(
+        project.save_history_filter("IPv6 success", "status=500"),
+        Err(SavedFilterError::DuplicateName)
+    ));
+    project.close().unwrap();
+
+    let mut project = Project::open(&path).unwrap();
+    assert_eq!(project.saved_history_filters().unwrap(), [entry]);
+    project.remove_history_filter("IPv6 success").unwrap();
+    assert!(matches!(
+        project.remove_history_filter("IPv6 success"),
+        Err(SavedFilterError::Missing)
+    ));
+    project.close().unwrap();
+    assert!(
+        Project::open(path)
+            .unwrap()
+            .saved_history_filters()
+            .unwrap()
+            .is_empty()
+    );
+}

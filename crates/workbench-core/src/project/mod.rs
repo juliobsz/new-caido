@@ -30,7 +30,9 @@
 
 mod exchange;
 mod inspect;
+mod saved_filters;
 mod storage;
+pub use saved_filters::{SavedFilterError, SavedHistoryFilter};
 
 use std::fmt;
 use std::fs;
@@ -1186,6 +1188,7 @@ fn attach(
     // This optional index can be rebuilt from existing summaries. Install it
     // under the writer claim without changing the project format.
     exchange::ensure_history_host_index(&conn, display)?;
+    saved_filters::ensure_table(&conn, display)?;
     let recovery_report = exchange::recover_orphaned_records(&mut conn, display)?;
     set_checkpoint_on_close(&conn, true, display)?;
     Ok((conn, info, recovery_report, pre_upgrade_backup))
@@ -1475,6 +1478,7 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
     )
     .map_err(sql)?;
     exchange::ensure_history_host_index(&tx, display)?;
+    saved_filters::ensure_table(&tx, display)?;
     tx.commit().map_err(sql)?;
 
     storage::create_private_sidecars(target, display)?;
