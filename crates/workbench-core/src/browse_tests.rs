@@ -1062,3 +1062,63 @@ fn tunnel_notes_distinguish_unopened_and_refresh_when_a_selected_tunnel_settles(
     assert_eq!(reader.read_stats().body_range_reads, 0);
     assert_eq!(reader.read_stats().body_chunk_rows, 0);
 }
+
+#[test]
+fn message_search_bounds_reads_and_the_committed_prefix() {
+    use crate::body_search::{BodySearchHit, BodySearchQuery};
+    use std::sync::atomic::AtomicBool;
+
+    let dir = TempDir::new("message-search");
+    let mut project = Project::create(dir.0.join("message.wbproj")).unwrap();
+    let split = BODY_WINDOW_LEN;
+    let mut body = vec![b'_'; split * 2 + 100];
+    body[split - 2..split + 2].copy_from_slice(b"edge");
+    let text_offset = split + 158;
+    let text = "café";
+    body[text_offset..text_offset + text.len()].copy_from_slice(text.as_bytes());
+    let exchange = store_exchange(&mut project, "/search", None, Some(&body));
+    let body_id = exchange.request_body_id.unwrap();
+    let reader = project.open_reader().unwrap();
+    let committed = body.len() as u64;
+    let cancel = AtomicBool::new(false);
+    let hex = BodySearchQuery::Hex(b"edge".to_vec());
+
+    let found = hex
+        .search(&reader, body_id, committed, None, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        found.hit,
+        Some(BodySearchHit::Hex((split - 2) as u64..(split + 2) as u64))
+    );
+    assert_eq!(found.searched, 0..(2 * split) as u64);
+    assert_eq!(reader.read_stats().body_range_reads, 2);
+    assert!(
+        hex.search(&reader, body_id, split as u64, None, &cancel)
+            .unwrap()
+            .unwrap()
+            .hit
+            .is_none()
+    );
+
+    let text_found = BodySearchQuery::Text(text.into())
+        .search(&reader, body_id, committed, None, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        text_found.hit,
+        Some(BodySearchHit::Text {
+            window: split as u64,
+            rows: 0..2
+        })
+    );
+    let reads = reader.read_stats().body_range_reads;
+    cancel.store(true, Ordering::Relaxed);
+    assert!(
+        hex.search(&reader, body_id, committed, None, &cancel)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(reader.read_stats().body_range_reads, reads);
+    assert_eq!(reader.read_stats().summary_queries, 0);
+}

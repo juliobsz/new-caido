@@ -2198,3 +2198,138 @@ async fn desktop_opaque_tunnel_shows_connection_metadata_only(cx: &mut TestAppCo
         }
     }
 }
+
+#[gpui_kit::test]
+async fn message_search_navigates_raw_and_decoded_body_matches(cx: &mut TestAppContext) {
+    use gpui_kit::ClipboardItem;
+    use workbench_core::browse::BODY_WINDOW_LEN;
+    use workbench_core::{
+        BodyCaptureLayer, FinishExchange, FinishMessage, HeaderFidelity, NewBody, NewRequest,
+    };
+
+    let fixture = Fixture::new("message-search", 0);
+    let mut project = Project::open(&fixture.path).unwrap();
+    let exchange = project
+        .begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "POST".into(),
+            authority: "search.fixture.test".into(),
+            path: "/".into(),
+            protocol_version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            fidelity: HeaderFidelity::ParsedFields,
+            started_at_ms: 1,
+            body: Some(NewBody::new(BodyCaptureLayer::SyntheticUnframed)),
+        })
+        .unwrap();
+    let boundary = BODY_WINDOW_LEN * 2;
+    let mut body = vec![b'_'; boundary + 400];
+    body[boundary - 2..boundary + 2].copy_from_slice(b"edge");
+    body[boundary + 158..boundary + 163].copy_from_slice("café".as_bytes());
+    project
+        .append_body_bytes(exchange.request_body_id.unwrap(), &body)
+        .unwrap();
+    project
+        .finish_message(exchange.request_revision_id, &FinishMessage::complete())
+        .unwrap();
+    project
+        .finish_exchange(
+            exchange.exchange_id,
+            &FinishExchange::complete(Some(2), Some(1)),
+        )
+        .unwrap();
+    project.close().unwrap();
+
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 1)
+    })
+    .await;
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |_, cx| view.read(cx).ready_window().is_some())
+        .await;
+    press(handle, cx, "ctrl-f");
+    cx.update_window(handle, |_, window, cx| window.input("65 64 67 65", cx))
+        .unwrap();
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, cx| {
+        let this = view.read(cx);
+        this.ready_window()
+            .is_some_and(|w| w.offset == BODY_WINDOW_LEN as u64)
+            && window
+                .try_find("message-search-result")
+                .is_some_and(|result| {
+                    result
+                        .label()
+                        .is_some_and(|label| label.contains("Match at bytes 0x1fffe..0x20002"))
+                })
+    })
+    .await;
+
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window
+            .try_find("message-search-result")
+            .is_some_and(|result| {
+                result
+                    .label()
+                    .is_some_and(|label| label.contains("No further matches"))
+            })
+    })
+    .await;
+    press(handle, cx, "escape");
+    press(handle, cx, "ctrl-t");
+    press(handle, cx, "ctrl-f");
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("café".into())));
+    press(handle, cx, "ctrl-v");
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, cx| {
+        view.read(cx)
+            .ready_window()
+            .is_some_and(|w| w.offset == boundary as u64)
+            && window.try_find(("body-row", 0usize)).is_some_and(|row| {
+                row.label()
+                    .is_some_and(|label| label.starts_with("Search match."))
+            })
+            && window
+                .try_find("message-search-result")
+                .is_some_and(|result| {
+                    result.label().is_some_and(|label| {
+                        label.contains("decoded UTF-8") && label.contains("Match on decoded row 1")
+                    })
+                })
+    })
+    .await;
+    press(handle, cx, "ctrl-r");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find("message-search-result").is_none()
+    })
+    .await;
+    view.read_with(cx, |this, _| {
+        assert_eq!(
+            this.browse.as_ref().unwrap().history_stats.body_range_reads,
+            0
+        );
+    });
+
+    let other = Fixture::new("message-search-switch", 0);
+    press(handle, cx, "ctrl-r");
+    cx.update_window(handle, |_, window, cx| {
+        window.press("enter", cx);
+        view.update(cx, |this, cx| this.open_project(&other.path, cx));
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |window, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.exhausted() && b.session.row_count() == 0)
+            && window.try_find("message-search-result").is_none()
+    })
+    .await;
+}

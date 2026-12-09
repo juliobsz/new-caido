@@ -54,7 +54,7 @@ pub(super) enum BodyView {
 pub(super) struct Browse {
     pub(super) session: BrowseSession,
     pub(super) history_reader: SharedReader,
-    detail_reader: SharedReader,
+    pub(super) detail_reader: SharedReader,
     detail_task: Option<Task<()>>,
     window_task: Option<Task<()>>,
     /// Read activity of the history connection, as of the last page read.
@@ -385,6 +385,7 @@ impl WorkbenchView {
         let Some(request) = browse.session.select_row(row) else {
             return;
         };
+        self.message_search.invalidate();
         browse.selected_at = Some(Instant::now());
         browse.headers_ms = None;
         browse.window_ms = None;
@@ -452,7 +453,7 @@ impl WorkbenchView {
         }));
     }
 
-    fn spawn_window(&mut self, request: BodyWindowRequest, cx: &mut Context<Self>) {
+    pub(super) fn spawn_window(&mut self, request: BodyWindowRequest, cx: &mut Context<Self>) {
         let Some(browse) = self.browse.as_mut() else {
             return;
         };
@@ -471,10 +472,12 @@ impl WorkbenchView {
                     return;
                 }
                 browse.detail_stats = stats;
-                if browse.session.accept_window(request, result) == browse::Accepted::Applied
-                    && browse.window_ms.is_none()
-                {
-                    browse.window_ms = browse.selected_at.map(|t| t.elapsed().as_secs_f64() * 1e3);
+                if browse.session.accept_window(request, result) == browse::Accepted::Applied {
+                    if browse.window_ms.is_none() {
+                        browse.window_ms =
+                            browse.selected_at.map(|t| t.elapsed().as_secs_f64() * 1e3);
+                    }
+                    this.reveal_message_hit();
                 }
                 cx.notify();
             })
@@ -484,13 +487,14 @@ impl WorkbenchView {
 
     // --- body view -----------------------------------------------------------
 
-    fn reset_body_cursor(&mut self) {
+    pub(super) fn reset_body_cursor(&mut self) {
         self.body_cursor = 0;
         self.body_anchor = None;
         self.body_scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
     pub(super) fn toggle_body_view(&mut self, cx: &mut Context<Self>) {
+        self.message_search.invalidate();
         self.body_view = match self.body_view {
             BodyView::Hex => BodyView::Text,
             BodyView::Text => BodyView::Hex,
@@ -510,6 +514,7 @@ impl WorkbenchView {
             MessageDirection::Request => MessageDirection::Response,
             MessageDirection::Response => MessageDirection::Request,
         };
+        self.message_search.invalidate();
         browse.window_task = None;
         let request = browse.session.set_direction(next);
         self.reset_body_cursor();
@@ -532,7 +537,7 @@ impl WorkbenchView {
         cx.notify();
     }
 
-    fn ready_window(&self) -> Option<&BodyWindow> {
+    pub(super) fn ready_window(&self) -> Option<&BodyWindow> {
         let DetailPane::Loaded(loaded) = self.browse.as_ref()?.session.detail() else {
             return None;
         };
@@ -909,6 +914,7 @@ impl WorkbenchView {
                     .text_color(rgb(0xbac2de))
                     .child(body_state),
             )
+            .child(self.render_message_search(loaded, window, cx))
             .child(
                 div()
                     .id("body")
@@ -943,6 +949,7 @@ impl WorkbenchView {
         };
         let anchor = self.body_anchor.unwrap_or(self.body_cursor);
         let (first, last) = (anchor.min(self.body_cursor), anchor.max(self.body_cursor));
+        let search_rows = self.message_search.match_rows(window);
         range
             .map(|row| {
                 let line = match self.body_view {
@@ -951,17 +958,23 @@ impl WorkbenchView {
                 };
                 let in_selection = row >= first && row <= last;
                 let cursor = row == self.body_cursor;
+                let search_match = search_rows.as_ref().is_some_and(|rows| rows.contains(&row));
                 div()
                     .id(("body-row", row))
                     .test_support()
                     .role(Role::ListBoxOption)
-                    .aria_label(line.clone())
+                    .aria_label(if search_match {
+                        format!("Search match. {line}")
+                    } else {
+                        line.clone()
+                    })
                     .aria_selected(in_selection)
                     .when(cursor, |d| d.aria_active_descendant())
                     .h(px(18.))
                     .px_2()
                     .whitespace_nowrap()
                     .when(in_selection, |d| d.bg(rgb(0x313244)))
+                    .when(search_match, |d| d.bg(rgb(0x594b39)))
                     .when(cursor, |d| d.border_l_2().border_color(rgb(0xf5c2e7)))
                     .child(line)
                     .into_any_element()
