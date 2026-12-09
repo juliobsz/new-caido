@@ -496,19 +496,15 @@ fn run_owned_loopback_exchange(listener: SocketAddr) -> Result<SocketAddr, Strin
         let expected_start = format!("{SMOKE_METHOD} {SMOKE_PATH} HTTP/1.1");
         if req.start_line != expected_start {
             return Err(format!(
-                "origin expected origin-form {:?}, got {:?}",
-                expected_start, req.start_line
+                "origin start-line mismatch (got {} bytes)",
+                req.start_line.len()
             ));
         }
         if req.header("Host") != Some(origin_addr.to_string().as_str()) {
-            return Err(format!("origin Host mismatch: {:?}", req.header("Host")));
+            return Err("origin Host header mismatch".to_string());
         }
         if req.header(SMOKE_REQ_HEADER.0) != Some(SMOKE_REQ_HEADER.1) {
-            return Err(format!(
-                "origin header {} mismatch: {:?}",
-                SMOKE_REQ_HEADER.0,
-                req.header(SMOKE_REQ_HEADER.0)
-            ));
+            return Err(format!("origin header {} mismatch", SMOKE_REQ_HEADER.0));
         }
         if req.body != SMOKE_REQ_BODY {
             return Err(format!("origin body mismatch: {} bytes", req.body.len()));
@@ -569,11 +565,7 @@ fn run_owned_loopback_exchange(listener: SocketAddr) -> Result<SocketAddr, Strin
         ));
     }
     if resp.header(SMOKE_RESP_HEADER.0) != Some(SMOKE_RESP_HEADER.1) {
-        return Err(format!(
-            "client header {} mismatch: {:?}",
-            SMOKE_RESP_HEADER.0,
-            resp.header(SMOKE_RESP_HEADER.0)
-        ));
+        return Err(format!("client header {} mismatch", SMOKE_RESP_HEADER.0));
     }
     if resp.body != smoke_response_body() {
         return Err(format!(
@@ -678,7 +670,9 @@ pub(super) async fn smoke_capture(
         }
     };
     lines.push(format!(
-        "capture: client and origin {origin_addr} verified origin-form POST {SMOKE_PATH} -> {SMOKE_RESP_STATUS}"
+        "capture: client and origin verified origin-form method={SMOKE_METHOD} req_bytes={} status={SMOKE_RESP_STATUS} resp_bytes={}",
+        SMOKE_REQ_BODY.len(),
+        smoke_response_body().len()
     ));
 
     // Wait for the committed exchange to appear live in history with Complete state.
@@ -708,6 +702,24 @@ pub(super) async fn smoke_capture(
         return (lines, false);
     }
 
+    #[derive(Debug)]
+    struct SmokeCaptureDetail {
+        id: workbench_core::ExchangeId,
+        seq: i64,
+        method: String,
+        authority_ok: bool,
+        authority_bytes: usize,
+        path_ok: bool,
+        path_bytes: usize,
+        status: Option<u16>,
+        duration_ms: Option<u64>,
+        dir: MessageDirection,
+        body_bytes: usize,
+        bytes_ok: bool,
+        hist_chunks: u64,
+    }
+
+    let expected_authority = origin_addr.to_string();
     let detail_ok = view
         .read_with(cx, |this, _| {
             let b = this.browse.as_ref()?;
@@ -718,45 +730,44 @@ pub(super) async fn smoke_capture(
                 return None;
             };
             let s = &d.detail.summary;
-            Some((
-                s.id,
-                s.seq,
-                s.method.clone(),
-                s.authority.clone(),
-                s.path.clone(),
-                s.status_code,
-                s.duration_ms,
-                d.direction,
-                w.bytes == smoke_response_body(),
-                b.history_stats.body_chunk_rows,
-            ))
+            Some(SmokeCaptureDetail {
+                id: s.id,
+                seq: s.seq,
+                method: s.method.clone(),
+                authority_ok: s.authority == expected_authority,
+                authority_bytes: s.authority.len(),
+                path_ok: s.path == SMOKE_PATH,
+                path_bytes: s.path.len(),
+                status: s.status_code,
+                duration_ms: s.duration_ms,
+                dir: d.direction,
+                body_bytes: w.bytes.len(),
+                bytes_ok: w.bytes == smoke_response_body(),
+                hist_chunks: b.history_stats.body_chunk_rows,
+            })
         })
         .ok()
         .flatten();
     match detail_ok {
-        Some((
-            id,
-            seq,
-            method,
-            authority,
-            path,
-            status,
-            duration_ms,
-            dir,
-            bytes_ok,
-            hist_chunks,
-        )) if method == SMOKE_METHOD
-            && authority == origin_addr.to_string()
-            && path == SMOKE_PATH
-            && status == Some(SMOKE_RESP_STATUS)
-            && duration_ms.is_some()
-            && dir == MessageDirection::Response
-            && bytes_ok
-            && hist_chunks == 0 =>
+        Some(detail)
+            if detail.method == SMOKE_METHOD
+                && detail.authority_ok
+                && detail.path_ok
+                && detail.status == Some(SMOKE_RESP_STATUS)
+                && detail.duration_ms.is_some()
+                && detail.dir == MessageDirection::Response
+                && detail.bytes_ok
+                && detail.hist_chunks == 0 =>
         {
             lines.push(format!(
-                "capture: live history row=0 seq={seq} id={id} {method} {authority}{path} status=201 duration_ms={} bytes=256 history_body_chunks=0",
-                duration_ms.unwrap_or(0)
+                "capture: live history row=0 seq={} id={} method={} authority_bytes={} path_bytes={} status={SMOKE_RESP_STATUS} duration_ms={} bytes={} history_body_chunks=0",
+                detail.seq,
+                detail.id,
+                detail.method,
+                detail.authority_bytes,
+                detail.path_bytes,
+                detail.duration_ms.unwrap_or(0),
+                detail.body_bytes
             ));
         }
         other => {
@@ -954,7 +965,7 @@ pub(super) async fn smoke_interrupt(
         fail!("streaming exchange did not appear active in live history");
     }
     lines.push(format!(
-        "interrupt: streaming GET {INTERRUPT_PATH} active after {INTERRUPT_SENT} of {INTERRUPT_DECLARED} bytes"
+        "interrupt: streaming exchange active method=GET committed={INTERRUPT_SENT} declared={INTERRUPT_DECLARED}"
     ));
 
     // Stop mid-stream while the project stays open.
@@ -995,19 +1006,23 @@ pub(super) async fn smoke_interrupt(
         let s = &d.detail.summary;
         let body = d.detail.response.as_ref()?.body.as_ref()?;
         Some((
+            s.id,
+            s.seq,
             s.state,
             s.error_category,
-            s.terminal_reason.clone().unwrap_or_default(),
+            s.terminal_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("capture stopped")),
             body.committed_len,
             this.core.listener_error().map(str::to_string),
             this.core.project_info().is_some(),
         ))
     });
     match checked {
-        Ok(Some((state, category, reason, committed, alert, open)))
+        Ok(Some((id, seq, state, category, reason_ok, committed, alert, open)))
             if state == ExchangeState::Interrupted
                 && category == Some(workbench_core::ErrorCategory::Shutdown)
-                && reason.contains("capture stopped")
+                && reason_ok
                 && committed == INTERRUPT_SENT as u64
                 && open
                 && alert
@@ -1015,7 +1030,7 @@ pub(super) async fn smoke_interrupt(
                     .is_some_and(|a| a.contains("without a clean drain")) =>
         {
             lines.push(format!(
-                "interrupt: stopped mid-stream: row=0 state=interrupted category=shutdown committed={committed} reason={reason:?}"
+                "interrupt: stopped mid-stream: row=0 state=interrupted category=shutdown committed={committed} seq={seq} id={id}"
             ));
             lines.push(format!("interrupt: alert: {}", alert.unwrap_or_default()));
         }
