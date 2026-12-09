@@ -507,6 +507,7 @@ fn storage_stall_fails_session_and_releases_port() {
     config.faults = Some(faults.clone());
     config.storage_stall_timeout = Duration::from_millis(300);
     let listener = start(&mut core, config);
+    let _resume = ResumeOnDrop(faults.clone());
     faults.pause_writer();
 
     // The connection record cannot be written: the client gets no response.
@@ -538,8 +539,54 @@ fn storage_stall_fails_session_and_releases_port() {
 
 // --- slow consumers -----------------------------------------------------------
 
+/// Resumes a paused writer when dropped, so a failing assertion cannot leave
+/// storage paused while unwinding drops the capture session and joins its
+/// writer. Declare it after the core so it drops first.
+struct ResumeOnDrop(StorageFaults);
+
+impl Drop for ResumeOnDrop {
+    fn drop(&mut self) {
+        self.0.resume_writer();
+    }
+}
+
+/// Origin that sends the head, then a `len`-byte pattern body in `phases`
+/// equal segments, each only after the test releases it through `gate`.
+fn gated_origin(
+    len: usize,
+    phases: usize,
+    gate: mpsc::Receiver<()>,
+) -> (SocketAddr, JoinHandle<()>) {
+    spawn_origin(move |mut s| {
+        s.write_all(response_head(len).as_bytes()).unwrap();
+        s.flush().unwrap();
+        let segment = len / phases;
+        for phase in 0..phases {
+            if gate.recv_timeout(WAIT).is_err() {
+                return;
+            }
+            let end = if phase + 1 == phases {
+                len
+            } else {
+                (phase + 1) * segment
+            };
+            for start in (phase * segment..end).step_by(64 * 1024) {
+                let n = (end - start).min(64 * 1024);
+                if s.write_all(&pattern_bytes(start, n)).is_err() {
+                    return;
+                }
+            }
+            let _ = s.flush();
+        }
+    })
+}
+
 /// A paused writer bounds queued body bytes; streaming resumes when storage
 /// makes progress again and the exchange completes byte for byte.
+///
+/// The origin releases the body in phases, each larger than the queue, and
+/// storage is paused before a phase is released. The paused writer therefore
+/// always has that phase's appends to hold on, however fast the host is.
 #[test]
 fn slow_storage_bounds_queued_bytes_and_completes() {
     let dir = TempDir::new("slow-storage");
@@ -548,31 +595,46 @@ fn slow_storage_bounds_queued_bytes_and_completes() {
 
     const LEN: usize = 4 * 1024 * 1024;
     const QUEUE: usize = 256 * 1024;
+    const PHASES: usize = 4;
+    const PAUSED_PHASES: usize = 3;
+    const _: () = assert!(LEN / PHASES > 2 * QUEUE);
     let faults = StorageFaults::new();
+    let _resume = ResumeOnDrop(faults.clone());
     let mut config = CaptureConfig::loopback(0);
     config.max_queued_bytes = QUEUE;
     config.faults = Some(faults.clone());
     let listener = start(&mut core, config);
 
-    let (origin, o) = full_body_origin(LEN);
-    let (mut c, _) = client_get(listener, origin, "/slow-storage");
+    let (gate, gated) = mpsc::channel();
+    let (origin, o) = gated_origin(LEN, PHASES, gated);
+    let (mut c, head) = client_get(listener, origin, "/slow-storage");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     let reader = thread::spawn(move || read_to_end_lossy(&mut c));
 
-    // Pause storage three times mid-stream.
-    for _ in 0..3 {
-        faults.pause_writer();
-        assert!(wait_until(|| faults.writer_held()));
-        thread::sleep(Duration::from_millis(200));
-        faults.resume_writer();
-        thread::sleep(Duration::from_millis(30));
+    // Pause storage before each of the first phases, then let it catch up.
+    for phase in 0..PHASES {
+        let paused = phase < PAUSED_PHASES;
+        if paused {
+            faults.pause_writer();
+        }
+        gate.send(()).unwrap();
+        if paused {
+            assert!(
+                wait_until(|| faults.writer_held()),
+                "storage never held phase {phase}"
+            );
+            thread::sleep(Duration::from_millis(200));
+            faults.resume_writer();
+        }
     }
     let received = reader.join().unwrap();
     o.join().unwrap();
-    assert_eq!(received, pattern_bytes(0, LEN));
+    assert_eq!(received.len(), LEN);
+    assert!(received == pattern_bytes(0, LEN), "body bytes differ");
 
     let done = wait_for_terminal(&core, "/slow-storage");
     assert_eq!(done.summary.state, ExchangeState::Complete);
-    assert_eq!(committed_bytes(&core, &done), pattern_bytes(0, LEN));
+    assert!(committed_bytes(&core, &done) == pattern_bytes(0, LEN));
     let report = core.stop_capture().unwrap().unwrap();
     assert!(report.is_clean(), "{report:?}");
     assert!(report.peak_queued_bytes > 0);

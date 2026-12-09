@@ -7,7 +7,9 @@
 //! disk:
 //!
 //! - [`pause_writer`](StorageFaults::pause_writer) holds the writer before its
-//!   next command until [`resume_writer`](StorageFaults::resume_writer).
+//!   next command until [`resume_writer`](StorageFaults::resume_writer), or
+//!   for at most [`MAX_WRITER_HOLD`], so a test that fails while storage is
+//!   paused cannot leave the writer (and the session's Drop) blocked forever.
 //! - [`fail_body_appends_after_bytes`](StorageFaults::fail_body_appends_after_bytes)
 //!   lets body appends commit up to a byte budget and fails every append that
 //!   would exceed it with an I/O error, while small terminal-state updates
@@ -23,13 +25,18 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::ffi;
 
 use crate::project::{Project, ProjectError};
 
 const UNSET: usize = usize::MAX;
+
+/// Longest a paused writer is held before the pause lapses on its own. Far
+/// longer than any intended pause or stall timeout in the tests; it only
+/// bounds a test that panicked without resuming storage.
+pub const MAX_WRITER_HOLD: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 struct FaultState {
@@ -159,7 +166,12 @@ impl StorageFaults {
     ) -> Option<ProjectError> {
         {
             let mut paused = self.lock_paused();
+            let held_since = Instant::now();
             while *paused {
+                if held_since.elapsed() >= MAX_WRITER_HOLD {
+                    *paused = false;
+                    break;
+                }
                 self.state.holding.store(true, Ordering::Release);
                 paused = self
                     .state
