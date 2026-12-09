@@ -109,6 +109,9 @@ CREATE TABLE project_ca (
 ) STRICT;
 ";
 
+/// How long an annotation write waits for the main writer's transaction.
+const ANNOTATION_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
 /// Stable, random project identity: 128 bits as 32 lowercase hex digits.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProjectId(String);
@@ -832,6 +835,21 @@ impl Project {
         )
     }
 
+    /// Opens the short-lived read-write connection of one annotation write.
+    /// It never checkpoints on close. Its busy timeout matches the
+    /// 5000 ms that rusqlite gives every connection on open, including the
+    /// main writer, so either side waits out the other's brief transaction
+    /// instead of failing with `SQLITE_BUSY`. It is set explicitly here so
+    /// a rusqlite default change cannot shorten it.
+    fn open_annotation_connection(info: &ProjectInfo) -> Result<Connection, ProjectError> {
+        let conn = connect(&info.path, &info.path)?;
+        set_checkpoint_on_close(&conn, false, &info.path)?;
+        configure(&conn, &info.path)?;
+        conn.busy_timeout(ANNOTATION_BUSY_TIMEOUT)
+            .map_err(|err| ProjectError::sqlite(&info.path, err))?;
+        Ok(conn)
+    }
+
     /// Writes an annotation through a short-lived connection of its own, so
     /// a note can be saved while a capture session or trust job holds the
     /// project's main connection. The caller must hold the project's writer
@@ -843,9 +861,7 @@ impl Project {
         annotation: &Annotation,
         fail: bool,
     ) -> Result<Option<StoredAnnotation>, ProjectError> {
-        let mut conn = connect(&info.path, &info.path)?;
-        set_checkpoint_on_close(&conn, false, &info.path)?;
-        configure(&conn, &info.path)?;
+        let mut conn = Self::open_annotation_connection(info)?;
         if fail {
             // A genuine SQLite refusal (SQLITE_READONLY) for failure tests.
             conn.execute_batch("PRAGMA query_only = ON;")
@@ -1481,14 +1497,10 @@ fn set_checkpoint_on_close(
 /// SQLite writes no temporary files outside the private project files. Any
 /// non-negative `journal_size_limit` makes a clean close truncate the
 /// persistent WAL to zero bytes; this one also caps a reset WAL at 64 MiB.
-/// The busy timeout lets the main connection and a short annotation write
-/// (see `Project::write_annotation_for_info`) wait out each other's brief
-/// transactions instead of failing with `SQLITE_BUSY`.
 fn configure(conn: &Connection, display: &Path) -> Result<(), ProjectError> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA busy_timeout = 5000;
          PRAGMA journal_size_limit = 67108864;",
     )
     .map_err(|err| ProjectError::sqlite(display, err))
@@ -1620,4 +1632,112 @@ fn read_info(
         created_at_ms,
         path: target.to_path_buf(),
     })
+}
+
+#[cfg(test)]
+mod busy_timeout_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+
+    fn busy_timeout(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn temp_project(tag: &str) -> (PathBuf, Project) {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-busy-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let project = Project::create(dir.join("busy.wbproj")).unwrap();
+        (dir, project)
+    }
+
+    fn one_exchange(project: &mut Project) -> ExchangeId {
+        project
+            .begin_exchange(&NewRequest {
+                connection_id: None,
+                stream_id: None,
+                method: "GET".into(),
+                authority: "example.test".into(),
+                path: "/".into(),
+                protocol_version: "HTTP/1.1".into(),
+                started_at_ms: 0,
+                fidelity: HeaderFidelity::ParsedFields,
+                headers: Vec::new(),
+                body: None,
+            })
+            .unwrap()
+            .exchange_id
+    }
+
+    /// The main writer keeps rusqlite's open-time 5000 ms busy timeout
+    /// (unchanged from M3.2), and the annotation connection matches it.
+    #[test]
+    fn writer_reader_and_annotation_connections_wait_5000_ms() {
+        let (dir, project) = temp_project("values");
+        assert_eq!(busy_timeout(&project.conn), 5000, "main writer");
+        let reader = project.open_reader().unwrap();
+        assert_eq!(busy_timeout(&reader.conn), 5000, "reader");
+        let annotation = Project::open_annotation_connection(project.info()).unwrap();
+        assert_eq!(busy_timeout(&annotation), 5000, "annotation write");
+        drop(annotation);
+        reader.close().unwrap();
+        project.close().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// An annotation write that meets the writer's open transaction waits
+    /// for its commit instead of failing, and commits afterwards.
+    #[test]
+    fn annotation_write_waits_for_the_writer_transaction() {
+        let (dir, mut project) = temp_project("contention");
+        let exchange = one_exchange(&mut project);
+        project.conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let info = project.info().clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let start = Instant::now();
+            let result = Project::write_annotation_for_info(
+                &info,
+                exchange,
+                &Annotation {
+                    color: None,
+                    note: "after commit".into(),
+                },
+                false,
+            );
+            (result, start.elapsed())
+        });
+        started_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        project.conn.execute_batch("COMMIT;").unwrap();
+
+        let (result, waited) = writer.join().unwrap();
+        assert!(result.unwrap().is_some());
+        assert!(
+            waited >= Duration::from_millis(200),
+            "the write waited for the commit: {waited:?}"
+        );
+        assert_eq!(
+            project
+                .read_annotation(exchange)
+                .unwrap()
+                .unwrap()
+                .annotation
+                .note,
+            "after commit"
+        );
+        project.close().unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
 }
