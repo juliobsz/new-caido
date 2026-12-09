@@ -1607,10 +1607,12 @@ fn create_v2_fixture_with_exchange(path: &Path) -> String {
     project.close().unwrap();
 
     // Downgrade the freshly created database back to genuine schema v2 by
-    // dropping `project_ca` and setting `user_version = 2`.
+    // dropping `exchange_annotations` and `project_ca` and setting
+    // `user_version = 2`.
     let conn = Connection::open(path).unwrap();
     conn.execute_batch(
-        "DROP TABLE project_ca;
+        "DROP TABLE exchange_annotations;
+         DROP TABLE project_ca;
          PRAGMA user_version = 2;
          PRAGMA wal_checkpoint(TRUNCATE);",
     )
@@ -1780,4 +1782,153 @@ fn saved_filters_persist_original_text_and_version_after_reopen() {
             .unwrap()
             .is_empty()
     );
+}
+
+// --- M3.1–M3.2 schema v3 upgrade fixtures (M4.1 adds annotations) ------------
+
+/// Builds a genuine schema v3 project (from M3.1–M3.2, before
+/// `exchange_annotations`) with one stored exchange.
+fn create_v3_fixture_with_exchange(path: &Path) -> String {
+    let id = create_v2_fixture_with_exchange(path);
+    // Re-create the v3 `project_ca` table exactly as v3 builds wrote it.
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE project_ca (
+             singleton          INTEGER PRIMARY KEY CHECK (singleton = 1),
+             credential_ref     TEXT    NOT NULL CHECK (length(credential_ref) > 0),
+             fingerprint_sha256 TEXT    NOT NULL CHECK (length(fingerprint_sha256) = 64),
+             certificate_der    BLOB    NOT NULL CHECK (length(certificate_der) > 0),
+             subject_cn         TEXT    NOT NULL CHECK (length(subject_cn) > 0),
+             serial_hex         TEXT    NOT NULL CHECK (length(serial_hex) > 0),
+             not_before_ms      INTEGER NOT NULL,
+             not_after_ms       INTEGER NOT NULL CHECK (not_after_ms > not_before_ms),
+             created_at_ms      INTEGER NOT NULL,
+             generation         INTEGER NOT NULL CHECK (generation >= 1)
+         ) STRICT;
+         PRAGMA user_version = 3;
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn schema_v3_fixture_upgrades_to_v4_with_recoverable_snapshot_and_takes_annotations() {
+    let dir = TempDir::new("v3-upgrade");
+    let path = dir.join("legacy-v3.wbproj");
+    let v3_id = create_v3_fixture_with_exchange(&path);
+    // An optional additive table installed by another v3-era feature (for
+    // example saved history filters) must survive the upgrade unchanged.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE additive_feature_marker (name TEXT NOT NULL) STRICT;
+             INSERT INTO additive_feature_marker VALUES ('kept');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+    assert_eq!(header_u32(&path, 60), 3, "fixture starts at schema v3");
+
+    let store = std::sync::Arc::new(workbench_core::MemoryCredentialStore::new());
+    let mut core = WorkbenchCore::with_credential_store(store);
+    let opened = core.open_project(&path).unwrap();
+    assert_eq!(opened.id.as_str(), v3_id);
+    assert_eq!(opened.format_version, PROJECT_FORMAT_VERSION);
+    let backup = core
+        .pre_upgrade_backup()
+        .expect("v3 → v4 upgrade must create a recoverable snapshot")
+        .to_path_buf();
+    assert!(backup.to_string_lossy().ends_with(".v3.backup"));
+    assert!(is_user_private(&backup).unwrap());
+    assert_eq!(header_u32(&backup, 60), 3);
+
+    let rows = core
+        .list_exchanges(workbench_core::ListOrder::Ascending, None, None)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, "/v2-preserved");
+    let exchange = rows[0].id;
+    assert_eq!(core.read_annotation(exchange).unwrap(), None);
+    core.save_annotation(
+        &opened.id,
+        exchange,
+        workbench_core::Annotation {
+            color: Some(workbench_core::AnnotationColor::Yellow),
+            note: "upgraded".into(),
+        },
+    )
+    .unwrap();
+    core.close_project().unwrap();
+
+    // Reopening the upgraded project neither re-upgrades nor loses the note.
+    let reopened = core.open_project(&path).unwrap();
+    assert_eq!(reopened.format_version, PROJECT_FORMAT_VERSION);
+    assert!(core.pre_upgrade_backup().is_none());
+    assert_eq!(
+        core.read_annotation(exchange)
+            .unwrap()
+            .unwrap()
+            .annotation
+            .note,
+        "upgraded"
+    );
+    let detail = core.read_exchange(exchange).unwrap();
+    assert_eq!(detail.request.headers.len(), 1);
+    core.close_project().unwrap();
+
+    let conn = Connection::open(&path).unwrap();
+    let marker: String = conn
+        .query_row("SELECT name FROM additive_feature_marker", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(marker, "kept", "additive tables survive v3 → v4");
+}
+
+#[test]
+fn failed_v3_migration_rolls_back_and_preserves_recoverable_snapshot() {
+    let dir = TempDir::new("v3-migration-fail");
+    let path = dir.join("conflict-v3.wbproj");
+    let _id = create_v3_fixture_with_exchange(&path);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE exchange_annotations (legacy_marker TEXT NOT NULL);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+    match Project::open(&path).unwrap_err() {
+        ProjectError::MigrationFailed {
+            from,
+            to,
+            backup_path: Some(backup),
+            ..
+        } => {
+            assert_eq!(from, 3);
+            assert_eq!(to, PROJECT_FORMAT_VERSION);
+            assert!(backup.exists());
+        }
+        other => panic!("expected MigrationFailed from v3, got {other:?}"),
+    }
+    assert_eq!(sqlite_user_version(&path, None).unwrap(), 3);
+}
+
+#[test]
+fn hollow_v4_database_missing_annotations_is_refused_before_write() {
+    let dir = TempDir::new("hollow-v4");
+    let path = dir.join("hollow-v4.wbproj");
+    let _id = create_v3_fixture_with_exchange(&path);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 4;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+    let before = snapshot(&dir.0);
+    assert_not_a_project(Project::open(&path));
+    assert_eq!(snapshot(&dir.0), before);
 }

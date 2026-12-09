@@ -20,14 +20,15 @@
 //!    the file, the empty `-wal` and `-shm` files this open created are
 //!    removed again; the main file and existing sidecars are byte-for-byte
 //!    unchanged and only the `.lock` sidecar may remain.
-//! 5. If the validated project uses an older schema (v1 from M1.1 or v2 from
-//!    M1.2–M2.2), create and verify a recoverable user-private SQLite
+//! 5. If the validated project uses an older schema (v1 from M1.1, v2 from
+//!    M1.2–M2.2 or v3 from M3.1–M3.2), create and verify a recoverable user-private SQLite
 //!    online-backup snapshot before applying the schema migration in one
 //!    transaction.
 //! 6. Open the project's WAL connection read-write and recover any orphaned
 //!    active capture records to `Interrupted` while leaving already-terminal
 //!    records and committed bytes intact.
 
+mod annotation;
 mod exchange;
 mod inspect;
 mod saved_filters;
@@ -47,6 +48,9 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionB
 
 use crate::trust::{CaIdentity, verify_certificate_der};
 
+pub use annotation::{
+    Annotation, AnnotationColor, AnnotationSaved, MAX_ANNOTATION_NOTE_BYTES, StoredAnnotation,
+};
 pub use exchange::{
     ActiveRecordsFinish, BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness,
     BodyId, BodyMeta, BodyRange, ConnectionId, ConnectionRecord, ConnectionState,
@@ -58,6 +62,7 @@ pub use exchange::{
 };
 pub use storage::{LOCK_SUFFIX, is_user_private};
 
+use annotation::{REQUIRED_V4_TABLES, SCHEMA_V4_EXTENSIONS};
 use exchange::{HistoryBounds, REQUIRED_V2_TABLES, ReadCounters, SCHEMA_V2_EXTENSIONS};
 use inspect::{Verdict, sidecar};
 use storage::WriterLock;
@@ -70,7 +75,7 @@ pub(crate) use exchange::{history_query, list_exchanges_query};
 pub const MIN_SUPPORTED_FORMAT_VERSION: u32 = 1;
 
 /// Project schema version written by this build and the newest it opens.
-pub const PROJECT_FORMAT_VERSION: u32 = 3;
+pub const PROJECT_FORMAT_VERSION: u32 = 4;
 
 /// SQLite `application_id` marking a workbench project. Independent of the
 /// product name so a rename never requires migrating saved projects.
@@ -184,6 +189,10 @@ pub enum ProjectError {
     NotAProject { path: PathBuf, reason: &'static str },
     /// The project is on a network filesystem that cannot hold a project.
     NetworkFilesystem { path: PathBuf, filesystem: String },
+    /// A project-bound edit names a project that is no longer the open one,
+    /// or whose writer claim was released before the write. Nothing was
+    /// written.
+    ProjectChanged { expected: ProjectId },
     /// Referenced project-local record does not exist.
     RecordNotFound { kind: &'static str, id: i64 },
     /// Caller supplied an out-of-range or invalid parameter.
@@ -247,6 +256,7 @@ impl ProjectError {
             | Self::Storage { path, .. } => Some(path),
             Self::ActionInProgress { .. }
             | Self::NoOpenProject
+            | Self::ProjectChanged { .. }
             | Self::RecordNotFound { .. }
             | Self::InvalidArgument { .. }
             | Self::InvalidState { .. } => None,
@@ -317,6 +327,11 @@ impl fmt::Display for ProjectError {
                 "{} is on a {filesystem}. Projects must be stored on a local disk; \
                  move it to a local folder.",
                 path.display()
+            ),
+            Self::ProjectChanged { expected } => write!(
+                f,
+                "Project {} is no longer open, so the change was not saved to it.",
+                expected.short()
             ),
             Self::RecordNotFound { kind, id } => {
                 write!(f, "No {kind} with ID {id} exists in this project.")
@@ -492,6 +507,14 @@ impl ProjectReader {
     /// Reads the project's public local CA metadata, if configured.
     pub fn read_ca_identity(&self) -> Result<Option<CaIdentity>, ProjectError> {
         read_ca_identity_from_conn(&self.conn, &self.info.path)
+    }
+
+    /// Reads the committed annotation of one exchange, if it has one.
+    pub fn read_annotation(
+        &self,
+        exchange_id: ExchangeId,
+    ) -> Result<Option<StoredAnnotation>, ProjectError> {
+        annotation::read_annotation(&self.conn, &self.info.path, exchange_id)
     }
 
     /// Cumulative read activity on this connection since it was opened.
@@ -847,6 +870,65 @@ impl Project {
         read_ca_identity_from_conn(&self.conn, &self.info.path)
     }
 
+    /// Reads the committed annotation of one exchange, if it has one.
+    pub fn read_annotation(
+        &self,
+        exchange_id: ExchangeId,
+    ) -> Result<Option<StoredAnnotation>, ProjectError> {
+        annotation::read_annotation(&self.conn, &self.info.path, exchange_id)
+    }
+
+    /// Replaces the note and color of a stored exchange, or removes them when
+    /// `annotation` is empty, and returns what is stored after commit.
+    /// Capture evidence is never modified.
+    pub fn write_annotation(
+        &mut self,
+        exchange_id: ExchangeId,
+        annotation: &Annotation,
+    ) -> Result<Option<StoredAnnotation>, ProjectError> {
+        annotation::write_annotation(
+            &mut self.conn,
+            &self.info.path,
+            None,
+            exchange_id,
+            annotation,
+        )
+    }
+
+    /// Writes an annotation through a short-lived connection of its own, so
+    /// a note can be saved while a capture session or trust job holds the
+    /// project's main connection. The caller must hold the project's writer
+    /// claim for the whole call; SQLite serializes this write with the main
+    /// connection's transactions. `fail` makes SQLite refuse the write.
+    pub(crate) fn write_annotation_for_info(
+        info: &ProjectInfo,
+        exchange_id: ExchangeId,
+        annotation: &Annotation,
+        fail: bool,
+    ) -> Result<Option<StoredAnnotation>, ProjectError> {
+        let mut conn = connect(&info.path, &info.path)?;
+        set_checkpoint_on_close(&conn, false, &info.path)?;
+        configure(&conn, &info.path)?;
+        if fail {
+            // A genuine SQLite refusal (SQLITE_READONLY) for failure tests.
+            conn.execute_batch("PRAGMA query_only = ON;")
+                .map_err(|err| ProjectError::sqlite(&info.path, err))?;
+        }
+        let result = annotation::write_annotation(
+            &mut conn,
+            &info.path,
+            Some(&info.id),
+            exchange_id,
+            annotation,
+        );
+        let closed = conn
+            .close()
+            .map_err(|(_, err)| ProjectError::sqlite(&info.path, err));
+        let stored = result?;
+        closed?;
+        Ok(stored)
+    }
+
     /// Persists the project's public local CA metadata (reference, fingerprint,
     /// public certificate DER, subject, validity and generation) in one
     /// transaction. Private key material is never accepted or written here.
@@ -990,9 +1072,14 @@ fn validate(target: &Path, display: &Path) -> Result<ProjectInfo, ProjectError> 
             verify_v2_schema(&conn, display)?;
             verify_integrity(&conn, display)?;
         }
+        3 => {
+            verify_v2_schema(&conn, display)?;
+            verify_v3_schema(&conn, display)?;
+        }
         _ => {
             verify_v2_schema(&conn, display)?;
             verify_v3_schema(&conn, display)?;
+            verify_v4_schema(&conn, display)?;
         }
     }
     Ok(info)
@@ -1091,6 +1178,25 @@ fn verify_v3_schema(conn: &Connection, display: &Path) -> Result<(), ProjectErro
     Ok(())
 }
 
+fn verify_v4_schema(conn: &Connection, display: &Path) -> Result<(), ProjectError> {
+    for table in REQUIRED_V4_TABLES {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(|err| ProjectError::sqlite(display, err))?;
+        if !exists {
+            return Err(ProjectError::NotAProject {
+                path: display.to_path_buf(),
+                reason: "its schema v4 tables are incomplete",
+            });
+        }
+    }
+    Ok(())
+}
+
 fn read_ca_identity_from_conn(
     conn: &Connection,
     display: &Path,
@@ -1182,6 +1288,7 @@ fn attach(
         info = read_info(&conn, target, display)?;
         verify_v2_schema(&conn, display)?;
         verify_v3_schema(&conn, display)?;
+        verify_v4_schema(&conn, display)?;
         pre_upgrade_backup = Some(backup);
     }
 
@@ -1363,6 +1470,7 @@ fn migrate_to_current(
             tx.execute_batch(&format!(
                 "{SCHEMA_V2_EXTENSIONS}
                  {SCHEMA_V3_EXTENSIONS}
+                 {SCHEMA_V4_EXTENSIONS}
                  PRAGMA user_version = {PROJECT_FORMAT_VERSION};"
             ))
             .map_err(|err| fail(err.to_string()))?;
@@ -1370,6 +1478,14 @@ fn migrate_to_current(
         2 => {
             tx.execute_batch(&format!(
                 "{SCHEMA_V3_EXTENSIONS}
+                 {SCHEMA_V4_EXTENSIONS}
+                 PRAGMA user_version = {PROJECT_FORMAT_VERSION};"
+            ))
+            .map_err(|err| fail(err.to_string()))?;
+        }
+        3 => {
+            tx.execute_batch(&format!(
+                "{SCHEMA_V4_EXTENSIONS}
                  PRAGMA user_version = {PROJECT_FORMAT_VERSION};"
             ))
             .map_err(|err| fail(err.to_string()))?;
@@ -1432,10 +1548,14 @@ fn set_checkpoint_on_close(
 /// SQLite writes no temporary files outside the private project files. Any
 /// non-negative `journal_size_limit` makes a clean close truncate the
 /// persistent WAL to zero bytes; this one also caps a reset WAL at 64 MiB.
+/// The busy timeout lets the main connection and a short annotation write
+/// (see `Project::write_annotation_for_info`) wait out each other's brief
+/// transactions instead of failing with `SQLITE_BUSY`.
 fn configure(conn: &Connection, display: &Path) -> Result<(), ProjectError> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
+         PRAGMA busy_timeout = 5000;
          PRAGMA journal_size_limit = 67108864;",
     )
     .map_err(|err| ProjectError::sqlite(display, err))
@@ -1468,7 +1588,8 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
          PRAGMA user_version = {PROJECT_FORMAT_VERSION};
          {SCHEMA_V1}
          {SCHEMA_V2_EXTENSIONS}
-         {SCHEMA_V3_EXTENSIONS}"
+         {SCHEMA_V3_EXTENSIONS}
+         {SCHEMA_V4_EXTENSIONS}"
     ))
     .map_err(sql)?;
     tx.execute(

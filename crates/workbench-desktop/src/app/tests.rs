@@ -16,17 +16,17 @@ use workbench_core::Project;
 use workbench_core::browse::DEFAULT_PAGE_SIZE;
 use workbench_core::fixture::{self, DEFAULT_SEED, StoreOptions};
 
-const WAIT: Duration = Duration::from_secs(30);
+pub(super) const WAIT: Duration = Duration::from_secs(30);
 const RETRY_LABEL: &str = "Retry reading history (F5)";
 
 /// A stored synthetic project in its own temporary directory.
-struct Fixture {
+pub(super) struct Fixture {
     dir: PathBuf,
-    path: PathBuf,
+    pub(super) path: PathBuf,
 }
 
 impl Fixture {
-    fn new(name: &str, rows: u64) -> Self {
+    pub(super) fn new(name: &str, rows: u64) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "workbench-desktop-{name}-{}-{}",
             std::process::id(),
@@ -110,7 +110,10 @@ fn seq_of(conn: &rusqlite::Connection, row: u64) -> i64 {
 
 /// Opens the workbench window at the shipped size with `project` opened
 /// through the startup `--open` path and the shipped key bindings.
-fn open(cx: &mut TestAppContext, project: &Path) -> (AnyWindowHandle, Entity<WorkbenchView>) {
+pub(super) fn open(
+    cx: &mut TestAppContext,
+    project: &Path,
+) -> (AnyWindowHandle, Entity<WorkbenchView>) {
     let project = project.to_path_buf();
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -198,7 +201,7 @@ fn assert_no_banner(handle: AnyWindowHandle, cx: &mut TestAppContext) {
     .unwrap();
 }
 
-fn press(handle: AnyWindowHandle, cx: &mut TestAppContext, key: &str) {
+pub(super) fn press(handle: AnyWindowHandle, cx: &mut TestAppContext, key: &str) {
     cx.update_window(handle, |_, window, cx| window.press(key, cx))
         .unwrap();
     cx.run_until_parked();
