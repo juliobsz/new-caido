@@ -2034,3 +2034,167 @@ async fn smoke_capture_and_interrupt_omit_request_targets_and_body_previews(
     })
     .await;
 }
+
+// --- Opaque CONNECT tunnel (M3.2) ---------------------------------------------
+
+/// Relays opaque bytes through `CONNECT` on the desktop listener to an owned
+/// loopback origin. Returns the origin address after both sides saw the
+/// other's bytes unchanged and the tunnel closed.
+fn run_opaque_tunnel(listener: std::net::SocketAddr) -> std::net::SocketAddr {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let origin_thread = std::thread::spawn(move || {
+        let (mut stream, _) = origin.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).unwrap();
+        assert_eq!(got, TUNNEL_CLIENT_BYTES);
+        stream.write_all(TUNNEL_ORIGIN_BYTES).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+    });
+
+    let mut client = TcpStream::connect(listener).unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
+    write!(
+        client,
+        "CONNECT {origin_addr} HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n"
+    )
+    .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(client.read(&mut byte).unwrap(), 1, "eof in CONNECT head");
+        head.push(byte[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200 "), "{head:?}");
+    client.write_all(TUNNEL_CLIENT_BYTES).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut got = Vec::new();
+    client.read_to_end(&mut got).unwrap();
+    assert_eq!(got, TUNNEL_ORIGIN_BYTES);
+    origin_thread.join().unwrap();
+    origin_addr
+}
+
+const TUNNEL_CLIENT_BYTES: &[u8] = b"\x16\x03\x01m32-desktop-tunnel-client-marker\x00\xff";
+const TUNNEL_ORIGIN_BYTES: &[u8] = b"\x16\x03\x03m32-desktop-tunnel-origin-marker\x80\x7f";
+
+/// A tunnel through the window's listener appears live as one `CONNECT` row
+/// whose inspector shows metadata only: no stored fields, no body, and an
+/// explanation that tunneled bytes were not captured.
+#[gpui_kit::test]
+async fn desktop_opaque_tunnel_shows_connection_metadata_only(cx: &mut TestAppContext) {
+    let fixture = empty_project("tunnel");
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.complete())
+    })
+    .await;
+
+    view.update(cx, |this, cx| {
+        this.listener_addr_input = "127.0.0.1:0".to_string();
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("listener-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_listening()
+    })
+    .await;
+    let bind_addr = view.read_with(cx, |this, _| {
+        this.core.listener_state().bind_addr().unwrap()
+    });
+
+    let origin_addr = std::thread::spawn(move || run_opaque_tunnel(bind_addr))
+        .join()
+        .expect("opaque tunnel through the desktop listener");
+
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            b.session.row(0).is_some_and(|r| {
+                r.method == "CONNECT" && r.state == workbench_core::ExchangeState::Complete
+            })
+        })
+    })
+    .await;
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            matches!(
+                b.session.detail(),
+                workbench_core::browse::DetailPane::Loaded(d)
+                    if matches!(d.body, workbench_core::browse::BodyPane::Absent(_))
+            )
+        })
+    })
+    .await;
+
+    let expected_note = format!(
+        "Opaque tunnel: tunneled bytes pass through without being captured; only connection metadata is stored. opaque tunnel closed: {} bytes client->origin, {} bytes origin->client; tunneled content was not captured.",
+        TUNNEL_CLIENT_BYTES.len(),
+        TUNNEL_ORIGIN_BYTES.len()
+    );
+    view.read_with(cx, |this, _| {
+        let browse = this.browse.as_ref().unwrap();
+        assert_eq!(browse.history_stats.body_chunk_rows, 0);
+        assert_eq!(browse.history_stats.body_range_reads, 0);
+        let workbench_core::browse::DetailPane::Loaded(d) = browse.session.detail() else {
+            unreachable!()
+        };
+        let s = &d.detail.summary;
+        assert_eq!(s.authority, origin_addr.to_string());
+        assert_eq!(s.path, "");
+        assert_eq!(s.status_code, Some(200));
+        assert!(d.detail.request.headers.is_empty());
+        assert!(d.detail.request.body.is_none());
+        let response = d.detail.response.as_ref().unwrap();
+        assert!(response.headers.is_empty());
+        assert!(response.body.is_none());
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("detail-title").label(),
+            Some(format!("Exchange 1 · CONNECT {origin_addr} · complete").as_str())
+        );
+        assert_eq!(
+            window.find("body-state").label(),
+            Some(expected_note.as_str())
+        );
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| window.click("listener-toggle", cx))
+        .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+    assert!(super::capture::check_test_rebind(bind_addr).is_ok());
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_none() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    // The project holds the tunnel metadata but none of the tunneled bytes.
+    for entry in std::fs::read_dir(&fixture.dir).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        for marker in [
+            &b"m32-desktop-tunnel-client-marker"[..],
+            &b"m32-desktop-tunnel-origin-marker"[..],
+        ] {
+            assert!(!bytes.windows(marker.len()).any(|w| w == marker));
+        }
+    }
+}

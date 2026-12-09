@@ -7,8 +7,9 @@
 //! origin-form forwarding, Stop-while-project-open exact-port rebind, close
 //! and reopen durability, HTTP/1.1 compatibility cases (keep-alive, duplicate
 //! headers, redirects, empty bodies, chunked and compressed responses, bounded
-//! large-body chunking), upstream connect failures, CONNECT refusal and bind
-//! error handling.
+//! large-body chunking), upstream connect failures, refusal of absolute-form
+//! `https://` targets and bind error handling. `CONNECT` tunnels are covered
+//! by `opaque_tunnel.rs`.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -728,7 +729,7 @@ fn http1_compatibility_keepalive_duplicates_redirect_empty_chunked_compressed_an
 }
 
 #[test]
-fn upstream_connect_failure_leaves_diagnosable_request_and_connect_returns_501() {
+fn upstream_connect_failure_leaves_diagnosable_request_and_https_absolute_form_returns_501() {
     let dir = TempDir::new("errors");
     let path = dir.0.join("errors.wbproj");
     let mut core = WorkbenchCore::new();
@@ -758,17 +759,18 @@ fn upstream_connect_failure_leaves_diagnosable_request_and_connect_returns_501()
         resp.start_line
     );
 
-    // 2: CONNECT is explicitly refused as 501 Not Implemented in M2.1.
+    // 2: An absolute-form https:// target (not a CONNECT tunnel) is refused
+    // as 501 Not Implemented without a record.
     let mut c2 = connect_bounded(listener_addr).unwrap();
     write!(
         c2,
-        "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\nConnection: close\r\n\r\n"
+        "GET https://127.0.0.1:443/ HTTP/1.1\r\nHost: 127.0.0.1:443\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     let resp2 = read_message(&mut c2, false).unwrap();
     assert!(
         resp2.start_line.starts_with("HTTP/1.1 501 "),
-        "expected 501 for CONNECT, got {}",
+        "expected 501 for an https:// absolute-form target, got {}",
         resp2.start_line
     );
 

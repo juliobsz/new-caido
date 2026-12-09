@@ -1070,8 +1070,11 @@ impl BrowseSession {
         };
         let revision_id = revision.id;
         let Some(meta) = revision.body.as_ref() else {
-            loaded.body =
-                BodyPane::Absent(format!("The {} has no body.", direction_label(direction)));
+            loaded.body = BodyPane::Absent(if is_opaque_tunnel(&loaded.detail.summary) {
+                opaque_tunnel_note(&loaded.detail.summary)
+            } else {
+                format!("The {} has no body.", direction_label(direction))
+            });
             self.window_in_flight = None;
             return None;
         };
@@ -1317,6 +1320,21 @@ fn push_visible(out: &mut String, s: &str) {
             c if c.is_control() => out.push('\u{FFFD}'),
             c => out.push(c),
         }
+    }
+}
+
+/// Whether `summary` records an opaque `CONNECT` tunnel (metadata only).
+fn is_opaque_tunnel(summary: &ExchangeSummary) -> bool {
+    summary.method == crate::capture::CONNECT_METHOD
+}
+
+/// Body-pane explanation for an opened tunnel. The stored reason of an
+/// opened tunnel holds only its outcome and relayed byte counts.
+fn opaque_tunnel_note(summary: &ExchangeSummary) -> String {
+    let base = "Opaque tunnel: tunneled bytes pass through without being captured; only connection metadata is stored.";
+    match (summary.state, summary.terminal_reason.as_deref()) {
+        (ExchangeState::Active, _) | (_, None) => base.to_string(),
+        (_, Some(reason)) => format!("{base} {reason}."),
     }
 }
 

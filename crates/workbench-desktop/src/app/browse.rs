@@ -901,6 +901,7 @@ impl WorkbenchView {
             .child(
                 div()
                     .id("body-state")
+                    .test_support()
                     .role(Role::Status)
                     .aria_label(body_state.clone())
                     .px_2()

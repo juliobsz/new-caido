@@ -4,7 +4,8 @@
 //! (duplicates and raw value bytes), streams request and response bodies in
 //! bounded chunks to the dedicated SQLite writer thread, strips hop-by-hop
 //! fields per RFC 9110 §7.6.1, and supports clean graceful drain and port
-//! release on stop.
+//! release on stop. `CONNECT` requests are handed to the opaque tunnel relay
+//! in [`super::tunnel`].
 
 use std::collections::HashSet;
 use std::io;
@@ -37,7 +38,7 @@ use crate::project::{
 
 use super::writer::CaptureWriter;
 
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_CHANNEL_CAPACITY: usize = 8;
 
 /// Standard RFC 9110 §7.6.1 hop-by-hop header names (plus `proxy-connection`).
@@ -54,7 +55,7 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
 ];
 
 /// Bounded streaming HTTP body passed to hyper on client and server hops.
-struct CaptureBody {
+pub(super) struct CaptureBody {
     rx: Option<mpsc::Receiver<Result<Frame<Bytes>, io::Error>>>,
     remaining_exact: Option<u64>,
     /// Set once hyper has taken every byte of a fixed-length body. Hyper drops
@@ -64,7 +65,7 @@ struct CaptureBody {
 }
 
 impl CaptureBody {
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self {
             rx: None,
             remaining_exact: Some(0),
@@ -290,17 +291,27 @@ async fn handle_client_connection(
     };
 
     let io = TokioIo::new(stream);
+    // Set once a CONNECT hands this connection to an opaque tunnel, which then
+    // owns finishing the connection record.
+    let tunneled = Arc::new(AtomicBool::new(false));
     let svc_ctx = Arc::clone(&ctx);
+    let svc_tunneled = Arc::clone(&tunneled);
     let service = service_fn(move |req: Request<Incoming>| {
         let req_ctx = Arc::clone(&svc_ctx);
-        async move { Ok::<_, std::convert::Infallible>(handle_request(req, conn_id, req_ctx).await) }
+        let req_tunneled = Arc::clone(&svc_tunneled);
+        async move {
+            Ok::<_, std::convert::Infallible>(
+                handle_request(req, conn_id, &req_tunneled, req_ctx).await,
+            )
+        }
     });
 
     let mut conn = Box::pin(
         server_http1::Builder::new()
             .keep_alive(true)
             .preserve_header_case(true)
-            .serve_connection(io, service),
+            .serve_connection(io, service)
+            .with_upgrades(),
     );
 
     let mut shutdown_rx = ctx.shutdown_rx.clone();
@@ -325,6 +336,9 @@ async fn handle_client_connection(
         }
     };
 
+    if tunneled.load(Ordering::Acquire) {
+        return;
+    }
     let conn_state = match conn_result {
         Ok(()) => ConnectionState::Closed,
         Err(_) if graceful_signaled || *ctx.shutdown_rx.borrow() => ConnectionState::Interrupted,
@@ -354,12 +368,6 @@ fn resolve_target(
     headers: &HeaderMap,
     listener_addr: SocketAddr,
 ) -> Result<Target, TargetError> {
-    if *method == Method::CONNECT {
-        return Err(TargetError::NotImplemented(
-            "CONNECT tunneling and HTTPS inspection are not enabled in this HTTP/1.1 capture slice.\n",
-        ));
-    }
-
     if let Some(scheme) = uri.scheme_str() {
         if !scheme.eq_ignore_ascii_case("http") {
             return Err(TargetError::NotImplemented(
@@ -421,7 +429,7 @@ fn origin_target(method: &Method, uri: &Uri) -> String {
         .unwrap_or_else(|| "/".to_string())
 }
 
-fn is_self_target(host: &str, port: u16, listener_addr: SocketAddr) -> bool {
+pub(super) fn is_self_target(host: &str, port: u16, listener_addr: SocketAddr) -> bool {
     if port != listener_addr.port() {
         return false;
     }
@@ -438,6 +446,7 @@ fn is_self_target(host: &str, port: u16, listener_addr: SocketAddr) -> bool {
 async fn handle_request(
     req: Request<Incoming>,
     conn_id: ConnectionId,
+    tunneled: &AtomicBool,
     ctx: Arc<ServerContext>,
 ) -> Response<CaptureBody> {
     if *ctx.shutdown_rx.borrow() || ctx.writer.is_failed() {
@@ -445,6 +454,10 @@ async fn handle_request(
             StatusCode::SERVICE_UNAVAILABLE,
             "Capture listener is stopping or storage failed.\n",
         );
+    }
+
+    if *req.method() == Method::CONNECT {
+        return super::tunnel::handle_connect(req, conn_id, tunneled, ctx).await;
     }
 
     let target = match resolve_target(req.method(), req.uri(), req.headers(), ctx.listener_addr) {
@@ -1083,7 +1096,7 @@ async fn pump_response_body(
     drop(tx);
 }
 
-async fn fail_before_response(
+pub(super) async fn fail_before_response(
     writer: &CaptureWriter,
     exchange_id: ExchangeId,
     req_rev_id: RevisionId,
@@ -1168,7 +1181,7 @@ fn parse_content_length(map: &HeaderMap) -> Option<u64> {
     Some(first)
 }
 
-fn format_http_version(version: Version) -> String {
+pub(super) fn format_http_version(version: Version) -> String {
     match version {
         Version::HTTP_09 => "HTTP/0.9".to_string(),
         Version::HTTP_10 => "HTTP/1.0".to_string(),
@@ -1179,7 +1192,7 @@ fn format_http_version(version: Version) -> String {
     }
 }
 
-fn plain_response(status: StatusCode, body: &'static str) -> Response<CaptureBody> {
+pub(super) fn plain_response(status: StatusCode, body: &'static str) -> Response<CaptureBody> {
     let mut resp = Response::new(CaptureBody::full_text(body));
     *resp.status_mut() = status;
     *resp.version_mut() = Version::HTTP_11;
@@ -1201,6 +1214,6 @@ pub(crate) fn now_ms() -> i64 {
     i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
 }
 
-fn elapsed_ms(started: &Instant) -> u64 {
+pub(super) fn elapsed_ms(started: &Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
