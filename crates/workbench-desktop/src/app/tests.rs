@@ -3,6 +3,7 @@
 //! history page, and the test retries it through the real key bindings, Tab
 //! order and Retry button click after repairing the row.
 
+use super::backup::{BackupOperation, BackupState};
 use super::{WorkbenchView, bind_keys};
 use crate::StartupProject;
 use gpui_kit::test::{TestAppContextExt, TestQueryExt, TestWindowExt};
@@ -18,6 +19,106 @@ use workbench_core::fixture::{self, DEFAULT_SEED, StoreOptions};
 
 const WAIT: Duration = Duration::from_secs(30);
 const RETRY_LABEL: &str = "Retry reading history (F5)";
+
+#[gpui_kit::test]
+async fn desktop_backup_and_restore_preserve_capture_and_reopen_evidence(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("backup-restore", 12);
+    let backup = fixture.dir.join("backup.wbproj");
+    let restored = fixture.dir.join("restored.wbproj");
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_some()
+    })
+    .await;
+    let active_path = view.read_with(cx, |this, _| this.core.project_info().unwrap().path.clone());
+
+    view.update(cx, |this, cx| {
+        this.listener_addr_input = "127.0.0.1:0".into();
+        this.toggle_capture(cx);
+    });
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_listening()
+    })
+    .await;
+
+    let (exchange_id, body_id, expected) = view.read_with(cx, |this, _| {
+        let reader = this.core.open_reader().unwrap();
+        reader
+            .list_exchanges(workbench_core::ListOrder::Descending, None, None)
+            .unwrap()
+            .into_iter()
+            .find_map(|summary| {
+                let detail = reader.read_exchange(summary.id).unwrap();
+                let body = detail.response?.body?;
+                let range = reader.read_body_range(body.id, 0, 1024).unwrap();
+                (!range.bytes.is_empty()).then_some((summary.id, body.id, range.bytes))
+            })
+            .expect("fixture contains a recorded response body")
+    });
+
+    press(handle, cx, "ctrl-shift-r");
+    assert!(cx.did_prompt_for_paths());
+    press(handle, cx, "ctrl-shift-w");
+    view.read_with(cx, |this, _| {
+        assert!(this.project_picker_open);
+        assert!(!this.core.project_busy());
+    });
+    cx.simulate_path_prompt_response(|_| None);
+    cx.wait_for(handle, WAIT, |_, cx| !view.read(cx).project_picker_open)
+        .await;
+
+    view.update(cx, |this, cx| {
+        this.start_backup_operation(BackupOperation::Backup, backup.clone(), cx);
+        assert!(matches!(this.backup, BackupState::Running("Backup")));
+        this.open_project(&restored, cx);
+        this.close_project(cx);
+        assert!(!this.core.project_busy());
+    });
+    cx.wait_for(handle, WAIT, |_, cx| !view.read(cx).backup.busy())
+        .await;
+    view.update(cx, |this, cx| {
+        assert!(matches!(this.backup, BackupState::Complete(_)));
+        assert!(this.core.listener_state().is_listening());
+        this.start_backup_operation(
+            BackupOperation::Restore(backup.clone()),
+            fixture.path.clone(),
+            cx,
+        );
+    });
+    cx.wait_for(handle, WAIT, |_, cx| !view.read(cx).backup.busy())
+        .await;
+    view.update(cx, |this, cx| {
+        assert!(matches!(this.backup, BackupState::Failed(_)));
+        this.start_backup_operation(BackupOperation::Restore(backup), restored.clone(), cx);
+        assert!(matches!(this.backup, BackupState::Running("Restore")));
+    });
+    cx.wait_for(handle, WAIT, |_, cx| !view.read(cx).backup.busy())
+        .await;
+    view.update(cx, |this, cx| {
+        assert!(matches!(this.backup, BackupState::Complete(_)));
+        assert_eq!(this.core.project_info().unwrap().path, active_path);
+        assert!(this.core.listener_state().is_listening());
+        this.open_project(&restored, cx);
+    });
+    cx.wait_for(handle, WAIT, |_, cx| !view.read(cx).core.project_busy())
+        .await;
+    view.read_with(cx, |this, _| {
+        assert_eq!(
+            std::fs::canonicalize(&this.core.project_info().unwrap().path).unwrap(),
+            std::fs::canonicalize(&restored).unwrap()
+        );
+        assert_eq!(this.core.exchange_count().unwrap(), 12);
+        let detail = this.core.read_exchange(exchange_id).unwrap();
+        assert_eq!(detail.response.unwrap().body.unwrap().id, body_id);
+        assert_eq!(
+            this.core.read_body_range(body_id, 0, 1024).unwrap().bytes,
+            expected
+        );
+    });
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| !view.read(cx).core.project_busy())
+        .await;
+}
 
 /// A stored synthetic project in its own temporary directory.
 struct Fixture {
