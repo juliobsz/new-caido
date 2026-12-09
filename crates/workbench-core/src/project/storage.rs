@@ -87,6 +87,57 @@ pub(crate) fn resolve_new(display: &Path) -> Result<PathBuf, ProjectError> {
     Ok(parent.join(name))
 }
 
+/// Move a finished sibling file into place in a single no-replace operation.
+/// A crash cannot leave two hard links to a project (which open would refuse).
+pub(crate) fn publish_new(source: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let wide = |p: &Path| {
+            p.as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+        };
+        // SAFETY: both buffers are NUL terminated and live through the call.
+        if unsafe {
+            MoveFileExW(
+                wide(source).as_ptr(),
+                wide(destination).as_ptr(),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        } != 0
+        {
+            return Ok(());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let source = CString::new(source.as_os_str().as_bytes())?;
+        let destination = CString::new(destination.as_os_str().as_bytes())?;
+        // SAFETY: both strings are NUL terminated and live through the call.
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let rc =
+            unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+    }
+    Err(io::Error::last_os_error())
+}
+
 /// Creates the empty database file exclusively with user-private access.
 pub(crate) fn create_private_file(target: &Path, display: &Path) -> Result<File, ProjectError> {
     private_file(target, Disposition::CreateNew).map_err(|err| match err.kind() {

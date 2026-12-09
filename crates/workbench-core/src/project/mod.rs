@@ -1224,34 +1224,14 @@ fn create_pre_upgrade_backup(
                 format!(".v{from_version}.backup.{suffix_index}")
             };
             let final_path = sidecar(target, &suffix);
-            match fs::hard_link(&tmp_path, &final_path) {
-                Ok(()) => {
-                    fs::remove_file(&tmp_path).map_err(|err| {
-                        let _ = fs::remove_file(&final_path);
-                        format!("could not clean up temporary snapshot file: {err}")
-                    })?;
-                    return Ok(final_path);
-                }
+            match storage::publish_new(&tmp_path, &final_path) {
+                Ok(()) => return Ok(final_path),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                     suffix_index = suffix_index
                         .checked_add(1)
                         .ok_or_else(|| "too many existing pre-upgrade backups".to_string())?;
                 }
-                Err(err) => {
-                    // Fallback if the local filesystem does not support hard links.
-                    if fs::symlink_metadata(&final_path).is_ok() {
-                        suffix_index = suffix_index
-                            .checked_add(1)
-                            .ok_or_else(|| "too many existing pre-upgrade backups".to_string())?;
-                        continue;
-                    }
-                    fs::rename(&tmp_path, &final_path).map_err(|rename_err| {
-                        format!(
-                            "could not publish pre-upgrade snapshot ({err}; rename: {rename_err})"
-                        )
-                    })?;
-                    return Ok(final_path);
-                }
+                Err(err) => return Err(format!("could not publish pre-upgrade snapshot: {err}")),
             }
         }
     })();
