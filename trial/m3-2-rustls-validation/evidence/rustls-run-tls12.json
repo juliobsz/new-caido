@@ -1,0 +1,135 @@
+{
+  "bounds_ms": {
+    "fixture_shutdown_max": 10000,
+    "probe_overall": 8000,
+    "socket_io": 3000
+  },
+  "cases": [
+    {
+      "body_matches": true,
+      "case": "correct_dns",
+      "category": "trusted",
+      "elapsed_ms": 9,
+      "http_bytes_written": 76,
+      "http_status": 200,
+      "origin": "valid",
+      "outcome": "accepted",
+      "peer_leaf_matches": true,
+      "protocol": "TLSv1_2",
+      "server": {
+        "handshakes_failed": 0,
+        "handshakes_ok": 1,
+        "requests_received": 1
+      },
+      "server_name_kind": "dns"
+    },
+    {
+      "body_matches": true,
+      "case": "correct_ip",
+      "category": "trusted",
+      "elapsed_ms": 5,
+      "http_bytes_written": 76,
+      "http_status": 200,
+      "origin": "valid",
+      "outcome": "accepted",
+      "peer_leaf_matches": true,
+      "protocol": "TLSv1_2",
+      "server": {
+        "handshakes_failed": 0,
+        "handshakes_ok": 1,
+        "requests_received": 1
+      },
+      "server_name_kind": "ip"
+    },
+    {
+      "case": "wrong_dns",
+      "category": "wrong_name",
+      "display": "https probe rejected: wrong_name",
+      "display_privacy_ok": true,
+      "elapsed_ms": 2,
+      "http_bytes_written": 0,
+      "origin": "wrong_hostname",
+      "outcome": "rejected",
+      "raw_debug_contains_target_name": true,
+      "server": {
+        "handshakes_failed": 1,
+        "handshakes_ok": 0,
+        "requests_received": 0
+      },
+      "server_name_kind": "dns",
+      "typed_error": "InvalidCertificate(NotValidForNameContext)"
+    },
+    {
+      "case": "wrong_ip",
+      "category": "wrong_name",
+      "display": "https probe rejected: wrong_name",
+      "display_privacy_ok": true,
+      "elapsed_ms": 3,
+      "http_bytes_written": 0,
+      "origin": "wrong_hostname",
+      "outcome": "rejected",
+      "raw_debug_contains_target_name": true,
+      "server": {
+        "handshakes_failed": 1,
+        "handshakes_ok": 0,
+        "requests_received": 0
+      },
+      "server_name_kind": "ip",
+      "typed_error": "InvalidCertificate(NotValidForNameContext)"
+    },
+    {
+      "case": "unknown_issuer",
+      "category": "unknown_issuer",
+      "display": "https probe rejected: unknown_issuer",
+      "display_privacy_ok": true,
+      "elapsed_ms": 2,
+      "http_bytes_written": 0,
+      "origin": "unknown_ca",
+      "outcome": "rejected",
+      "raw_debug_contains_target_name": false,
+      "server": {
+        "handshakes_failed": 1,
+        "handshakes_ok": 0,
+        "requests_received": 0
+      },
+      "server_name_kind": "dns",
+      "typed_error": "InvalidCertificate(UnknownIssuer)"
+    },
+    {
+      "case": "expired",
+      "category": "expired",
+      "display": "https probe rejected: expired",
+      "display_privacy_ok": true,
+      "elapsed_ms": 3,
+      "http_bytes_written": 0,
+      "origin": "expired",
+      "outcome": "rejected",
+      "raw_debug_contains_target_name": false,
+      "server": {
+        "handshakes_failed": 1,
+        "handshakes_ok": 0,
+        "requests_received": 0
+      },
+      "server_name_kind": "dns",
+      "typed_error": "InvalidCertificate(ExpiredContext)"
+    },
+    {
+      "case": "control_empty_roots",
+      "category": "unknown_issuer",
+      "elapsed_ms": 3,
+      "http_bytes_written": 0,
+      "origin": "valid",
+      "outcome": "rejected",
+      "server": {
+        "requests_received": 0
+      },
+      "typed_error": "InvalidCertificate(UnknownIssuer)"
+    }
+  ],
+  "evidence": "m3.2 rustls explicit-root validation",
+  "explicit_root_count": 1,
+  "fixture_shutdown_ms": 1449,
+  "rustls": "0.23.48 (ring, std, tls12)",
+  "tls_version": "1.2",
+  "verifier": "rustls default WebPkiServerVerifier (no custom verifier)"
+}

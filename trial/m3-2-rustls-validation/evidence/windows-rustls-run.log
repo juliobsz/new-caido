@@ -1,0 +1,13 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src\lib.rs (target\debug\build\m32-rustls-validation/f557d1bcb6bbeb96\out\m32_rustls_validation-f557d1bcb6bbeb96.exe)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests\fixture_matrix.rs (target\debug\build\m32-rustls-validation/61f1f2b9ff9e76cd\out\fixture_matrix-61f1f2b9ff9e76cd.exe)
+running 3 tests
+test explicit_root_matrix_tls12 ... ok
+test explicit_root_matrix_tls13 ... ok
+test silent_origin_times_out_within_bound ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.92s
+   Doc-tests m32_rustls_validation
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
