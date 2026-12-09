@@ -2140,7 +2140,7 @@ async fn desktop_opaque_tunnel_shows_connection_metadata_only(cx: &mut TestAppCo
     .await;
 
     let expected_note = format!(
-        "Opaque tunnel: tunneled bytes pass through without being captured; only connection metadata is stored. opaque tunnel closed: {} bytes client->origin, {} bytes origin->client; tunneled content was not captured.",
+        "Opaque tunnel: tunneled bytes pass through without being captured; only connection metadata is stored. Tunnel complete: {} bytes client->origin, {} bytes origin->client.",
         TUNNEL_CLIENT_BYTES.len(),
         TUNNEL_ORIGIN_BYTES.len()
     );

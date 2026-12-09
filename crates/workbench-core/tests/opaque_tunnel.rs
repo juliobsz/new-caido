@@ -744,3 +744,109 @@ fn stop_during_tunnel_closes_it_promptly_and_the_same_port_serves_a_new_tunnel()
         &origin.to_string(),
     );
 }
+
+/// Relays a few raw bytes through `CONNECT target` to a plain TCP origin on
+/// `origin` and returns once both directions closed.
+fn relay_plain(listener: SocketAddr, origin: TcpListener, target: &str) {
+    let origin_thread = thread::spawn(move || {
+        let mut stream = accept_bounded(&origin).unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"m32-ipv6-client");
+        stream.write_all(b"m32-ipv6-origin").unwrap();
+    });
+    let (mut tcp, head) = send_connect(listener, target);
+    assert!(head.starts_with("HTTP/1.1 200 "), "{target}: {head:?}");
+    tcp.write_all(b"m32-ipv6-client").unwrap();
+    tcp.shutdown(Shutdown::Write).unwrap();
+    let mut got = Vec::new();
+    tcp.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"m32-ipv6-origin");
+    origin_thread.join().unwrap();
+}
+
+/// A CONNECT target carrying `user:password@` is refused with 400 before any
+/// origin connection or record, and the credentials reach no project file.
+/// Valid targets, including bracketed IPv6 literals, still open tunnels.
+#[test]
+fn connect_target_with_userinfo_is_refused_before_network_or_storage() {
+    const USER: &str = "m32-userinfo-user";
+    const PASSWORD: &str = "m32-userinfo-secret";
+    let dir = TempDir::new("userinfo");
+    let path = dir.0.join("userinfo.wbproj");
+    let mut core = WorkbenchCore::new();
+    core.create_project(&path).unwrap();
+    let listener = core
+        .start_capture(CaptureConfig::loopback(0))
+        .unwrap()
+        .bind_addr;
+
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    for target in [
+        format!("{USER}:{PASSWORD}@{origin_addr}"),
+        format!("{USER}@{origin_addr}"),
+    ] {
+        let (_tcp, head) = send_connect(listener, &target);
+        assert!(head.starts_with("HTTP/1.1 400 "), "{target}: {head:?}");
+        assert!(!head.contains(USER) && !head.contains(PASSWORD), "{head:?}");
+    }
+    assert!(
+        matches!(origin.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock),
+        "the origin must not be contacted"
+    );
+    assert!(
+        core.list_exchanges(ListOrder::Ascending, Some(10), None)
+            .unwrap()
+            .is_empty(),
+        "a refused target leaves no exchange record"
+    );
+
+    // Valid host:port targets still tunnel: IPv4 and, where the host has an
+    // IPv6 loopback, a bracketed IPv6 literal.
+    relay_plain(listener, origin, &origin_addr.to_string());
+    let mut expected = 1;
+    match TcpListener::bind("[::1]:0") {
+        Ok(v6) => {
+            v6.set_nonblocking(true).unwrap();
+            let v6_addr = v6.local_addr().unwrap();
+            relay_plain(listener, v6, &v6_addr.to_string());
+            expected += 1;
+        }
+        Err(e) => eprintln!("skipping IPv6 tunnel: no IPv6 loopback ({e})"),
+    }
+    wait_for_settled_exchanges(&core, expected);
+    let rows = core
+        .list_exchanges(ListOrder::Ascending, Some(10), None)
+        .unwrap();
+    assert_eq!(rows.len(), expected);
+    assert!(
+        rows.iter().all(|r| r.state == ExchangeState::Complete),
+        "{rows:?}"
+    );
+    assert_eq!(rows[0].authority, origin_addr.to_string());
+    if expected == 2 {
+        assert!(
+            rows[1].authority.starts_with("[::1]:"),
+            "{:?}",
+            rows[1].authority
+        );
+    }
+
+    let stop = core.stop_capture().unwrap().unwrap();
+    assert!(stop.is_clean(), "{stop:?}");
+    core.close_project().unwrap();
+    drop(core);
+    for (file, bytes) in project_file_bytes(&dir.0) {
+        for secret in [USER, PASSWORD] {
+            assert!(
+                !contains(&bytes, secret.as_bytes()),
+                "{} contains CONNECT userinfo {secret:?}",
+                file.display()
+            );
+        }
+    }
+}

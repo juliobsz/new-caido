@@ -66,6 +66,14 @@ pub(super) async fn handle_connect(
             "CONNECT needs an authority-form target such as example.test:443.\n",
         );
     };
+    // Credentials in the target (`user:pass@host:port`) are refused before
+    // any network or storage, so they never reach the project or diagnostics.
+    if authority.as_str().contains('@') {
+        return plain_response(
+            StatusCode::BAD_REQUEST,
+            "CONNECT target must not include user credentials.\n",
+        );
+    }
     let host = authority.host().to_string();
     if is_self_target(&host, port, ctx.listener_addr) {
         return plain_response(
@@ -147,37 +155,13 @@ pub(super) async fn handle_connect(
         }
     };
 
-    let started_resp = match ctx
-        .writer
-        .begin_response(
-            started.exchange_id,
-            NewResponse {
-                status_code: StatusCode::OK.as_u16(),
-                reason_phrase: Some(ESTABLISHED_REASON.to_string()),
-                protocol_version: format_http_version(Version::HTTP_11),
-                headers: Vec::new(),
-                fidelity: HeaderFidelity::ParsedFields,
-                recorded_at_ms: now_ms(),
-                body: None,
-            },
-        )
-        .await
-    {
-        Ok(started_resp) => started_resp,
-        Err(_) => {
-            return plain_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Capture storage failed while recording the tunnel.\n",
-            );
-        }
-    };
-
+    // The `200` is recorded only once the client connection is upgraded, so a
+    // tunnel that never opened keeps no response record.
     let on_upgrade = hyper::upgrade::on(&mut req);
     tunneled.store(true, Ordering::Release);
     let records = TunnelRecords {
         conn_id,
         exchange_id: started.exchange_id,
-        response_revision_id: started_resp.revision_id,
         started_instant,
     };
     let task_ctx = Arc::clone(&ctx);
@@ -201,8 +185,27 @@ pub(super) async fn handle_connect(
 struct TunnelRecords {
     conn_id: ConnectionId,
     exchange_id: ExchangeId,
-    response_revision_id: RevisionId,
     started_instant: Instant,
+}
+
+/// Records the tunnel's `200` once the client connection is upgraded.
+async fn record_established(ctx: &ServerContext, exchange_id: ExchangeId) -> Option<RevisionId> {
+    ctx.writer
+        .begin_response(
+            exchange_id,
+            NewResponse {
+                status_code: StatusCode::OK.as_u16(),
+                reason_phrase: Some(ESTABLISHED_REASON.to_string()),
+                protocol_version: format_http_version(Version::HTTP_11),
+                headers: Vec::new(),
+                fidelity: HeaderFidelity::ParsedFields,
+                recorded_at_ms: now_ms(),
+                body: None,
+            },
+        )
+        .await
+        .ok()
+        .map(|started| started.revision_id)
 }
 
 /// Which side of the tunnel broke a relay direction.
@@ -222,6 +225,8 @@ enum TunnelEnd {
     Stopped,
     /// The client connection ended before it was handed to the relay.
     NotOpened,
+    /// Storage could not record the opened tunnel.
+    RecordFailed,
 }
 
 async fn run_tunnel(
@@ -233,39 +238,48 @@ async fn run_tunnel(
     let mut shutdown_rx = ctx.shutdown_rx.clone();
     let to_origin = AtomicU64::new(0);
     let to_client = AtomicU64::new(0);
+    let mut response_revision = None;
 
     let end = tokio::select! {
         biased;
         () = wait_for_shutdown(&mut shutdown_rx) => TunnelEnd::Stopped,
         upgraded = on_upgrade => match upgraded {
             Err(_) => TunnelEnd::NotOpened,
-            Ok(upgraded) => {
-                let (client_read, client_write) = tokio::io::split(TokioIo::new(upgraded));
-                let (origin_read, origin_write) = upstream.into_split();
-                let relay = async {
-                    tokio::try_join!(
-                        relay(client_read, origin_write, Side::Client, Side::Origin, &to_origin),
-                        relay(origin_read, client_write, Side::Origin, Side::Client, &to_client),
-                    )
-                };
-                tokio::select! {
-                    biased;
-                    () = wait_for_shutdown(&mut shutdown_rx) => TunnelEnd::Stopped,
-                    result = relay => match result {
-                        Ok(_) => TunnelEnd::Closed,
-                        Err(side) => TunnelEnd::Broken(side),
-                    },
+            Ok(upgraded) => match record_established(&ctx, records.exchange_id).await {
+                None => TunnelEnd::RecordFailed,
+                Some(revision_id) => {
+                    response_revision = Some(revision_id);
+                    let (client_read, client_write) = tokio::io::split(TokioIo::new(upgraded));
+                    let (origin_read, origin_write) = upstream.into_split();
+                    let relay = async {
+                        tokio::try_join!(
+                            relay(client_read, origin_write, Side::Client, Side::Origin, &to_origin),
+                            relay(origin_read, client_write, Side::Origin, Side::Client, &to_client),
+                        )
+                    };
+                    tokio::select! {
+                        biased;
+                        () = wait_for_shutdown(&mut shutdown_rx) => TunnelEnd::Stopped,
+                        result = relay => match result {
+                            Ok(_) => TunnelEnd::Closed,
+                            Err(side) => TunnelEnd::Broken(side),
+                        },
+                    }
                 }
-            }
+            },
         },
     };
     // Dropping the relay futures above closed both sockets.
 
     let health = ctx.writer.health();
-    if health.is_cancelled() {
+    // A storage failure also signals shutdown; record it as the failure it is
+    // rather than as a user Stop, even after the session began cancelling.
+    let storage_failed = health.is_failed() || matches!(end, TunnelEnd::RecordFailed);
+    if !storage_failed && health.is_cancelled() {
         // The drain period expired; the writer's final sweep records the stop.
         return;
     }
+    let opened = response_revision.is_some();
     let bytes = format!(
         "{} bytes client->origin, {} bytes origin->client; tunneled content was not captured",
         to_origin.load(Ordering::Acquire),
@@ -273,18 +287,34 @@ async fn run_tunnel(
     );
     let ended = Some(now_ms());
     let duration = Some(elapsed_ms(&records.started_instant));
-    let interrupted = |category, reason: String| FinishExchange {
-        outcome: TerminalOutcome::Interrupted,
+    let ended_as = |outcome, category, reason: String| FinishExchange {
+        outcome,
         ended_at_ms: ended,
         duration_ms: duration,
         error_category: Some(category),
         reason: Some(reason),
     };
+    let interrupted =
+        |category, reason: String| ended_as(TerminalOutcome::Interrupted, category, reason);
     let (finish, conn_state) = match end {
+        _ if storage_failed => (
+            ended_as(
+                TerminalOutcome::Failed,
+                ErrorCategory::StorageError,
+                if opened {
+                    format!("capture storage failed while the tunnel was open: {bytes}")
+                } else {
+                    "capture storage failed before the tunnel opened".to_string()
+                },
+            ),
+            ConnectionState::Failed,
+        ),
         TunnelEnd::Closed => {
-            ctx.writer
-                .finish_message(records.response_revision_id, FinishMessage::complete())
-                .await;
+            if let Some(revision_id) = response_revision {
+                ctx.writer
+                    .finish_message(revision_id, FinishMessage::complete())
+                    .await;
+            }
             (
                 FinishExchange {
                     reason: Some(format!("opaque tunnel closed: {bytes}")),
@@ -307,14 +337,21 @@ async fn run_tunnel(
             ),
             ConnectionState::Interrupted,
         ),
-        TunnelEnd::Stopped => (
+        TunnelEnd::Stopped if opened => (
             interrupted(
                 ErrorCategory::Shutdown,
                 format!("{} (opaque tunnel): {bytes}", health.stop_cause().reason()),
             ),
             ConnectionState::Interrupted,
         ),
-        TunnelEnd::NotOpened => (
+        TunnelEnd::Stopped => (
+            interrupted(
+                ErrorCategory::Shutdown,
+                format!("{} before the tunnel opened", health.stop_cause().reason()),
+            ),
+            ConnectionState::Interrupted,
+        ),
+        TunnelEnd::NotOpened | TunnelEnd::RecordFailed => (
             interrupted(
                 ErrorCategory::ClientCancelled,
                 "client connection ended before the tunnel opened".to_string(),
