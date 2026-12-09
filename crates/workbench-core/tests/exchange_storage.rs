@@ -1371,3 +1371,79 @@ fn live_backup_restores_only_committed_ranges_and_recovers_on_first_open() {
     assert_eq!(live.bytes, [ORACLE_A, ORACLE_B, ORACLE_C].concat());
     assert_eq!(live.completeness, BodyCompleteness::InProgress);
 }
+
+#[test]
+fn backup_validates_chunk_boundaries_and_blob_lengths_across_bodies() {
+    let dir = TempDir::new("backup-ranges");
+    let source = dir.join("source");
+    Project::create(&source).unwrap().close().unwrap();
+    let raw = Connection::open(&source).unwrap();
+    // Keep the format's columns and keys but omit the chunk CHECKs so
+    // integrity_check alone cannot reject the malformed bounds or lengths.
+    raw.execute_batch(
+        "DROP TABLE body_chunks;
+         CREATE TABLE body_chunks (
+             body_id INTEGER NOT NULL REFERENCES bodies(id), offset INTEGER NOT NULL,
+             end_offset INTEGER NOT NULL, data BLOB NOT NULL,
+             PRIMARY KEY (body_id, offset)
+         ) STRICT, WITHOUT ROWID;
+         INSERT INTO bodies (id, capture_layer, committed_len, expected_len, completeness, chunk_limit)
+         VALUES (3, 'synthetic_unframed', 2, 8, 'in_progress', 4),
+                (5, 'synthetic_unframed', 0, 8, 'in_progress', 4),
+                (7, 'synthetic_unframed', 0, 8, 'in_progress', 4),
+                (9, 'synthetic_unframed', 0, 8, 'in_progress', 4);
+         INSERT INTO body_chunks VALUES (3, 0, 2, x'00ff');",
+    ).unwrap();
+    drop(raw);
+    let project = Project::open(&source).unwrap();
+    let reader = project.open_reader().unwrap();
+    let mut raw = Connection::open(&source).unwrap();
+    let target = dir.join("backup");
+    for (case, committed, chunks, valid) in [
+        ("empty", 0, &[][..], true),
+        ("prefix", 4, &[(0, 2, 2), (2, 4, 2)], true),
+        ("missing chunks", 4, &[], false),
+        ("leading gap", 4, &[(2, 4, 2)], false),
+        ("interior gap", 4, &[(0, 1, 1), (2, 4, 2)], false),
+        ("overlap", 4, &[(0, 3, 3), (2, 4, 2)], false),
+        ("short prefix", 5, &[(0, 4, 4)], false),
+        ("past committed end", 3, &[(0, 4, 4)], false),
+        ("empty chunk", 0, &[(0, 0, 0)], false),
+        ("reversed bounds", 2, &[(0, -1, 1), (1, 2, 1)], false),
+        ("wrong blob length", 2, &[(0, 2, 1)], false),
+    ] {
+        let tx = raw.transaction().unwrap();
+        tx.execute("DELETE FROM body_chunks WHERE body_id = 7", [])
+            .unwrap();
+        tx.execute(
+            "UPDATE bodies SET committed_len = ?1 WHERE id = 7",
+            [committed],
+        )
+        .unwrap();
+        for &(start, end, length) in chunks {
+            tx.execute(
+                "INSERT INTO body_chunks VALUES (7, ?1, ?2, zeroblob(?3))",
+                [start, end, length],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let result = reader.backup_to(&target);
+        if valid {
+            result.unwrap_or_else(|e| panic!("{case}: {e}"));
+            fs::remove_file(&target).unwrap();
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(ProjectError::NotAProject {
+                        reason: "stored body chunks do not cover their committed ranges",
+                        ..
+                    })
+                ),
+                "{case}: {result:?}"
+            );
+            assert!(!target.exists(), "{case} was published");
+        }
+    }
+}

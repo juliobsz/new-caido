@@ -55,7 +55,11 @@ Use **Back up…** (Ctrl+Shift+B) on the open project and choose a new filename 
 
 Use **Restore…** (Ctrl+Shift+R), choose the backup, then choose a fresh project filename. The status shows when the restored file is ready. Open it with **Open…** (Ctrl+O). The first open marks any active exchanges interrupted and preserves their committed body prefixes. Restoring on another machine may require rebinding credentials or setting up trust again.
 
-If the app exits during a copy, retry using the same destination if it is still absent. A hard exit can leave a private `.wb-snapshot-*.tmp` folder beside the chosen destination. After closing the app, you can remove that folder. A completed backup or restore appears at the chosen name only after validation.
+If the app exits during a copy, check the chosen destination. A file published there has already passed validation. If the destination is absent, you can retry immediately using the same name.
+
+A hard exit can leave a private `.wb-snapshot-<pid>-<number>.tmp` folder beside the chosen destination. It can contain a partial or complete plaintext capture. Retry uses a new folder. The app leaves earlier folders alone because it cannot establish which process owns them after a restart.
+
+For manual cleanup, first close every workbench instance using that destination folder and let any backup or restore jobs finish. Inspect the particular staging folder from the interrupted operation. Its expected files are `snapshot` and, optionally, `snapshot-wal`, `snapshot-shm`, or `snapshot-journal`. Remove only that folder after confirming its origin and contents. If its origin is uncertain, leave it in place. An empty folder or a matching name alone cannot identify an abandoned copy.
 
 ### Browsing stored history
 

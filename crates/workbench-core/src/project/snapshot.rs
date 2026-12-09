@@ -221,8 +221,11 @@ impl Stage {
                 reason: "the snapshot failed integrity verification",
             });
         }
-        if info.format_version >= 2 {
-            verify_body_ranges(&conn, display)?;
+        if info.format_version >= 2 && !body_ranges_valid(&conn).map_err(sql)? {
+            return Err(ProjectError::NotAProject {
+                path: display.into(),
+                reason: "stored body chunks do not cover their committed ranges",
+            });
         }
         Ok(())
     }
@@ -283,28 +286,38 @@ fn verify_columns(conn: &Connection, version: u32, display: &Path) -> Result<(),
     Ok(())
 }
 
-fn verify_body_ranges(conn: &Connection, path: &Path) -> Result<(), ProjectError> {
-    // The index orders chunks by body and offset. Every body must start at
-    // zero, have adjacent ranges, and end exactly at the published length.
-    let invalid: bool = conn.query_row(
-        "SELECT EXISTS (
-             SELECT 1 FROM body_chunks c
-             WHERE c.offset != COALESCE((
-                 SELECT p.end_offset FROM body_chunks p
-                 WHERE p.body_id = c.body_id AND p.offset < c.offset
-                 ORDER BY p.offset DESC LIMIT 1
-             ), 0) OR c.end_offset <= c.offset OR length(c.data) != c.end_offset - c.offset
-         ) OR EXISTS (
-             SELECT 1 FROM bodies b WHERE b.committed_len != COALESCE((
-                 SELECT c.end_offset FROM body_chunks c WHERE c.body_id = b.id ORDER BY c.offset DESC LIMIT 1
-             ), 0)
-         )", [], |row| row.get(0))
-        .map_err(|err| ProjectError::sqlite(path, err))?;
-    if invalid {
-        return Err(ProjectError::NotAProject {
-            path: path.into(),
-            reason: "stored body chunks do not cover their committed ranges",
-        });
+/// Walk both primary keys in order. Seeking the preceding chunk in the
+/// WITHOUT ROWID table revisits keys with potentially large overflow pages.
+/// Each cursor here advances once per row and keeps no history. SQLite
+/// evaluates length(BLOB) from the record header.
+fn body_ranges_valid(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut bodies = conn.prepare("SELECT id, committed_len FROM bodies ORDER BY id")?;
+    let mut chunks = conn.prepare(
+        "SELECT body_id, offset, end_offset, length(data)
+         FROM body_chunks ORDER BY body_id, offset",
+    )?;
+    let mut bodies = bodies.query([])?;
+    let mut chunks = chunks.query([])?;
+    let mut chunk = chunks.next()?;
+    while let Some(body) = bodies.next()? {
+        let id: i64 = body.get(0)?;
+        let mut next_offset = 0;
+        while let Some(row) = chunk {
+            if row.get::<_, i64>(0)? != id {
+                break;
+            }
+            let start: i64 = row.get(1)?;
+            let end: i64 = row.get(2)?;
+            let length: i64 = row.get(3)?;
+            if start != next_offset || end <= start || end - start != length {
+                return Ok(false);
+            }
+            next_offset = end;
+            chunk = chunks.next()?;
+        }
+        if next_offset != body.get::<_, i64>(1)? {
+            return Ok(false);
+        }
     }
-    Ok(())
+    Ok(chunk.is_none())
 }
