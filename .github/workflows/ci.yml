@@ -1,5 +1,6 @@
 # M0.2 build baseline CI: formatting, Clippy, headless core tests, locked
-# workspace build/tests and normal-window launch smoke across native platforms.
+# workspace build/tests, normal-window launch smoke and project create/reopen
+# smoke across native platforms.
 name: CI
 
 on:
@@ -104,3 +105,30 @@ jobs:
           else
             "$exe" --smoke-launch
           fi
+
+      - name: Smoke desktop project create and reopen
+        timeout-minutes: 5
+        run: |
+          exe=./target/debug/workbench-desktop
+          launch() {
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              xvfb-run -a -s "-screen 0 1920x1080x24" "$exe" "$@"
+            else
+              "$exe" "$@"
+            fi
+          }
+          dir="$RUNNER_TEMP/m11-smoke"
+          mkdir -p "$dir"
+          project="$dir/smoke.wbproj"
+          launch --smoke-launch --create "$project" 2>&1 | tee "$dir/create.log"
+          launch --smoke-launch --open "$project" 2>&1 | tee "$dir/open.log"
+          created=$(grep -o 'project=open id=[0-9a-f]*' "$dir/create.log")
+          opened=$(grep -o 'project=open id=[0-9a-f]*' "$dir/open.log")
+          echo "created: $created / reopened: $opened"
+          [ -n "$created" ] && [ "$created" = "$opened" ]
+          before=$(cksum < "$project")
+          if launch --smoke-launch --create "$project"; then
+            echo "create over an existing project must fail" >&2
+            exit 1
+          fi
+          [ "$before" = "$(cksum < "$project")" ]

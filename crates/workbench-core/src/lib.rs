@@ -3,11 +3,16 @@
 //! This crate owns UI-independent domain state, notifications and the
 //! deterministic synthetic release fixture ([`fixture`]), and must stay
 //! runnable in test and future CLI processes with no windowing or display
-//! server. Project persistence and HTTP/HTTPS capture are added in later slices.
+//! server. Local projects live in [`project`]; HTTP/HTTPS capture is added in
+//! later slices.
 
 pub mod fixture;
+pub mod project;
 
 use std::collections::VecDeque;
+use std::path::Path;
+
+pub use project::{Project, ProjectError, ProjectId, ProjectInfo};
 
 /// Product working title, kept independent of repository slug per `CONTEXT.md`.
 pub const APP_TITLE: &str = "HTTP inspection workbench";
@@ -16,15 +21,17 @@ pub const APP_TITLE: &str = "HTTP inspection workbench";
 pub const DEFAULT_NOTIFICATION_CAPACITY: usize = 64;
 
 /// Lifecycle state of the active project.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectState {
     Closed,
+    Open(ProjectInfo),
 }
 
 impl ProjectState {
-    pub const fn label(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            Self::Closed => "No project open",
+            Self::Closed => "No project open".to_string(),
+            Self::Open(info) => format!("{} (v{})", info.display_name(), info.format_version),
         }
     }
 }
@@ -83,6 +90,8 @@ impl DetailStatus {
 pub enum CoreNotification {
     FilterUpdated { query: String },
     FilterCleared,
+    ProjectOpened { id: ProjectId },
+    ProjectClosed { id: ProjectId },
 }
 
 /// Result of draining queued notifications from the core.
@@ -108,7 +117,7 @@ pub struct WorkbenchSnapshot {
 /// Headless workbench core state machine for the M0.2 build baseline.
 #[derive(Debug)]
 pub struct WorkbenchCore {
-    project: ProjectState,
+    project: Option<Project>,
     listener: ListenerState,
     filter_query: String,
     status_line: String,
@@ -135,7 +144,7 @@ impl WorkbenchCore {
     pub fn with_notification_capacity(capacity: usize) -> Self {
         let notification_capacity = capacity.max(1);
         Self {
-            project: ProjectState::Closed,
+            project: None,
             listener: ListenerState::Stopped,
             filter_query: String::new(),
             status_line: "Ready. No project open; listener stopped.".to_string(),
@@ -159,13 +168,97 @@ impl WorkbenchCore {
         };
         WorkbenchSnapshot {
             window_title: APP_TITLE,
-            project: self.project,
+            project: self.project_state(),
             listener: self.listener,
             filter_query: self.filter_query.clone(),
             exchange_count: 0,
             empty_history,
             detail: DetailStatus::Empty(empty_history),
             status_line: self.status_line.clone(),
+        }
+    }
+
+    /// Returns the open project's identity, if any.
+    pub fn project_info(&self) -> Option<&ProjectInfo> {
+        self.project.as_ref().map(Project::info)
+    }
+
+    fn project_state(&self) -> ProjectState {
+        self.project_info()
+            .cloned()
+            .map_or(ProjectState::Closed, ProjectState::Open)
+    }
+
+    /// Creates a schema v1 project at `path` and makes it the open project.
+    /// An already open project is closed first.
+    pub fn create_project(&mut self, path: impl AsRef<Path>) -> Result<ProjectInfo, ProjectError> {
+        let path = path.as_ref();
+        self.switch_project(path, "create", |p| Project::create(p))
+    }
+
+    /// Opens an existing project at `path` and makes it the open project.
+    /// An already open project is closed first.
+    pub fn open_project(&mut self, path: impl AsRef<Path>) -> Result<ProjectInfo, ProjectError> {
+        let path = path.as_ref();
+        self.switch_project(path, "open", |p| Project::open(p))
+    }
+
+    /// Closes the open project and releases its writer claim. Returns the
+    /// closed project's identity, or `None` when no project was open.
+    pub fn close_project(&mut self) -> Result<Option<ProjectInfo>, ProjectError> {
+        let Some(project) = self.project.take() else {
+            return Ok(None);
+        };
+        let info = project.info().clone();
+        self.push_notification(CoreNotification::ProjectClosed {
+            id: info.id.clone(),
+        });
+        match project.close() {
+            Ok(()) => {
+                self.status_line = format!("Closed project {}.", info.display_name());
+                Ok(Some(info))
+            }
+            Err(err) => {
+                self.status_line = format!(
+                    "Closed project {} with an error: {err}",
+                    info.display_name()
+                );
+                Err(err)
+            }
+        }
+    }
+
+    fn switch_project(
+        &mut self,
+        path: &Path,
+        verb: &str,
+        action: fn(&Path) -> Result<Project, ProjectError>,
+    ) -> Result<ProjectInfo, ProjectError> {
+        self.close_project()?;
+        match action(path) {
+            Ok(project) => {
+                let info = project.info().clone();
+                self.status_line = format!(
+                    "{} project {} · ID {} · format v{}",
+                    if verb == "create" {
+                        "Created"
+                    } else {
+                        "Opened"
+                    },
+                    info.display_name(),
+                    info.id.short(),
+                    info.format_version,
+                );
+                self.push_notification(CoreNotification::ProjectOpened {
+                    id: info.id.clone(),
+                });
+                self.project = Some(project);
+                Ok(info)
+            }
+            Err(err) => {
+                self.status_line = format!("Could not {verb} project: {err}");
+                Err(err)
+            }
         }
     }
 

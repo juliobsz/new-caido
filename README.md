@@ -31,7 +31,22 @@ cargo run --locked -p workbench-desktop
 
 # Non-interactive window launch smoke (opens the real window, paints first frame, exits 0)
 cargo run --locked -p workbench-desktop -- --smoke-launch
+
+# Create, then reopen, a project through the desktop path (exits 1 if the action fails)
+cargo run --locked -p workbench-desktop -- --smoke-launch --create /tmp/demo.wbproj
+cargo run --locked -p workbench-desktop -- --smoke-launch --open /tmp/demo.wbproj
 ```
+
+### Local projects
+
+A project is one SQLite database (schema v1, see [ADR 0002](docs/adr/0002-local-projects.md) and the [projects spec](docs/specs/projects.md)). In the desktop window use **New…** (Ctrl+N), **Open…** (Ctrl+O) and **Close** (Ctrl+Shift+W); the status bar reports the result or the reason for a refusal.
+
+- **Plaintext.** The project file is not encrypted. Captures stored in later releases can include credentials, cookies and other secrets, so treat project files and their backups as sensitive.
+- **Files.** Next to `name.wbproj` you may see SQLite's `name.wbproj-wal` and `name.wbproj-shm` while it is open, and a persistent `name.wbproj.lock`. Keep them together; never copy or delete the `-wal` file of a project that is open or was not closed cleanly, because it can hold committed data.
+- **One writer.** Opening takes an exclusive OS lock on the `.lock` file for as long as the project is open. A second window or process gets a "project is already open" error. The OS releases the lock when the process exits, including after a crash.
+- **Newer formats.** A project written by a newer format version is refused before any write. The check reads the database header and committed WAL frames directly, so the file and its sidecars stay byte-for-byte unchanged. Unrecognized files are refused the same way, and creating a project never replaces an existing path.
+- **Local disks only.** Projects on detectable network filesystems are refused (UNC paths and mapped network drives on Windows; NFS, SMB/CIFS and similar mounts on Linux). Detection is not implemented on macOS, so do not place projects on network volumes there.
+- **Permissions.** On Linux and macOS the project, its SQLite sidecars and the lock file are created owner-only (`0600`). On Windows they inherit the folder's ACL; the default folders under your user profile are private to your account.
 
 Platform limitations recorded in [ADR 0001](docs/adr/0001-desktop-first.md) remain in effect (Linux enables X11 only with Wayland unverified; Windows intermittent screen-reader focus and macOS VoiceOver focus/HiDPI remain open items). The M0.1 trial report and raw evidence remain under [`trial/m0-desktop/REPORT.md`](trial/m0-desktop/REPORT.md) and [`trial/m0-desktop/evidence/`](trial/m0-desktop/evidence) for [ADR 0001](docs/adr/0001-desktop-first.md); the throwaway M0.1 trial crate, scripts and workflows were retired in M0.2, while the deterministic synthetic release fixture (100,000 summaries, 16 MiB binary body and 4 MiB single-line text body) was carried forward into [`crates/workbench-core/src/fixture.rs`](crates/workbench-core/src/fixture.rs).
 
