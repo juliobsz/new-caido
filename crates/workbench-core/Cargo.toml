@@ -24,16 +24,32 @@ hyper = { version = "1.13.1", default-features = false, features = ["http1", "cl
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
 
+# Local project CA identity, fingerprint and certificate validation (M3.1).
+base64 = "0.22.1"
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring", "zeroize"] }
+ring = "0.17.14"
+x509-parser = { version = "0.18.1", default-features = false, features = ["verify"] }
+zeroize = "1.9.2"
+
 # Process-owned record locks and `statfs` mount flags (see `project::storage`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
-# Owner-only security descriptors for project files (see `project::storage`).
+# Linux Secret Service (D-Bus org.freedesktop.secrets) for CA private material.
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "6.0.0", default-features = false, features = ["rt-tokio", "crypto-rust"] }
+
+# macOS Keychain Services for CA private material.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
+
+# Owner-only security descriptors and Windows Credential Manager (`project::storage`, `trust::store`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_SystemServices",
     "Win32_System_Threading",

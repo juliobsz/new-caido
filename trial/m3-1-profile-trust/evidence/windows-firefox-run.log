@@ -1,0 +1,14 @@
+[14:10:26] work dir %TEMP%\m31-profile-trust-d1fchr2y
+[14:10:26] test CA sha256 76:47:7B:AB:A1:E4:FB:12:FE:1A:72:A0:02:42:80:9A:FF:63:84:9F:E5:2B:32:DE:B1:CF:5C:67:7B:55:E0:E0
+[14:10:26] fixture listening on https://127.0.0.1:50980/
+[14:10:28] Firefox 160.0.1 profile A %TEMP%\m31-profile-trust-d1fchr2y\profile-a
+[14:10:28] P1 untrusted: navigate=insecure certificate token=None err=SEC_ERROR_UNKNOWN_ISSUER server={'handshakes_ok': 0, 'handshakes_failed': ['TLSV1_ALERT_UNKNOWN_CA'], 'requests': []} -> PASS
+[14:10:28] trusted CA in profile A: {'fp': '76:47:7B:AB:A1:E4:FB:12:FE:1A:72:A0:02:42:80:9A:FF:63:84:9F:E5:2B:32:DE:B1:CF:5C:67:7B:55:E0:E0', 'ssl_trusted': True}
+[14:10:29] P2 trusted: navigate=ok token=a2add52ec591b285:p2-trusted err=None server={'handshakes_ok': 1, 'handshakes_failed': [], 'requests': ['/m31/p2-trusted']} -> PASS
+[14:10:31] P3 control profile B: navigate=insecure certificate token=None err=SEC_ERROR_UNKNOWN_ISSUER server={'handshakes_ok': 0, 'handshakes_failed': ['TLSV1_ALERT_UNKNOWN_CA'], 'requests': []} -> PASS
+[14:10:34] P4 restart A (trust persisted): navigate=ok token=a2add52ec591b285:p4-trusted-restart err=None server={'handshakes_ok': 1, 'handshakes_failed': [], 'requests': ['/m31/p4-trusted-restart']} -> PASS
+[14:10:34] removed CA from profile A: {'present': True, 'fp': '76:47:7B:AB:A1:E4:FB:12:FE:1A:72:A0:02:42:80:9A:FF:63:84:9F:E5:2B:32:DE:B1:CF:5C:67:7B:55:E0:E0', 'ssl_trusted': False}
+[14:10:35] P5 removed: navigate=insecure certificate token=None err=SEC_ERROR_UNKNOWN_ISSUER server={'handshakes_ok': 0, 'handshakes_failed': ['TLSV1_ALERT_UNKNOWN_CA'], 'requests': []} -> PASS
+[14:10:37] P6 restart A (removal persisted): navigate=insecure certificate token=None err=SEC_ERROR_UNKNOWN_ISSUER server={'handshakes_ok': 0, 'handshakes_failed': ['TLSV1_ALERT_UNKNOWN_CA'], 'requests': []} -> PASS
+[14:10:39] removed work dir (synthetic keys and both profiles)
+[14:10:39] RESULT: PASS

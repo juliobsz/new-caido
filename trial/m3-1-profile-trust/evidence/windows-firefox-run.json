@@ -1,0 +1,176 @@
+{
+  "platform": "Windows-11-10.0.26200-SP0",
+  "python": "3.13.15",
+  "firefox_exe": "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+  "work_dir": "%TEMP%\\m31-profile-trust-d1fchr2y",
+  "nonce": "a2add52ec591b285",
+  "phases": [
+    {
+      "phase": "p1-untrusted",
+      "url": "https://127.0.0.1:50980/m31/p1-untrusted",
+      "navigate": "insecure certificate",
+      "tab": {
+        "uri": "https://127.0.0.1:50980/m31/p1-untrusted",
+        "documentURI": "about:certerror?e=nssBadCert&u=https%3A//127.0.0.1%3A50980/m31/p1-untrusted&c=UTF-8&d=%20&a="
+      },
+      "cert_error": {
+        "error_code": "SEC_ERROR_UNKNOWN_ISSUER",
+        "category": "trust-error"
+      },
+      "server": {
+        "handshakes_ok": 0,
+        "handshakes_failed": [
+          "TLSV1_ALERT_UNKNOWN_CA"
+        ],
+        "requests": []
+      }
+    },
+    {
+      "phase": "p2-trusted",
+      "url": "https://127.0.0.1:50980/m31/p2-trusted",
+      "navigate": "ok",
+      "tab": {
+        "uri": "https://127.0.0.1:50980/m31/p2-trusted",
+        "documentURI": "https://127.0.0.1:50980/m31/p2-trusted",
+        "server_cert": "94:B5:6C:AD:22:94:60:3C:9B:49:C6:53:C1:98:5D:7B:A5:4E:75:0D:B6:72:C2:91:80:5C:5E:3A:E9:FD:9C:1A",
+        "chain": [
+          "94:B5:6C:AD:22:94:60:3C:9B:49:C6:53:C1:98:5D:7B:A5:4E:75:0D:B6:72:C2:91:80:5C:5E:3A:E9:FD:9C:1A",
+          "76:47:7B:AB:A1:E4:FB:12:FE:1A:72:A0:02:42:80:9A:FF:63:84:9F:E5:2B:32:DE:B1:CF:5C:67:7B:55:E0:E0"
+        ],
+        "error_code": null,
+        "overridable_error_category": 0
+      },
+      "title": "M3.1 fixture a2add52ec591b285",
+      "token": "a2add52ec591b285:p2-trusted",
+      "server": {
+        "handshakes_ok": 1,
+        "handshakes_failed": [],
+        "requests": [
+          "/m31/p2-trusted"
+        ]
+      }
+    },
+    {
+      "phase": "p3-control-profile",
+      "url": "https://127.0.0.1:50980/m31/p3-control-profile",
+      "navigate": "insecure certificate",
+      "tab": {
+        "uri": "https://127.0.0.1:50980/m31/p3-control-profile",
+        "documentURI": "about:certerror?e=nssBadCert&u=https%3A//127.0.0.1%3A50980/m31/p3-control-profile&c=UTF-8&d=%20&a="
+      },
+      "cert_error": {
+        "error_code": "SEC_ERROR_UNKNOWN_ISSUER",
+        "category": "trust-error"
+      },
+      "server": {
+        "handshakes_ok": 0,
+        "handshakes_failed": [
+          "TLSV1_ALERT_UNKNOWN_CA"
+        ],
+        "requests": []
+      }
+    },
+    {
+      "phase": "p4-trusted-restart",
+      "url": "https://127.0.0.1:50980/m31/p4-trusted-restart",
+      "navigate": "ok",
+      "tab": {
+        "uri": "https://127.0.0.1:50980/m31/p4-trusted-restart",
+        "documentURI": "https://127.0.0.1:50980/m31/p4-trusted-restart",
+        "server_cert": "94:B5:6C:AD:22:94:60:3C:9B:49:C6:53:C1:98:5D:7B:A5:4E:75:0D:B6:72:C2:91:80:5C:5E:3A:E9:FD:9C:1A",
+        "chain": [
+          "94:B5:6C:AD:22:94:60:3C:9B:49:C6:53:C1:98:5D:7B:A5:4E:75:0D:B6:72:C2:91:80:5C:5E:3A:E9:FD:9C:1A",
+          "76:47:7B:AB:A1:E4:FB:12:FE:1A:72:A0:02:42:80:9A:FF:63:84:9F:E5:2B:32:DE:B1:CF:5C:67:7B:55:E0:E0"
+        ],
+        "error_code": null,
+        "overridable_error_category": 0
+      },
+      "title": "M3.1 fixture a2add52ec591b285",
+      "token": "a2add52ec591b285:p4-trusted-restart",
+      "server": {
+        "handshakes_ok": 1,
+        "handshakes_failed": [],
+        "requests": [
+          "/m31/p4-trusted-restart"
+        ]
+      }
+    },
+    {
+      "phase": "p5-removed",
+      "url": "https://127.0.0.1:50980/m31/p5-removed",
+      "navigate": "insecure certificate",
+      "tab": {
+        "uri": "https://127.0.0.1:50980/m31/p5-removed",
+        "documentURI": "about:certerror?e=nssBadCert&u=https%3A//127.0.0.1%3A50980/m31/p5-removed&c=UTF-8&d=%20&a="
+      },
+      "cert_error": {
+        "error_code": "SEC_ERROR_UNKNOWN_ISSUER",
+        "category": "trust-error"
+      },
+      "server": {
+        "handshakes_ok": 0,
+        "handshakes_failed": [
+          "TLSV1_ALERT_UNKNOWN_CA"
+        ],
+        "requests": []
+      }
+    },
+    {
+      "phase": "p6-removed-restart",
+      "url": "https://127.0.0.1:50980/m31/p6-removed-restart",
+      "navigate": "insecure certificate",
+      "tab": {
+        "uri": "https://127.0.0.1:50980/m31/p6-removed-restart",
+        "documentURI": "about:certerror?e=nssBadCert&u=https%3A//127.0.0.1%3A50980/m31/p6-removed-restart&c=UTF-8&d=%20&a="
+      },
+      "cert_error": {
+        "error_code": "SEC_ERROR_UNKNOWN_ISSUER",
+        "category": "trust-error"
+      },
+      "server": {
+        "handshakes_ok": 0,
+        "handshakes_failed": [
+          "TLSV1_ALERT_UNKNOWN_CA"
+        ],
+        "requests": []
+      }
+    }
+  ],
+  "failures": [],
+  "pki": {
+    "ca_cn": "new-caido M3.1 synthetic test CA a2add52ec591b285",
+    "ca_fp": "76:47:7B:AB:A1:E4:FB:12:FE:1A:72:A0:02:42:80:9A:FF:63:84:9F:E5:2B:32:DE:B1:CF:5C:67:7B:55:E0:E0",
+    "leaf_fp": "94:B5:6C:AD:22:94:60:3C:9B:49:C6:53:C1:98:5D:7B:A5:4E:75:0D:B6:72:C2:91:80:5C:5E:3A:E9:FD:9C:1A"
+  },
+  "os_store_before": {
+    "CurrentUser\\Root": "absent",
+    "LocalMachine\\Root": "absent"
+  },
+  "endpoint": "https://127.0.0.1:50980/",
+  "firefox_version": "160.0.1",
+  "profile_a": "%TEMP%\\m31-profile-trust-d1fchr2y\\profile-a",
+  "enterprise_roots": false,
+  "trust_added": {
+    "fp": "76:47:7B:AB:A1:E4:FB:12:FE:1A:72:A0:02:42:80:9A:FF:63:84:9F:E5:2B:32:DE:B1:CF:5C:67:7B:55:E0:E0",
+    "ssl_trusted": true
+  },
+  "after_restart_find": {
+    "present": true,
+    "fp": "76:47:7B:AB:A1:E4:FB:12:FE:1A:72:A0:02:42:80:9A:FF:63:84:9F:E5:2B:32:DE:B1:CF:5C:67:7B:55:E0:E0",
+    "ssl_trusted": true
+  },
+  "after_delete_find": {
+    "present": true,
+    "fp": "76:47:7B:AB:A1:E4:FB:12:FE:1A:72:A0:02:42:80:9A:FF:63:84:9F:E5:2B:32:DE:B1:CF:5C:67:7B:55:E0:E0",
+    "ssl_trusted": false
+  },
+  "after_removed_restart_find": {
+    "present": true,
+    "fp": "76:47:7B:AB:A1:E4:FB:12:FE:1A:72:A0:02:42:80:9A:FF:63:84:9F:E5:2B:32:DE:B1:CF:5C:67:7B:55:E0:E0",
+    "ssl_trusted": false
+  },
+  "os_store_after": {
+    "CurrentUser\\Root": "absent",
+    "LocalMachine\\Root": "absent"
+  }
+}

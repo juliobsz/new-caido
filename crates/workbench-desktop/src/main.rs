@@ -9,8 +9,10 @@ mod app;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui_kit::*;
+use workbench_core::{CredentialStore, MemoryCredentialStore, PlatformCredentialStore};
 
 /// Project action requested on the command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,11 +21,23 @@ pub enum StartupProject {
     Open(PathBuf),
 }
 
+/// Credential store selection for smoke runs (normal launches always use the
+/// native OS credential store with its default namespace).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum SmokeTrustStore {
+    #[default]
+    PlatformDefault,
+    PlatformNamespace(String),
+    Memory,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LaunchAction {
     Run {
         smoke_launch: bool,
         smoke_capture: crate::app::CaptureSmoke,
+        smoke_trust: crate::app::trust::TrustSmoke,
+        smoke_trust_store: SmokeTrustStore,
         smoke_row: usize,
         project: Option<StartupProject>,
     },
@@ -37,6 +51,10 @@ where
 {
     let mut smoke_launch = false;
     let mut smoke_capture = crate::app::CaptureSmoke::Off;
+    let mut smoke_trust_mode: Option<&'static str> = None;
+    let mut smoke_export: Option<PathBuf> = None;
+    let mut smoke_trust_keep_creds = false;
+    let mut smoke_trust_store = SmokeTrustStore::PlatformDefault;
     let mut smoke_row = 0;
     let mut project = None;
     let mut args = args.into_iter().map(Into::into);
@@ -51,6 +69,40 @@ where
             "--smoke-interrupt" => {
                 smoke_launch = true;
                 smoke_capture = crate::app::CaptureSmoke::Interrupt;
+            }
+            "--smoke-trust" => {
+                smoke_launch = true;
+                smoke_trust_mode = Some("full");
+            }
+            "--smoke-trust-reopen" => {
+                smoke_launch = true;
+                smoke_trust_mode = Some("reopen");
+            }
+            "--smoke-trust-missing" => {
+                smoke_launch = true;
+                smoke_trust_mode = Some("missing");
+            }
+            "--smoke-export" => {
+                let path = PathBuf::from(args.next().ok_or_else(|| {
+                    "--smoke-export requires a certificate output path".to_string()
+                })?);
+                smoke_export = Some(path);
+            }
+            "--smoke-trust-namespace" => {
+                let ns = args
+                    .next()
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        "--smoke-trust-namespace requires a non-empty namespace".to_string()
+                    })?;
+                smoke_trust_store = SmokeTrustStore::PlatformNamespace(ns);
+            }
+            "--smoke-trust-memory" => {
+                smoke_trust_store = SmokeTrustStore::Memory;
+            }
+            "--smoke-trust-keep-creds" => {
+                smoke_trust_keep_creds = true;
             }
             "--help" | "-h" => return Ok(LaunchAction::Help),
             "--smoke-row" => {
@@ -76,40 +128,71 @@ where
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    let smoke_trust = match smoke_trust_mode {
+        None => crate::app::trust::TrustSmoke::Off,
+        Some("full") => crate::app::trust::TrustSmoke::Full {
+            export_path: smoke_export,
+            cleanup: !smoke_trust_keep_creds,
+        },
+        Some("reopen") => crate::app::trust::TrustSmoke::ReopenReady {
+            cleanup: !smoke_trust_keep_creds,
+        },
+        Some("missing") => crate::app::trust::TrustSmoke::ReopenMissing,
+        Some(_) => unreachable!(),
+    };
     Ok(LaunchAction::Run {
         smoke_launch,
         smoke_capture,
+        smoke_trust,
+        smoke_trust_store,
         smoke_row,
         project,
     })
 }
 
 fn usage() -> &'static str {
-    "Usage: workbench-desktop [--create <path> | --open <path>] [--smoke-launch [--smoke-row <n>] [--smoke-capture | --smoke-interrupt]] [--help]\n\n\
+    "Usage: workbench-desktop [--create <path> | --open <path>] [--smoke-launch [--smoke-row <n>] [--smoke-capture | --smoke-interrupt | --smoke-trust | --smoke-trust-reopen | --smoke-trust-missing]] [--help]\n\n\
      Options:\n  \
-     --create <path>  Create a new project at <path> and open it.\n  \
-     --open <path>    Open the existing project at <path>.\n  \
-     --smoke-launch   Open the real window, render the first frame, log window info and quit.\n                   \
-     Exits 1 if a requested --create or --open failed. With a project, pages\n                   \
+     --create <path>           Create a new project at <path> and open it.\n  \
+     --open <path>             Open the existing project at <path>.\n  \
+     --smoke-launch            Open the real window, render the first frame, log window info and quit.\n                            \
+     Exits 1 if a requested --create or --open failed. With a project, pages\n                            \
      the whole history, selects a row, reads its detail and logs read counts.\n  \
-     --smoke-capture  With --create or --open, start an explicit loopback HTTP/1.1 listener,\n                   \
+     --smoke-capture           With --create or --open, start an explicit loopback HTTP/1.1 listener,\n                            \
      capture one local origin/client exchange live, verify Stop releases the port, and quit.\n  \
-     --smoke-interrupt With --create or --open, Stop the listener while a local exchange is\n                   \
-     streaming; verify the row turns interrupted, the unclean drain is shown and the port\n                   \
+     --smoke-interrupt         With --create or --open, Stop the listener while a local exchange is\n                            \
+     streaming; verify the row turns interrupted, the unclean drain is shown and the port\n                            \
      is released, and quit.\n  \
-     --smoke-row <n>  History row (0 = newest) the smoke launch selects.\n  \
-     -h, --help       Print this help message."
+     --smoke-trust             With --create or --open, create a local project CA, export and verify\n                            \
+     its public PEM, regenerate explicitly, and quit.\n  \
+     --smoke-trust-reopen      With --open, verify the reopened project CA loads Ready.\n  \
+     --smoke-trust-missing     With --open, verify missing OS credential reports actionable rebind.\n  \
+     --smoke-export <path>     With --smoke-trust, write the regenerated public CA PEM to <path>.\n  \
+     --smoke-trust-namespace <ns>  Scope smoke OS credential entries to test namespace <ns>.\n  \
+     --smoke-trust-memory      Use an in-memory credential store for smoke testing.\n  \
+     --smoke-trust-keep-creds  Keep the active smoke credential entry for a follow-up reopen check.\n  \
+     --smoke-row <n>           History row (0 = newest) the smoke launch selects.\n  \
+     -h, --help                Print this help message."
 }
 
 fn main() {
-    let (smoke_launch, smoke_capture, smoke_row, project) =
+    let (smoke_launch, smoke_capture, smoke_trust, smoke_trust_store, smoke_row, project) =
         match parse_args(std::env::args_os().skip(1)) {
             Ok(LaunchAction::Run {
                 smoke_launch,
                 smoke_capture,
+                smoke_trust,
+                smoke_trust_store,
                 smoke_row,
                 project,
-            }) => (smoke_launch, smoke_capture, smoke_row, project),
+            }) => (
+                smoke_launch,
+                smoke_capture,
+                smoke_trust,
+                smoke_trust_store,
+                smoke_row,
+                project,
+            ),
             Ok(LaunchAction::Help) => {
                 println!("{}", usage());
                 return;
@@ -138,15 +221,44 @@ fn main() {
             },
             cx,
             |window, cx| {
-                cx.new(|cx| {
-                    app::WorkbenchView::new(
+                cx.new(|cx| match smoke_trust_store {
+                    SmokeTrustStore::PlatformDefault => app::WorkbenchView::new(
                         smoke_launch,
                         smoke_capture,
+                        smoke_trust,
                         smoke_row,
                         project,
                         window,
                         cx,
-                    )
+                    ),
+                    SmokeTrustStore::PlatformNamespace(ns) => {
+                        let store: Arc<dyn CredentialStore> =
+                            Arc::new(PlatformCredentialStore::with_namespace(ns));
+                        app::WorkbenchView::new_with_store(
+                            store,
+                            smoke_launch,
+                            smoke_capture,
+                            smoke_trust,
+                            smoke_row,
+                            project,
+                            window,
+                            cx,
+                        )
+                    }
+                    SmokeTrustStore::Memory => {
+                        let store: Arc<dyn CredentialStore> =
+                            Arc::new(MemoryCredentialStore::new());
+                        app::WorkbenchView::new_with_store(
+                            store,
+                            smoke_launch,
+                            smoke_capture,
+                            smoke_trust,
+                            smoke_row,
+                            project,
+                            window,
+                            cx,
+                        )
+                    }
                 })
             },
         )
@@ -157,7 +269,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{LaunchAction, StartupProject, parse_args};
+    use super::{LaunchAction, SmokeTrustStore, StartupProject, parse_args};
+    use crate::app::trust::TrustSmoke;
     use std::path::PathBuf;
 
     #[test]
@@ -167,6 +280,8 @@ mod tests {
             Ok(LaunchAction::Run {
                 smoke_launch: false,
                 smoke_capture: crate::app::CaptureSmoke::Off,
+                smoke_trust: TrustSmoke::Off,
+                smoke_trust_store: SmokeTrustStore::PlatformDefault,
                 smoke_row: 0,
                 project: None,
             })
@@ -180,6 +295,8 @@ mod tests {
             Ok(LaunchAction::Run {
                 smoke_launch: true,
                 smoke_capture: crate::app::CaptureSmoke::Off,
+                smoke_trust: TrustSmoke::Off,
+                smoke_trust_store: SmokeTrustStore::PlatformDefault,
                 smoke_row: 0,
                 project: None,
             })
@@ -189,6 +306,29 @@ mod tests {
             Ok(LaunchAction::Run {
                 smoke_launch: true,
                 smoke_capture: crate::app::CaptureSmoke::Exchange,
+                smoke_trust: TrustSmoke::Off,
+                smoke_trust_store: SmokeTrustStore::PlatformDefault,
+                smoke_row: 0,
+                project: None,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "--smoke-trust",
+                "--smoke-export",
+                "ca.crt",
+                "--smoke-trust-namespace",
+                "workbench.test",
+                "--smoke-trust-keep-creds",
+            ]),
+            Ok(LaunchAction::Run {
+                smoke_launch: true,
+                smoke_capture: crate::app::CaptureSmoke::Off,
+                smoke_trust: TrustSmoke::Full {
+                    export_path: Some(PathBuf::from("ca.crt")),
+                    cleanup: false,
+                },
+                smoke_trust_store: SmokeTrustStore::PlatformNamespace("workbench.test".into()),
                 smoke_row: 0,
                 project: None,
             })
@@ -204,6 +344,8 @@ mod tests {
             Ok(LaunchAction::Run {
                 smoke_launch: true,
                 smoke_capture: crate::app::CaptureSmoke::Off,
+                smoke_trust: TrustSmoke::Off,
+                smoke_trust_store: SmokeTrustStore::PlatformDefault,
                 smoke_row: 0,
                 project: Some(StartupProject::Create(PathBuf::from("a.wbproj"))),
             })
@@ -213,6 +355,8 @@ mod tests {
             Ok(LaunchAction::Run {
                 smoke_launch: false,
                 smoke_capture: crate::app::CaptureSmoke::Off,
+                smoke_trust: TrustSmoke::Off,
+                smoke_trust_store: SmokeTrustStore::PlatformDefault,
                 smoke_row: 0,
                 project: Some(StartupProject::Open(PathBuf::from("b.wbproj"))),
             })
@@ -222,6 +366,8 @@ mod tests {
             Ok(LaunchAction::Run {
                 smoke_launch: true,
                 smoke_capture: crate::app::CaptureSmoke::Off,
+                smoke_trust: TrustSmoke::Off,
+                smoke_trust_store: SmokeTrustStore::PlatformDefault,
                 smoke_row: 7,
                 project: Some(StartupProject::Open(PathBuf::from("c.wbproj"))),
             })

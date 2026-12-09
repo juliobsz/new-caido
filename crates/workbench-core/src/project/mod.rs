@@ -20,9 +20,10 @@
 //!    the file, the empty `-wal` and `-shm` files this open created are
 //!    removed again; the main file and existing sidecars are byte-for-byte
 //!    unchanged and only the `.lock` sidecar may remain.
-//! 5. If the validated project uses schema v1 (from M1.1), create and verify a
-//!    recoverable user-private SQLite online-backup snapshot before applying
-//!    the v1 → v2 schema migration in one transaction.
+//! 5. If the validated project uses an older schema (v1 from M1.1 or v2 from
+//!    M1.2–M2.2), create and verify a recoverable user-private SQLite
+//!    online-backup snapshot before applying the schema migration in one
+//!    transaction.
 //! 6. Open the project's WAL connection read-write and recover any orphaned
 //!    active capture records to `Interrupted` while leaving already-terminal
 //!    records and committed bytes intact.
@@ -40,7 +41,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::backup::Backup;
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
+
+use crate::trust::{CaIdentity, verify_certificate_der};
 
 pub use exchange::{
     ActiveRecordsFinish, BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness,
@@ -64,7 +67,7 @@ pub(crate) use exchange::list_exchanges_query;
 pub const MIN_SUPPORTED_FORMAT_VERSION: u32 = 1;
 
 /// Project schema version written by this build and the newest it opens.
-pub const PROJECT_FORMAT_VERSION: u32 = 2;
+pub const PROJECT_FORMAT_VERSION: u32 = 3;
 
 /// SQLite `application_id` marking a workbench project. Independent of the
 /// product name so a rename never requires migrating saved projects.
@@ -78,6 +81,26 @@ CREATE TABLE project (
     singleton     INTEGER PRIMARY KEY CHECK (singleton = 1),
     project_id    TEXT    NOT NULL CHECK (length(project_id) = 32),
     created_at_ms INTEGER NOT NULL
+) STRICT;
+";
+
+/// Tables required by schema v3 in addition to v1 and v2 tables.
+const REQUIRED_V3_TABLES: [&str; 1] = ["project_ca"];
+
+/// Schema v3 additions (M3.1): public local CA metadata and opaque credential
+/// reference. Private key material is NEVER stored in SQLite.
+const SCHEMA_V3_EXTENSIONS: &str = "
+CREATE TABLE project_ca (
+    singleton          INTEGER PRIMARY KEY CHECK (singleton = 1),
+    credential_ref     TEXT    NOT NULL CHECK (length(credential_ref) > 0),
+    fingerprint_sha256 TEXT    NOT NULL CHECK (length(fingerprint_sha256) = 64),
+    certificate_der    BLOB    NOT NULL CHECK (length(certificate_der) > 0),
+    subject_cn         TEXT    NOT NULL CHECK (length(subject_cn) > 0),
+    serial_hex         TEXT    NOT NULL CHECK (length(serial_hex) > 0),
+    not_before_ms      INTEGER NOT NULL,
+    not_after_ms       INTEGER NOT NULL CHECK (not_after_ms > not_before_ms),
+    created_at_ms      INTEGER NOT NULL,
+    generation         INTEGER NOT NULL CHECK (generation >= 1)
 ) STRICT;
 ";
 
@@ -407,6 +430,11 @@ impl ProjectReader {
         )
     }
 
+    /// Reads the project's public local CA metadata, if configured.
+    pub fn read_ca_identity(&self) -> Result<Option<CaIdentity>, ProjectError> {
+        read_ca_identity_from_conn(&self.conn, &self.info.path)
+    }
+
     /// Cumulative read activity on this connection since it was opened.
     pub fn read_stats(&self) -> ReadStats {
         self.counters.snapshot()
@@ -445,6 +473,8 @@ pub struct Project {
     recovery_report: RecoveryReport,
     pre_upgrade_backup: Option<PathBuf>,
     counters: ReadCounters,
+    #[cfg(any(test, feature = "test-faults"))]
+    fail_next_ca_store: bool,
 }
 
 impl fmt::Debug for Project {
@@ -481,6 +511,8 @@ impl Project {
                 recovery_report: RecoveryReport::default(),
                 pre_upgrade_backup: None,
                 counters: ReadCounters::default(),
+                #[cfg(any(test, feature = "test-faults"))]
+                fail_next_ca_store: false,
             }),
             Err(err) => {
                 // The file and sidecars were created by this call under the
@@ -515,6 +547,8 @@ impl Project {
                 recovery_report,
                 pre_upgrade_backup,
                 counters: ReadCounters::default(),
+                #[cfg(any(test, feature = "test-faults"))]
+                fail_next_ca_store: false,
             }),
             Err(err) => {
                 // SQLite refused what the preflight accepted (or migration
@@ -745,6 +779,90 @@ impl Project {
         )
     }
 
+    /// Reads the project's public local CA metadata, if configured.
+    pub fn read_ca_identity(&self) -> Result<Option<CaIdentity>, ProjectError> {
+        read_ca_identity_from_conn(&self.conn, &self.info.path)
+    }
+
+    /// Persists the project's public local CA metadata (reference, fingerprint,
+    /// public certificate DER, subject, validity and generation) in one
+    /// transaction. Private key material is never accepted or written here.
+    pub fn store_ca_identity(&mut self, identity: &CaIdentity) -> Result<(), ProjectError> {
+        #[cfg(any(test, feature = "test-faults"))]
+        if std::mem::take(&mut self.fail_next_ca_store) {
+            return Err(ProjectError::Integrity {
+                path: self.info.path.clone(),
+                reason: "injected test failure while saving project_ca metadata".to_string(),
+            });
+        }
+        if identity.credential_ref.is_empty()
+            || identity.subject_cn.is_empty()
+            || identity.serial_hex.is_empty()
+            || identity.generation < 1
+            || identity.not_after_ms <= identity.not_before_ms
+        {
+            return Err(ProjectError::InvalidArgument {
+                reason: "CA identity fields must be non-empty with valid generation and validity",
+            });
+        }
+        verify_certificate_der(&identity.certificate_der, &identity.fingerprint_sha256).map_err(
+            |err| ProjectError::Integrity {
+                path: self.info.path.clone(),
+                reason: format!("refused to persist invalid CA certificate metadata: {err}"),
+            },
+        )?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| ProjectError::sqlite(&self.info.path, err))?;
+        tx.execute(
+            "INSERT INTO project_ca (
+                 singleton,
+                 credential_ref,
+                 fingerprint_sha256,
+                 certificate_der,
+                 subject_cn,
+                 serial_hex,
+                 not_before_ms,
+                 not_after_ms,
+                 created_at_ms,
+                 generation
+             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(singleton) DO UPDATE SET
+                 credential_ref = excluded.credential_ref,
+                 fingerprint_sha256 = excluded.fingerprint_sha256,
+                 certificate_der = excluded.certificate_der,
+                 subject_cn = excluded.subject_cn,
+                 serial_hex = excluded.serial_hex,
+                 not_before_ms = excluded.not_before_ms,
+                 not_after_ms = excluded.not_after_ms,
+                 created_at_ms = excluded.created_at_ms,
+                 generation = excluded.generation",
+            params![
+                identity.credential_ref,
+                identity.fingerprint_sha256,
+                identity.certificate_der,
+                identity.subject_cn,
+                identity.serial_hex,
+                identity.not_before_ms,
+                identity.not_after_ms,
+                identity.created_at_ms,
+                i64::from(identity.generation),
+            ],
+        )
+        .map_err(|err| ProjectError::sqlite(&self.info.path, err))?;
+        tx.commit()
+            .map_err(|err| ProjectError::sqlite(&self.info.path, err))?;
+        Ok(())
+    }
+
+    /// Causes the next [`store_ca_identity`](Self::store_ca_identity) call to
+    /// fail before writing SQLite, for deterministic partial-failure testing.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn fail_next_ca_store_for_test(&mut self) {
+        self.fail_next_ca_store = true;
+    }
+
     /// Cumulative read activity on the writer connection since open.
     pub fn read_stats(&self) -> ReadStats {
         self.counters.snapshot()
@@ -759,6 +877,8 @@ impl Project {
             recovery_report: _,
             pre_upgrade_backup: _,
             counters: _,
+            #[cfg(any(test, feature = "test-faults"))]
+                fail_next_ca_store: _,
         } = self;
         conn.close()
             .map_err(|(_, err)| ProjectError::sqlite(&info.path, err))
@@ -801,10 +921,16 @@ fn validate(target: &Path, display: &Path) -> Result<ProjectInfo, ProjectError> 
         });
     }
     let info = read_info(&conn, target, display)?;
-    if info.format_version < PROJECT_FORMAT_VERSION {
-        verify_integrity(&conn, display)?;
-    } else {
-        verify_v2_schema(&conn, display)?;
+    match info.format_version {
+        1 => verify_integrity(&conn, display)?,
+        2 => {
+            verify_v2_schema(&conn, display)?;
+            verify_integrity(&conn, display)?;
+        }
+        _ => {
+            verify_v2_schema(&conn, display)?;
+            verify_v3_schema(&conn, display)?;
+        }
     }
     Ok(info)
 }
@@ -861,6 +987,116 @@ fn verify_v2_schema(conn: &Connection, display: &Path) -> Result<(), ProjectErro
     Ok(())
 }
 
+fn verify_v3_schema(conn: &Connection, display: &Path) -> Result<(), ProjectError> {
+    let sql = |err| ProjectError::sqlite(display, err);
+    for table in REQUIRED_V3_TABLES {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if !exists {
+            return Err(ProjectError::NotAProject {
+                path: display.to_path_buf(),
+                reason: "its schema v3 tables are incomplete",
+            });
+        }
+    }
+    // Validate structural integrity of any recorded `project_ca` row.
+    if let Some(identity) = read_ca_identity_from_conn(conn, display)? {
+        let valid_fp = identity.fingerprint_sha256.len() == 64
+            && identity
+                .fingerprint_sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !valid_fp
+            || identity.credential_ref.is_empty()
+            || identity.certificate_der.is_empty()
+            || identity.subject_cn.is_empty()
+            || identity.serial_hex.is_empty()
+            || identity.generation < 1
+            || identity.not_after_ms <= identity.not_before_ms
+        {
+            return Err(ProjectError::NotAProject {
+                path: display.to_path_buf(),
+                reason: "its project CA record is malformed",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_ca_identity_from_conn(
+    conn: &Connection,
+    display: &Path,
+) -> Result<Option<CaIdentity>, ProjectError> {
+    let row = conn
+        .query_row(
+            "SELECT
+                 credential_ref,
+                 fingerprint_sha256,
+                 certificate_der,
+                 subject_cn,
+                 serial_hex,
+                 not_before_ms,
+                 not_after_ms,
+                 created_at_ms,
+                 generation
+             FROM project_ca
+             WHERE singleton = 1",
+            [],
+            |row| {
+                let generation_i64: i64 = row.get(8)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    generation_i64,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|err| ProjectError::sqlite(display, err))?;
+
+    let Some((
+        credential_ref,
+        fingerprint_sha256,
+        certificate_der,
+        subject_cn,
+        serial_hex,
+        not_before_ms,
+        not_after_ms,
+        created_at_ms,
+        generation_i64,
+    )) = row
+    else {
+        return Ok(None);
+    };
+
+    let generation = u32::try_from(generation_i64).map_err(|_| ProjectError::Integrity {
+        path: display.to_path_buf(),
+        reason: format!("invalid project_ca generation value: {generation_i64}"),
+    })?;
+    Ok(Some(CaIdentity {
+        credential_ref,
+        fingerprint_sha256,
+        certificate_der,
+        subject_cn,
+        serial_hex,
+        not_before_ms,
+        not_after_ms,
+        created_at_ms,
+        generation,
+    }))
+}
+
 /// Opens the project's connection after [`validate`] accepted it. Reading
 /// the record again opens SQLite's WAL on this connection, which its close
 /// needs in order to checkpoint; until the open succeeds, closing must not
@@ -876,11 +1112,13 @@ fn attach(
     configure(&conn, display)?;
 
     let mut pre_upgrade_backup = None;
-    if info.format_version == 1 {
+    if info.format_version < PROJECT_FORMAT_VERSION {
+        let from_version = info.format_version;
         let backup = create_pre_upgrade_backup(&conn, target, display, &validated)?;
-        migrate_v1_to_v2(&mut conn, display, &backup)?;
+        migrate_to_current(&mut conn, display, from_version, &backup)?;
         info = read_info(&conn, target, display)?;
         verify_v2_schema(&conn, display)?;
+        verify_v3_schema(&conn, display)?;
         pre_upgrade_backup = Some(backup);
     }
 
@@ -890,19 +1128,20 @@ fn attach(
 }
 
 /// Creates, syncs, validates and atomically publishes a user-private SQLite
-/// online-backup snapshot of a validated v1 project before migrating it.
+/// online-backup snapshot of a validated older-format project before migrating it.
 fn create_pre_upgrade_backup(
     src_conn: &Connection,
     target: &Path,
     display: &Path,
     expected: &ProjectInfo,
 ) -> Result<PathBuf, ProjectError> {
+    let from_version = expected.format_version;
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let tmp_path = loop {
         let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let candidate = sidecar(
             target,
-            &format!(".v1.backup.tmp.{}.{n}", std::process::id()),
+            &format!(".v{from_version}.backup.tmp.{}.{n}", std::process::id()),
         );
         match storage::create_private_file(&candidate, display) {
             Ok(file) => {
@@ -913,7 +1152,7 @@ fn create_pre_upgrade_backup(
             Err(err) => {
                 return Err(ProjectError::MigrationFailed {
                     path: display.to_path_buf(),
-                    from: 1,
+                    from: from_version,
                     to: PROJECT_FORMAT_VERSION,
                     backup_path: None,
                     reason: format!("could not create pre-upgrade snapshot file: {err}"),
@@ -952,7 +1191,7 @@ fn create_pre_upgrade_backup(
 
         // Verify the standalone snapshot without leaving any SQLite sidecars.
         match inspect::inspect(&tmp_path) {
-            Ok(Verdict::Supported { version: 1 }) => {}
+            Ok(Verdict::Supported { version }) if version == from_version => {}
             Ok(other) => {
                 return Err(format!(
                     "pre-upgrade snapshot header verification failed: {other:?}"
@@ -971,7 +1210,7 @@ fn create_pre_upgrade_backup(
             validated.map_err(|err| format!("pre-upgrade snapshot failed validation: {err}"))?;
         if validated.id != expected.id
             || validated.created_at_ms != expected.created_at_ms
-            || validated.format_version != 1
+            || validated.format_version != from_version
         {
             return Err("pre-upgrade snapshot identity does not match source project".to_string());
         }
@@ -980,9 +1219,9 @@ fn create_pre_upgrade_backup(
         let mut suffix_index = 0u32;
         loop {
             let suffix = if suffix_index == 0 {
-                ".v1.backup".to_string()
+                format!(".v{from_version}.backup")
             } else {
-                format!(".v1.backup.{suffix_index}")
+                format!(".v{from_version}.backup.{suffix_index}")
             };
             let final_path = sidecar(target, &suffix);
             match fs::hard_link(&tmp_path, &final_path) {
@@ -1025,7 +1264,7 @@ fn create_pre_upgrade_backup(
             }
             Err(ProjectError::MigrationFailed {
                 path: display.to_path_buf(),
-                from: 1,
+                from: from_version,
                 to: PROJECT_FORMAT_VERSION,
                 backup_path: None,
                 reason,
@@ -1034,15 +1273,17 @@ fn create_pre_upgrade_backup(
     }
 }
 
-/// Applies the v1 → v2 schema migration in a single SQLite transaction.
-fn migrate_v1_to_v2(
+/// Applies the transactional schema migration from `from_version` to
+/// [`PROJECT_FORMAT_VERSION`] in one SQLite `IMMEDIATE` transaction.
+fn migrate_to_current(
     conn: &mut Connection,
     display: &Path,
+    from_version: u32,
     backup_path: &Path,
 ) -> Result<(), ProjectError> {
     let fail = |reason: String| ProjectError::MigrationFailed {
         path: display.to_path_buf(),
-        from: 1,
+        from: from_version,
         to: PROJECT_FORMAT_VERSION,
         backup_path: Some(backup_path.to_path_buf()),
         reason,
@@ -1050,11 +1291,26 @@ fn migrate_v1_to_v2(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| fail(err.to_string()))?;
-    tx.execute_batch(&format!(
-        "{SCHEMA_V2_EXTENSIONS}
-         PRAGMA user_version = {PROJECT_FORMAT_VERSION};"
-    ))
-    .map_err(|err| fail(err.to_string()))?;
+    match from_version {
+        1 => {
+            tx.execute_batch(&format!(
+                "{SCHEMA_V2_EXTENSIONS}
+                 {SCHEMA_V3_EXTENSIONS}
+                 PRAGMA user_version = {PROJECT_FORMAT_VERSION};"
+            ))
+            .map_err(|err| fail(err.to_string()))?;
+        }
+        2 => {
+            tx.execute_batch(&format!(
+                "{SCHEMA_V3_EXTENSIONS}
+                 PRAGMA user_version = {PROJECT_FORMAT_VERSION};"
+            ))
+            .map_err(|err| fail(err.to_string()))?;
+        }
+        other => {
+            return Err(fail(format!("unsupported migration source v{other}")));
+        }
+    }
     tx.commit().map_err(|err| fail(err.to_string()))?;
     Ok(())
 }
@@ -1144,7 +1400,8 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
         "PRAGMA application_id = {PROJECT_APPLICATION_ID};
          PRAGMA user_version = {PROJECT_FORMAT_VERSION};
          {SCHEMA_V1}
-         {SCHEMA_V2_EXTENSIONS}"
+         {SCHEMA_V2_EXTENSIONS}
+         {SCHEMA_V3_EXTENSIONS}"
     ))
     .map_err(sql)?;
     tx.execute(

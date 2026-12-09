@@ -129,6 +129,7 @@ fn open(cx: &mut TestAppContext, project: &Path) -> (AnyWindowHandle, Entity<Wor
                     WorkbenchView::new(
                         false,
                         super::CaptureSmoke::Off,
+                        super::trust::TrustSmoke::Off,
                         0,
                         Some(StartupProject::Open(project)),
                         window,
@@ -933,6 +934,47 @@ fn m22_client(
     c
 }
 
+/// Sends a GET through the listener and drains until the listener closes or
+/// resets the connection (used when storage failure is expected to abort the
+/// stream before a fixed byte count is delivered).
+fn m22_client_drain_until_abort(
+    listener: std::net::SocketAddr,
+    origin: std::net::SocketAddr,
+) -> Vec<u8> {
+    use std::io::{ErrorKind, Read, Write};
+    let mut c = std::net::TcpStream::connect(listener).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    c.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        c,
+        "GET http://{origin}/m2.2 HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    c.flush().unwrap();
+    let mut received = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match c.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                break;
+            }
+            Err(err) => panic!("client read failed unexpectedly: {err}"),
+        }
+    }
+    received
+}
+
 async fn m22_start(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
@@ -1054,7 +1096,14 @@ async fn desktop_storage_failure_stops_listener_and_stays_visible(cx: &mut TestA
     config.faults = Some(faults.clone());
     let listener = m22_start(cx, handle, &view, config).await;
     let (origin, origin_thread, release) = m22_stalled_origin(1 << 20, 64 * 1024);
-    let client = m22_client(listener, origin, 16 * 1024);
+    // Storage fails after 8 KiB, which immediately aborts active connections,
+    // so drain until EOF/reset rather than demanding more bytes than the fault
+    // budget allows.
+    let received = m22_client_drain_until_abort(listener, origin);
+    assert!(
+        received.len() < (1 << 20),
+        "client must not receive a complete body after storage failure"
+    );
 
     cx.wait_for(handle, WAIT, |_, cx| {
         let this = view.read(cx);
@@ -1076,7 +1125,6 @@ async fn desktop_storage_failure_stops_listener_and_stays_visible(cx: &mut TestA
 
     let _ = release.send(());
     origin_thread.join().unwrap();
-    drop(client);
 
     // The next open honestly marks the unrecordable exchange interrupted.
     view.update(cx, |this, cx| this.close_project(cx));
@@ -1093,6 +1141,463 @@ async fn desktop_storage_failure_stops_listener_and_stays_visible(cx: &mut TestA
             .exchanges_interrupted,
         1
     );
+}
+
+// --- M3.1 Desktop local CA trust UI tests -----------------------------------
+
+fn open_with_store(
+    cx: &mut TestAppContext,
+    project: &Path,
+    store: std::sync::Arc<dyn workbench_core::CredentialStore>,
+) -> (AnyWindowHandle, Entity<WorkbenchView>) {
+    let project = project.to_path_buf();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        bind_keys(cx);
+        let (window, view) = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(1200.), px(800.)),
+                })),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    WorkbenchView::new_with_store(
+                        store,
+                        false,
+                        super::CaptureSmoke::Off,
+                        super::trust::TrustSmoke::Off,
+                        0,
+                        Some(StartupProject::Open(project)),
+                        window,
+                        cx,
+                    )
+                })
+            },
+        )
+        .expect("open the workbench window");
+        (window, view)
+    })
+}
+
+/// Exercises M3.1 trust management through the real GPUI window:
+/// Ctrl+Shift+T opens the Trust panel, Create local CA creates gen #1,
+/// fingerprint is displayed and copyable, public PEM export writes only the
+/// matching public cert, Regenerate CA requires explicit two-step confirmation
+/// and produces gen #2 with a new fingerprint, and reopening with an empty
+/// store surfaces an actionable rebind alert while preserving the recorded
+/// fingerprint until explicitly rebound.
+#[gpui_kit::test]
+async fn desktop_trust_panel_create_export_confirm_regenerate_and_rebind(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("m31-trust", 2);
+    let store = std::sync::Arc::new(workbench_core::MemoryCredentialStore::with_backend_name(
+        "Test desktop store",
+    ));
+    let (handle, view) = open_with_store(cx, &fixture.path, store.clone());
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_some() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    // Toolbar badge shows CA not created; Ctrl+Shift+T opens the Trust panel.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let btn = window.find("trust-toggle");
+        assert!(btn.label().is_some_and(|l| l.contains("CA: not created")));
+        assert!(window.try_find("trust-panel").is_none());
+    })
+    .unwrap();
+    press(handle, cx, "ctrl-shift-t");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("trust-panel").visible());
+        assert!(window.find("trust-create").visible());
+    })
+    .unwrap();
+
+    // Create local CA via real UI button click.
+    cx.update_window(handle, |_, window, cx| window.click("trust-create", cx))
+        .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        matches!(
+            view.read(cx).core.trust_status(),
+            workbench_core::TrustStatus::Ready { .. }
+        ) && !view.read(cx).core.trust_busy()
+    })
+    .await;
+
+    let (fp1_hex, fp1_fmt) = view.read_with(cx, |this, _| {
+        let id = this.core.trust_status().identity().unwrap();
+        (
+            id.fingerprint_sha256.clone(),
+            id.formatted_fingerprint.clone(),
+        )
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let fp_el = window.find("trust-fingerprint");
+        assert!(
+            fp_el.label().is_some_and(|l| l.contains(&fp1_fmt)),
+            "fingerprint element should display full SHA-256: {:?}",
+            fp_el.label()
+        );
+    })
+    .unwrap();
+
+    // Copy fingerprint to clipboard via UI button.
+    cx.update_window(handle, |_, window, cx| window.click("trust-copy-fp", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some(fp1_fmt.as_str()));
+
+    // Export public certificate PEM off the UI thread and verify zero private material.
+    let export_path = fixture.dir.join("desktop-ca.crt");
+    view.update(cx, |this, cx| {
+        this.export_ca_cert_to(&export_path, workbench_core::ExportFormat::Pem, cx);
+    });
+    cx.wait_for(handle, WAIT, |_, _| export_path.exists()).await;
+    let exported_bytes = std::fs::read(&export_path).unwrap();
+    workbench_core::trust::verify_public_export_bytes(
+        &exported_bytes,
+        workbench_core::ExportFormat::Pem,
+        &fp1_hex,
+    )
+    .unwrap();
+
+    // First click on Regenerate CA enters explicit confirmation without changing the CA.
+    cx.update_window(handle, |_, window, cx| window.click("trust-regenerate", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("trust-confirm-regenerate").visible());
+        assert!(window.find("trust-cancel-regenerate").visible());
+    })
+    .unwrap();
+    assert_eq!(
+        view.read_with(cx, |this, _| this
+            .core
+            .trust_status()
+            .identity()
+            .unwrap()
+            .fingerprint_sha256
+            .clone()),
+        fp1_hex,
+        "first click must not regenerate before confirmation"
+    );
+
+    // Confirm regenerate -> gen #2 with a new SHA-256 fingerprint.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("trust-confirm-regenerate", cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        !this.core.trust_busy()
+            && this
+                .core
+                .trust_status()
+                .identity()
+                .is_some_and(|id| id.generation == 2)
+    })
+    .await;
+    let fp2_fmt = view.read_with(cx, |this, _| {
+        this.core
+            .trust_status()
+            .identity()
+            .unwrap()
+            .formatted_fingerprint
+            .clone()
+    });
+    assert_ne!(fp2_fmt, fp1_fmt);
+
+    // Close cleanly before reopening with an empty store (simulating another machine).
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_none() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    let empty_store = std::sync::Arc::new(
+        workbench_core::MemoryCredentialStore::with_backend_name("Empty target machine store"),
+    );
+    let (handle2, view2) = open_with_store(cx, &fixture.path, empty_store.clone());
+    cx.wait_for(handle2, WAIT, |_, cx| {
+        view2.read(cx).core.project_info().is_some() && !view2.read(cx).core.project_busy()
+    })
+    .await;
+
+    // Actionable alert banner appears automatically while panel is collapsed!
+    cx.update_window(handle2, |_, window, cx| {
+        window.render_frame(cx);
+        let alert = window.find("trust-alert");
+        assert_eq!(alert.role(), Some(Role::Alert));
+        assert!(alert.visible());
+        assert!(window.find("trust-open-from-alert").visible());
+    })
+    .unwrap();
+
+    // Open Trust panel from alert -> recorded gen #2 fingerprint is preserved!
+    cx.update_window(handle2, |_, window, cx| {
+        window.click("trust-open-from-alert", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle2, |_, window, cx| {
+        window.render_frame(cx);
+        let fp_el = window.find("trust-fingerprint");
+        assert!(
+            fp_el.label().is_some_and(|l| l.contains(&fp2_fmt)),
+            "recorded fingerprint must remain visible while missing private key"
+        );
+        assert!(window.find("trust-regenerate").visible());
+    })
+    .unwrap();
+
+    // Click Rebind / regenerate CA -> gen #3 Ready in the new store!
+    cx.update_window(handle2, |_, window, cx| {
+        window.click("trust-regenerate", cx)
+    })
+    .unwrap();
+    cx.wait_for(handle2, WAIT, |_, cx| {
+        let this = view2.read(cx);
+        !this.core.trust_busy()
+            && matches!(
+                this.core.trust_status(),
+                workbench_core::TrustStatus::Ready { identity, .. } if identity.generation == 3
+            )
+    })
+    .await;
+    assert_eq!(empty_store.len(), 1);
+}
+
+/// Regression for B2: a store refresh begun before CA regeneration that finishes
+/// after generation #2 is Ready must be discarded so the Trust panel UI, Copy
+/// fingerprint action, and exported public certificate all stay on generation #2
+/// (and similarly when rebinding from MissingPrivateKey to generation #3).
+#[gpui_kit::test]
+async fn desktop_stale_trust_refresh_after_regenerate_preserves_displayed_copied_and_exported_fingerprint(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new("m31-stale-refresh", 1);
+    let store = std::sync::Arc::new(workbench_core::MemoryCredentialStore::with_backend_name(
+        "Test desktop store",
+    ));
+    let (handle, view) = open_with_store(cx, &fixture.path, store.clone());
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_some() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    // Open Trust panel and create generation #1.
+    press(handle, cx, "ctrl-shift-t");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("trust-create", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        matches!(
+            view.read(cx).core.trust_status(),
+            workbench_core::TrustStatus::Ready { .. }
+        ) && !view.read(cx).core.trust_busy()
+    })
+    .await;
+    let (fp1_fmt, ref1) = view.read_with(cx, |this, _| {
+        let id = this.core.trust_status().identity().unwrap();
+        (id.formatted_fingerprint.clone(), id.credential_ref.clone())
+    });
+
+    // Begin a store refresh against generation #1 before regeneration starts.
+    let stale_refresh_gen1 = view.read_with(cx, |this, _| {
+        this.core
+            .begin_refresh_trust()
+            .expect("begin refresh on gen #1")
+    });
+
+    // Regenerate to generation #2 through the real two-step UI flow.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("trust-regenerate", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("trust-confirm-regenerate", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        !this.core.trust_busy()
+            && matches!(
+                this.core.trust_status(),
+                workbench_core::TrustStatus::Ready { identity, .. } if identity.generation == 2
+            )
+    })
+    .await;
+    let (fp2_hex, fp2_fmt, ref2) = view.read_with(cx, |this, _| {
+        let id = this.core.trust_status().identity().unwrap();
+        (
+            id.fingerprint_sha256.clone(),
+            id.formatted_fingerprint.clone(),
+            id.credential_ref.clone(),
+        )
+    });
+    assert_ne!(fp2_fmt, fp1_fmt);
+    assert!(
+        store.contains(&ref1) && store.contains(&ref2),
+        "copy isolation must preserve gen #1 ref alongside gen #2 ref"
+    );
+
+    // Complete the stale generation #1 refresh AFTER generation #2 is Ready.
+    let stale_outcome_gen1 = stale_refresh_gen1.run();
+    view.update(cx, |this, cx| {
+        this.finish_trust_refresh(stale_outcome_gen1, cx);
+    });
+    cx.run_until_parked();
+
+    // Displayed UI, copied clipboard fingerprint, and exported public PEM must
+    // all still match generation #2 (never reverted to generation #1).
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let fp_el = window.find("trust-fingerprint");
+        assert!(
+            fp_el.label().is_some_and(|l| l.contains(&fp2_fmt)),
+            "displayed fingerprint must stay on gen #2 after stale refresh: {:?}",
+            fp_el.label()
+        );
+        let meta_el = window.find("trust-meta");
+        assert!(
+            meta_el.label().is_some_and(|l| l.contains("Generation #2")),
+            "displayed metadata must stay on Generation #2: {:?}",
+            meta_el.label()
+        );
+        window.click("trust-copy-fp", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(
+        copied.as_deref(),
+        Some(fp2_fmt.as_str()),
+        "copied fingerprint must match active gen #2 after stale refresh"
+    );
+
+    let export_gen2 = fixture.dir.join("stale-refresh-gen2.crt");
+    view.update(cx, |this, cx| {
+        this.export_ca_cert_to(&export_gen2, workbench_core::ExportFormat::Pem, cx);
+    });
+    cx.wait_for(handle, WAIT, |_, _| export_gen2.exists()).await;
+    let exported_gen2 = std::fs::read(&export_gen2).unwrap();
+    workbench_core::trust::verify_public_export_bytes(
+        &exported_gen2,
+        workbench_core::ExportFormat::Pem,
+        &fp2_hex,
+    )
+    .unwrap();
+
+    // Close and reopen with an empty store (MissingPrivateKey for gen #2), start
+    // a refresh, rebind to gen #3, and verify completing the stale MissingPrivateKey
+    // refresh keeps UI, clipboard copy, and export on gen #3 Ready.
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_none() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    let empty_store = std::sync::Arc::new(
+        workbench_core::MemoryCredentialStore::with_backend_name("Empty target store"),
+    );
+    let (handle2, view2) = open_with_store(cx, &fixture.path, empty_store.clone());
+    cx.wait_for(handle2, WAIT, |_, cx| {
+        view2.read(cx).core.project_info().is_some() && !view2.read(cx).core.project_busy()
+    })
+    .await;
+    cx.update_window(handle2, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("trust-open-from-alert", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let stale_missing_refresh = view2.read_with(cx, |this, _| {
+        assert!(matches!(
+            this.core.trust_status(),
+            workbench_core::TrustStatus::MissingPrivateKey { identity, .. }
+                if identity.generation == 2
+        ));
+        this.core
+            .begin_refresh_trust()
+            .expect("begin refresh while MissingPrivateKey")
+    });
+    let stale_missing_outcome = stale_missing_refresh.run();
+
+    cx.update_window(handle2, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("trust-regenerate", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle2, WAIT, |_, cx| {
+        let this = view2.read(cx);
+        !this.core.trust_busy()
+            && matches!(
+                this.core.trust_status(),
+                workbench_core::TrustStatus::Ready { identity, .. } if identity.generation == 3
+            )
+    })
+    .await;
+    let (fp3_hex, fp3_fmt) = view2.read_with(cx, |this, _| {
+        let id = this.core.trust_status().identity().unwrap();
+        (
+            id.fingerprint_sha256.clone(),
+            id.formatted_fingerprint.clone(),
+        )
+    });
+
+    view2.update(cx, |this, cx| {
+        this.finish_trust_refresh(stale_missing_outcome, cx);
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle2, |_, window, cx| {
+        window.render_frame(cx);
+        let fp_el = window.find("trust-fingerprint");
+        assert!(
+            fp_el.label().is_some_and(|l| l.contains(&fp3_fmt)),
+            "displayed fingerprint must stay on gen #3 after stale missing-key refresh: {:?}",
+            fp_el.label()
+        );
+        let status_el = window.find("trust-status");
+        assert!(
+            status_el.label().is_some_and(|l| l.contains("ready")),
+            "status must stay ready on gen #3: {:?}",
+            status_el.label()
+        );
+        window.click("trust-copy-fp", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let copied3 = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied3.as_deref(), Some(fp3_fmt.as_str()));
+
+    let export_gen3 = fixture.dir.join("stale-refresh-gen3.crt");
+    view2.update(cx, |this, cx| {
+        this.export_ca_cert_to(&export_gen3, workbench_core::ExportFormat::Pem, cx);
+    });
+    cx.wait_for(handle2, WAIT, |_, _| export_gen3.exists())
+        .await;
+    let exported_gen3 = std::fs::read(&export_gen3).unwrap();
+    workbench_core::trust::verify_public_export_bytes(
+        &exported_gen3,
+        workbench_core::ExportFormat::Pem,
+        &fp3_hex,
+    )
+    .unwrap();
 }
 
 // --- Diagnostic privacy regression (docs/specs/capture.md) -------------------

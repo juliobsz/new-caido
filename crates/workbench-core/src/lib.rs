@@ -10,10 +10,13 @@ pub mod browse;
 pub mod capture;
 pub mod fixture;
 pub mod project;
+pub mod trust;
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(any(test, feature = "test-faults"))]
 pub use capture::StorageFaults;
@@ -32,6 +35,12 @@ pub use project::{
     MessageState, NewBody, NewConnection, NewRequest, NewResponse, PROJECT_FORMAT_VERSION, Project,
     ProjectError, ProjectId, ProjectInfo, ProjectReader, RECOVERY_INTERRUPTED_REASON, ReadStats,
     RecoveryReport, RevisionId, StartedExchange, StartedResponse, TerminalOutcome,
+};
+pub use trust::{
+    CaIdentity, CaSummary, CredentialStore, CredentialStoreError, CredentialStoreErrorKind,
+    DEFAULT_CREDENTIAL_NAMESPACE, ExportFormat, ExportedCertificate, MemoryCredentialStore,
+    PlatformCredentialStore, TrustAction, TrustError, TrustJob, TrustJobOutcome, TrustRefreshJob,
+    TrustRefreshOutcome, TrustStatus,
 };
 
 use capture::ActiveCapture;
@@ -53,12 +62,15 @@ pub enum ProjectAction {
 pub struct ProjectJob {
     previous: Option<Project>,
     active_capture: Option<ActiveCapture>,
+    credential_store: Arc<dyn CredentialStore>,
     action: ProjectAction,
 }
 
 impl ProjectJob {
     /// Stops any active capture listener, closes the previously open project,
     /// then creates or opens the requested one unless that close failed.
+    /// Also evaluates any recorded project CA against the configured credential
+    /// store off the UI thread.
     pub fn run(self) -> ProjectJobOutcome {
         let (stopped_capture, previous) = match self.active_capture {
             Some(capture) => {
@@ -78,11 +90,19 @@ impl ProjectJob {
             ProjectAction::Create(path) => Some(Project::create(path)),
             ProjectAction::Open(path) => Some(Project::open(path)),
         };
+        let trust_status = match &opened {
+            Some(Ok(project)) => {
+                let identity = project.read_ca_identity().ok().flatten();
+                trust::evaluate_trust_status(identity.as_ref(), self.credential_store.as_ref())
+            }
+            _ => TrustStatus::NoProject,
+        };
         ProjectJobOutcome {
             action: self.action,
             stopped_capture,
             closed,
             opened,
+            trust_status,
         }
     }
 }
@@ -95,6 +115,7 @@ pub struct ProjectJobOutcome {
     stopped_capture: Option<CaptureStopReport>,
     closed: Option<(ProjectInfo, Result<(), ProjectError>)>,
     opened: Option<Result<Project, ProjectError>>,
+    trust_status: TrustStatus,
 }
 
 fn file_name(path: &Path) -> String {
@@ -276,6 +297,10 @@ pub enum CoreNotification {
         session_id: u64,
         message: String,
     },
+    TrustUpdated {
+        project_id: ProjectId,
+        status: TrustStatus,
+    },
 }
 
 /// Result of draining queued notifications from the core.
@@ -292,6 +317,9 @@ pub struct WorkbenchSnapshot {
     pub project: ProjectState,
     pub listener: ListenerState,
     pub listener_error: Option<String>,
+    pub trust: TrustStatus,
+    pub trust_busy: bool,
+    pub trust_error: Option<String>,
     pub filter_query: String,
     pub exchange_count: usize,
     pub empty_history: EmptyHistoryReason,
@@ -304,12 +332,26 @@ pub struct WorkbenchSnapshot {
 pub struct WorkbenchCore {
     project: Option<Project>,
     /// Identity of the open project, retained while `project` is loaned to an
-    /// active capture session or start/stop transition.
+    /// active capture session, trust mutation, or start/stop transition.
     open_project_info: Option<ProjectInfo>,
     last_recovery_report: Option<RecoveryReport>,
     pre_upgrade_backup: Option<PathBuf>,
     /// Activity of the project job in flight, if any.
     project_job: Option<String>,
+    /// OS credential store used for local project CA private material.
+    credential_store: Arc<dyn CredentialStore>,
+    /// Current trust state of the open project's local CA.
+    trust: TrustStatus,
+    /// Monotonic epoch bumped whenever project or CA mutation state transitions,
+    /// invalidating in-flight read-only trust refreshes started before it.
+    trust_epoch: u64,
+    /// Monotonic identifier of the most recently started trust refresh job so
+    /// out-of-order refresh completions cannot overwrite a newer check.
+    latest_trust_refresh: AtomicU64,
+    /// Activity of the trust mutation job in flight, if any.
+    trust_job: Option<String>,
+    /// Latest actionable trust operation error, kept visible until cleared.
+    trust_error: Option<String>,
     listener: ListenerState,
     /// Latest capture listener bind or runtime failure, kept visible after stop.
     listener_error: Option<String>,
@@ -335,14 +377,36 @@ impl Default for WorkbenchCore {
 
 impl WorkbenchCore {
     /// Creates a new headless workbench core with default bounded notification
-    /// capacity.
+    /// capacity and the native OS credential store.
     pub fn new() -> Self {
-        Self::with_notification_capacity(DEFAULT_NOTIFICATION_CAPACITY)
+        Self::with_notification_capacity_and_store(
+            DEFAULT_NOTIFICATION_CAPACITY,
+            Arc::new(PlatformCredentialStore::new()),
+        )
     }
 
-    /// Creates a new headless workbench core with a bounded notification queue.
-    /// A requested capacity of `0` is clamped to `1`.
+    /// Creates a new headless workbench core with a custom [`CredentialStore`]
+    /// (for isolated test namespaces or deterministic simulated stores).
+    pub fn with_credential_store(credential_store: Arc<dyn CredentialStore>) -> Self {
+        Self::with_notification_capacity_and_store(DEFAULT_NOTIFICATION_CAPACITY, credential_store)
+    }
+
+    /// Creates a new headless workbench core with a bounded notification queue
+    /// and the native OS credential store. A requested capacity of `0` is
+    /// clamped to `1`.
     pub fn with_notification_capacity(capacity: usize) -> Self {
+        Self::with_notification_capacity_and_store(
+            capacity,
+            Arc::new(PlatformCredentialStore::new()),
+        )
+    }
+
+    /// Creates a new headless workbench core with a bounded notification queue
+    /// and an explicit [`CredentialStore`].
+    pub fn with_notification_capacity_and_store(
+        capacity: usize,
+        credential_store: Arc<dyn CredentialStore>,
+    ) -> Self {
         let notification_capacity = capacity.max(1);
         Self {
             project: None,
@@ -350,6 +414,12 @@ impl WorkbenchCore {
             last_recovery_report: None,
             pre_upgrade_backup: None,
             project_job: None,
+            credential_store,
+            trust: TrustStatus::NoProject,
+            trust_epoch: 0,
+            latest_trust_refresh: AtomicU64::new(0),
+            trust_job: None,
+            trust_error: None,
             listener: ListenerState::Stopped,
             listener_error: None,
             next_capture_session: 0,
@@ -382,6 +452,9 @@ impl WorkbenchCore {
             project: self.project_state(),
             listener: self.listener.clone(),
             listener_error: self.listener_error.clone(),
+            trust: self.trust.clone(),
+            trust_busy: self.trust_job.is_some(),
+            trust_error: self.trust_error.clone(),
             filter_query: self.filter_query.clone(),
             exchange_count: self.exchange_count,
             empty_history,
@@ -453,6 +526,265 @@ impl WorkbenchCore {
         self.project_job.is_some()
     }
 
+    /// Whether a trust mutation job is currently running.
+    pub fn trust_busy(&self) -> bool {
+        self.trust_job.is_some()
+    }
+
+    /// Current local CA trust status of the open project.
+    pub fn trust_status(&self) -> &TrustStatus {
+        &self.trust
+    }
+
+    /// Latest actionable trust operation error, if any.
+    pub fn trust_error(&self) -> Option<&str> {
+        self.trust_error.as_deref()
+    }
+
+    /// Records a trust UI/export error so it remains visible in the snapshot.
+    pub fn record_trust_error(&mut self, message: impl Into<String>) {
+        let msg = message.into();
+        self.trust_error = Some(msg.clone());
+        self.status_line = msg;
+    }
+
+    /// Clears the latest trust operation error notice.
+    pub fn clear_trust_error(&mut self) {
+        self.trust_error = None;
+    }
+
+    /// Returns a handle to the configured credential store.
+    pub fn credential_store(&self) -> &Arc<dyn CredentialStore> {
+        &self.credential_store
+    }
+
+    /// Reads the open project's public local CA metadata, if configured.
+    /// Works even while a capture listener is active via a read-only WAL
+    /// connection.
+    pub fn project_ca_identity(&self) -> Result<Option<CaIdentity>, ProjectError> {
+        match &self.project {
+            Some(project) if self.project_job.is_none() && self.trust_job.is_none() => {
+                project.read_ca_identity()
+            }
+            _ => self.open_reader()?.read_ca_identity(),
+        }
+    }
+
+    /// Creates a new per-project local CA identity synchronously. Refuses if
+    /// the project already has a CA (use [`regenerate_project_ca`] instead).
+    ///
+    /// [`regenerate_project_ca`]: Self::regenerate_project_ca
+    pub fn create_project_ca(&mut self) -> Result<CaIdentity, TrustError> {
+        let job = self.begin_create_ca()?;
+        self.finish_trust_job(job.run())
+    }
+
+    /// Explicitly regenerates (or rebinds) the open project's local CA
+    /// identity synchronously. Changes the SHA-256 fingerprint and allocates a
+    /// fresh OS credential reference without deleting prior references.
+    pub fn regenerate_project_ca(&mut self) -> Result<CaIdentity, TrustError> {
+        let job = self.begin_regenerate_ca()?;
+        self.finish_trust_job(job.run())
+    }
+
+    /// Re-evaluates the open project's CA trust status against the OS
+    /// credential store synchronously.
+    pub fn refresh_trust_status(&mut self) -> Result<TrustStatus, TrustError> {
+        let job = self.begin_refresh_trust()?;
+        Ok(self.finish_trust_refresh(job.run()))
+    }
+
+    /// Begins creating the open project's local CA off the UI thread.
+    pub fn begin_create_ca(&mut self) -> Result<TrustJob, TrustError> {
+        self.begin_trust_job(TrustAction::Create)
+    }
+
+    /// Begins explicitly regenerating/rebinding the open project's local CA
+    /// off the UI thread.
+    pub fn begin_regenerate_ca(&mut self) -> Result<TrustJob, TrustError> {
+        self.begin_trust_job(TrustAction::Regenerate)
+    }
+
+    fn begin_trust_job(&mut self, action: TrustAction) -> Result<TrustJob, TrustError> {
+        if let Some(running) = &self.project_job {
+            let err = TrustError::ActionInProgress {
+                running: running.clone(),
+            };
+            self.trust_error = Some(err.to_string());
+            self.status_line = err.to_string();
+            return Err(err);
+        }
+        if let Some(running) = &self.trust_job {
+            let err = TrustError::ActionInProgress {
+                running: running.clone(),
+            };
+            self.trust_error = Some(err.to_string());
+            self.status_line = err.to_string();
+            return Err(err);
+        }
+        if self.listener != ListenerState::Stopped {
+            let err = TrustError::ActionInProgress {
+                running: format!("{} (stop capture first)", self.listener.label()),
+            };
+            self.trust_error = Some(err.to_string());
+            self.status_line = err.to_string();
+            return Err(err);
+        }
+        let project = self.project.take().ok_or_else(|| {
+            let err = TrustError::NoOpenProject;
+            self.trust_error = Some(err.to_string());
+            self.status_line = err.to_string();
+            err
+        })?;
+        let activity = match action {
+            TrustAction::Create => "Creating local project CA…".to_string(),
+            TrustAction::Regenerate => "Regenerating local project CA…".to_string(),
+        };
+        self.trust_epoch = self.trust_epoch.wrapping_add(1);
+        self.trust_job = Some(activity.clone());
+        self.status_line = activity;
+        Ok(TrustJob {
+            project,
+            store: Arc::clone(&self.credential_store),
+            action,
+        })
+    }
+
+    /// Applies the outcome of a [`TrustJob`] run off the UI thread.
+    pub fn finish_trust_job(&mut self, outcome: TrustJobOutcome) -> Result<CaIdentity, TrustError> {
+        self.trust_job = None;
+        self.trust_epoch = self.trust_epoch.wrapping_add(1);
+        let project_id = outcome.project.info().id.clone();
+        self.project = Some(outcome.project);
+        self.trust = outcome.status.clone();
+        match outcome.result {
+            Ok(identity) => {
+                self.trust_error = None;
+                self.status_line = match outcome.action {
+                    TrustAction::Create => format!(
+                        "Created local project CA #{} · SHA-256 {}. Export the public certificate to trust it in a disposable browser profile.",
+                        identity.generation,
+                        identity.short_fingerprint()
+                    ),
+                    TrustAction::Regenerate => format!(
+                        "Regenerated local project CA #{} · new SHA-256 {}. Export the new public certificate and update trust in your disposable browser profile.",
+                        identity.generation,
+                        identity.short_fingerprint()
+                    ),
+                };
+                self.push_notification(CoreNotification::TrustUpdated {
+                    project_id,
+                    status: self.trust.clone(),
+                });
+                Ok(identity)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.trust_error = Some(msg.clone());
+                self.status_line = msg;
+                self.push_notification(CoreNotification::TrustUpdated {
+                    project_id,
+                    status: self.trust.clone(),
+                });
+                Err(err)
+            }
+        }
+    }
+
+    /// Begins a read-only credential-store status check off the UI thread.
+    pub fn begin_refresh_trust(&self) -> Result<TrustRefreshJob, TrustError> {
+        if let Some(running) = &self.project_job {
+            return Err(TrustError::ActionInProgress {
+                running: running.clone(),
+            });
+        }
+        if let Some(running) = &self.trust_job {
+            return Err(TrustError::ActionInProgress {
+                running: running.clone(),
+            });
+        }
+        let info = self
+            .open_project_info
+            .as_ref()
+            .ok_or(TrustError::NoOpenProject)?;
+        let identity = self
+            .project_ca_identity()
+            .map_err(|source| TrustError::Storage {
+                source: Box::new(source),
+                credential_cleanup_error: None,
+            })?;
+        let refresh_id = self
+            .latest_trust_refresh
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        Ok(TrustRefreshJob {
+            project_id: info.id.clone(),
+            trust_epoch: self.trust_epoch,
+            refresh_id,
+            identity,
+            store: Arc::clone(&self.credential_store),
+        })
+    }
+
+    /// Applies the outcome of a [`TrustRefreshJob`], discarding stale results
+    /// from an earlier project, a superseded refresh, or a trust state that has
+    /// since changed (for example due to CA creation or regeneration).
+    pub fn finish_trust_refresh(&mut self, outcome: TrustRefreshOutcome) -> TrustStatus {
+        if self.project_job.is_some()
+            || self.trust_job.is_some()
+            || self.open_project_info.as_ref().map(|i| &i.id) != Some(&outcome.project_id)
+            || outcome.trust_epoch != self.trust_epoch
+            || outcome.refresh_id != self.latest_trust_refresh.load(Ordering::Acquire)
+        {
+            return self.trust.clone();
+        }
+        self.trust = outcome.status.clone();
+        if matches!(
+            self.trust,
+            TrustStatus::Ready { .. } | TrustStatus::NotConfigured
+        ) {
+            self.trust_error = None;
+        }
+        self.status_line = self.trust.detail_message();
+        self.push_notification(CoreNotification::TrustUpdated {
+            project_id: outcome.project_id,
+            status: self.trust.clone(),
+        });
+        self.trust.clone()
+    }
+
+    /// Exports ONLY the open project's public CA certificate to `path`.
+    /// Never touches or reads private key material.
+    pub fn export_project_ca_certificate(
+        &self,
+        path: impl AsRef<Path>,
+        format: ExportFormat,
+    ) -> Result<ExportedCertificate, TrustError> {
+        if let Some(running) = &self.project_job {
+            return Err(TrustError::ActionInProgress {
+                running: running.clone(),
+            });
+        }
+        if self.open_project_info.is_none() {
+            return Err(TrustError::NoOpenProject);
+        }
+        let identity = self
+            .project_ca_identity()
+            .map_err(|source| TrustError::Storage {
+                source: Box::new(source),
+                credential_cleanup_error: None,
+            })?;
+        trust::export_ca_certificate(identity.as_ref(), path, format)
+    }
+
+    /// Causes the next SQLite `project_ca` write to fail before commit, for
+    /// deterministic partial-failure rollback tests.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn fail_next_ca_store_for_test(&mut self) -> Result<(), ProjectError> {
+        self.project_mut()?.fail_next_ca_store_for_test();
+        Ok(())
+    }
+
     /// Starts one explicit loopback HTTP/1.1 capture listener for the open
     /// project. Blocks on socket bind and runtime init; a UI runs the same
     /// steps through [`begin_start_capture`](Self::begin_start_capture).
@@ -482,6 +814,11 @@ impl WorkbenchCore {
         config: CaptureConfig,
     ) -> Result<CaptureStartJob, CaptureError> {
         if let Some(running) = &self.project_job {
+            return Err(CaptureError::ProjectActionInProgress {
+                running: running.clone(),
+            });
+        }
+        if let Some(running) = &self.trust_job {
             return Err(CaptureError::ProjectActionInProgress {
                 running: running.clone(),
             });
@@ -577,6 +914,11 @@ impl WorkbenchCore {
     /// `Ok(None)` if the listener is already stopped.
     pub fn begin_stop_capture(&mut self) -> Result<Option<CaptureStopJob>, CaptureError> {
         if let Some(running) = &self.project_job {
+            return Err(CaptureError::ProjectActionInProgress {
+                running: running.clone(),
+            });
+        }
+        if let Some(running) = &self.trust_job {
             return Err(CaptureError::ProjectActionInProgress {
                 running: running.clone(),
             });
@@ -784,6 +1126,13 @@ impl WorkbenchCore {
             self.status_line = err.to_string();
             return Err(err);
         }
+        if let Some(running) = &self.trust_job {
+            let err = ProjectError::ActionInProgress {
+                running: running.clone(),
+            };
+            self.status_line = err.to_string();
+            return Err(err);
+        }
         if self.listener.is_transitioning() {
             let err = ProjectError::ActionInProgress {
                 running: self.listener.label(),
@@ -817,10 +1166,14 @@ impl WorkbenchCore {
         self.open_project_info = None;
         self.last_recovery_report = None;
         self.pre_upgrade_backup = None;
+        self.trust = TrustStatus::NoProject;
+        self.trust_epoch = self.trust_epoch.wrapping_add(1);
+        self.trust_error = None;
         self.exchange_count = 0;
         Ok(ProjectJob {
             previous: self.project.take(),
             active_capture,
+            credential_store: Arc::clone(&self.credential_store),
             action,
         })
     }
@@ -835,11 +1188,13 @@ impl WorkbenchCore {
         outcome: ProjectJobOutcome,
     ) -> Result<Option<ProjectInfo>, ProjectError> {
         self.project_job = None;
+        self.trust_epoch = self.trust_epoch.wrapping_add(1);
         let ProjectJobOutcome {
             action,
             stopped_capture,
             closed,
             opened,
+            trust_status,
         } = outcome;
         // An unclean stop of the outgoing session stays visible after the
         // project closes or switches; anything older is cleared.
@@ -910,10 +1265,16 @@ impl WorkbenchCore {
                 self.push_notification(CoreNotification::ProjectOpened {
                     id: info.id.clone(),
                 });
+                self.push_notification(CoreNotification::TrustUpdated {
+                    project_id: info.id.clone(),
+                    status: trust_status.clone(),
+                });
                 self.exchange_count = count;
                 self.open_project_info = Some(info.clone());
                 self.last_recovery_report = Some(recovery);
                 self.pre_upgrade_backup = backup;
+                self.trust = trust_status;
+                self.trust_error = None;
                 self.listener_error = stop_notice;
                 self.project = Some(project);
                 Ok(Some(info))
@@ -1116,6 +1477,11 @@ impl WorkbenchCore {
 
     fn project_mut(&mut self) -> Result<&mut Project, ProjectError> {
         if let Some(running) = &self.project_job {
+            return Err(ProjectError::ActionInProgress {
+                running: running.clone(),
+            });
+        }
+        if let Some(running) = &self.trust_job {
             return Err(ProjectError::ActionInProgress {
                 running: running.clone(),
             });
