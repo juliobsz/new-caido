@@ -48,14 +48,17 @@ pub use exchange::{
     ErrorCategory, ExchangeDetail, ExchangeId, ExchangeState, ExchangeSummary, FinishExchange,
     FinishMessage, HeaderFidelity, HeaderField, ListOrder, MAX_BODY_CHUNK_SIZE, MessageDirection,
     MessageRevision, MessageState, NewBody, NewConnection, NewRequest, NewResponse,
-    RECOVERY_INTERRUPTED_REASON, RecoveryReport, RevisionId, StartedExchange, StartedResponse,
-    TerminalOutcome,
+    RECOVERY_INTERRUPTED_REASON, ReadStats, RecoveryReport, RevisionId, StartedExchange,
+    StartedResponse, TerminalOutcome,
 };
 pub use storage::{LOCK_SUFFIX, is_user_private};
 
-use exchange::{REQUIRED_V2_TABLES, SCHEMA_V2_EXTENSIONS};
+use exchange::{REQUIRED_V2_TABLES, ReadCounters, SCHEMA_V2_EXTENSIONS};
 use inspect::{Verdict, sidecar};
 use storage::WriterLock;
+
+#[cfg(test)]
+pub(crate) use exchange::list_exchanges_query;
 
 /// Oldest schema version this build can open and upgrade.
 pub const MIN_SUPPORTED_FORMAT_VERSION: u32 = 1;
@@ -327,6 +330,7 @@ impl std::error::Error for ProjectError {
 pub struct ProjectReader {
     conn: Connection,
     info: ProjectInfo,
+    counters: ReadCounters,
 }
 
 impl fmt::Debug for ProjectReader {
@@ -356,11 +360,18 @@ impl ProjectReader {
         limit: Option<usize>,
         cursor_seq: Option<i64>,
     ) -> Result<Vec<ExchangeSummary>, ProjectError> {
-        exchange::list_exchanges(&self.conn, &self.info.path, order, limit, cursor_seq)
+        exchange::list_exchanges(
+            &self.conn,
+            &self.info.path,
+            order,
+            limit,
+            cursor_seq,
+            &self.counters,
+        )
     }
 
     pub fn read_exchange(&self, exchange_id: ExchangeId) -> Result<ExchangeDetail, ProjectError> {
-        exchange::read_exchange(&self.conn, &self.info.path, exchange_id)
+        exchange::read_exchange(&self.conn, &self.info.path, exchange_id, &self.counters)
     }
 
     pub fn read_body_meta(&self, body_id: BodyId) -> Result<BodyMeta, ProjectError> {
@@ -377,13 +388,37 @@ impl ProjectReader {
         offset: u64,
         len: usize,
     ) -> Result<BodyRange, ProjectError> {
-        exchange::read_body_range(&self.conn, &self.info.path, body_id, offset, len)
+        exchange::read_body_range(
+            &self.conn,
+            &self.info.path,
+            body_id,
+            offset,
+            len,
+            &self.counters,
+        )
+    }
+
+    /// Cumulative read activity on this connection since it was opened.
+    pub fn read_stats(&self) -> ReadStats {
+        self.counters.snapshot()
     }
 
     pub fn close(self) -> Result<(), ProjectError> {
-        let Self { conn, info } = self;
+        let Self {
+            conn,
+            info,
+            counters: _,
+        } = self;
         conn.close()
             .map_err(|(_, err)| ProjectError::sqlite(&info.path, err))
+    }
+}
+
+#[cfg(test)]
+impl ProjectReader {
+    /// The reader's SQLite connection, for test probes such as an authorizer.
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 }
 
@@ -400,6 +435,7 @@ pub struct Project {
     info: ProjectInfo,
     recovery_report: RecoveryReport,
     pre_upgrade_backup: Option<PathBuf>,
+    counters: ReadCounters,
 }
 
 impl fmt::Debug for Project {
@@ -435,6 +471,7 @@ impl Project {
                 info,
                 recovery_report: RecoveryReport::default(),
                 pre_upgrade_backup: None,
+                counters: ReadCounters::default(),
             }),
             Err(err) => {
                 // The file and sidecars were created by this call under the
@@ -468,6 +505,7 @@ impl Project {
                 info,
                 recovery_report,
                 pre_upgrade_backup,
+                counters: ReadCounters::default(),
             }),
             Err(err) => {
                 // SQLite refused what the preflight accepted (or migration
@@ -518,6 +556,7 @@ impl Project {
         Ok(ProjectReader {
             conn,
             info: self.info.clone(),
+            counters: ReadCounters::default(),
         })
     }
 
@@ -608,13 +647,20 @@ impl Project {
         limit: Option<usize>,
         cursor_seq: Option<i64>,
     ) -> Result<Vec<ExchangeSummary>, ProjectError> {
-        exchange::list_exchanges(&self.conn, &self.info.path, order, limit, cursor_seq)
+        exchange::list_exchanges(
+            &self.conn,
+            &self.info.path,
+            order,
+            limit,
+            cursor_seq,
+            &self.counters,
+        )
     }
 
     /// Reads exchange metadata, request revision and optional response revision
     /// (with ordered headers and body metadata) without loading body chunk bytes.
     pub fn read_exchange(&self, exchange_id: ExchangeId) -> Result<ExchangeDetail, ProjectError> {
-        exchange::read_exchange(&self.conn, &self.info.path, exchange_id)
+        exchange::read_exchange(&self.conn, &self.info.path, exchange_id, &self.counters)
     }
 
     /// Reads body metadata independently of its chunk bytes.
@@ -635,7 +681,19 @@ impl Project {
         offset: u64,
         len: usize,
     ) -> Result<BodyRange, ProjectError> {
-        exchange::read_body_range(&self.conn, &self.info.path, body_id, offset, len)
+        exchange::read_body_range(
+            &self.conn,
+            &self.info.path,
+            body_id,
+            offset,
+            len,
+            &self.counters,
+        )
+    }
+
+    /// Cumulative read activity on the writer connection since open.
+    pub fn read_stats(&self) -> ReadStats {
+        self.counters.snapshot()
     }
 
     /// Closes the database, checkpointing the WAL, then releases the claim.
@@ -646,6 +704,7 @@ impl Project {
             info,
             recovery_report: _,
             pre_upgrade_backup: _,
+            counters: _,
         } = self;
         conn.close()
             .map_err(|(_, err)| ProjectError::sqlite(&info.path, err))

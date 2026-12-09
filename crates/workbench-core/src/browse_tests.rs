@@ -1,0 +1,636 @@
+//! Store-backed tests of [`BrowseSession`] (M1.3): paging reads no body
+//! chunks at the SQL level, selection reads headers first and then one
+//! bounded window, results are tagged and discarded when stale, and stored
+//! bytes and partial/missing states survive reopen.
+//!
+//! The SQLite authorizer probe follows Gemini's `m13-page-reads-04484a9`
+//! experiment: the authorizer runs when a statement is prepared, and this
+//! crate prepares every statement per call (no statement cache), so each read
+//! is checked.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::{env, fs, process};
+
+use rusqlite::ErrorCode;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+use super::*;
+use crate::fixture::{self, DEFAULT_SEED, StoreOptions, StoredShape};
+use crate::project::list_exchanges_query;
+use crate::{
+    BodyCaptureLayer, FinishExchange, FinishMessage, HeaderFidelity, HeaderField, NewBody,
+    NewRequest, NewResponse, Project, ProjectReader, StartedExchange,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = env::temp_dir().join(format!(
+            "wb-m13-{tag}-{}-{}",
+            process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Records every table read a statement prepares on a reader connection and
+/// optionally denies `body_chunks`.
+#[derive(Clone, Default)]
+struct ReadProbe {
+    state: Arc<Mutex<ProbeLog>>,
+}
+
+#[derive(Default)]
+struct ProbeLog {
+    deny_body_chunks: bool,
+    exchanges_reads: usize,
+    headers_reads: usize,
+    body_chunk_reads: usize,
+}
+
+impl ReadProbe {
+    fn attach(reader: &mut ProjectReader) -> Self {
+        let probe = Self::default();
+        let state = Arc::clone(&probe.state);
+        reader
+            .connection_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Read { table_name, .. } = ctx.action {
+                    let mut log = state.lock().unwrap();
+                    match table_name {
+                        "exchanges" => log.exchanges_reads += 1,
+                        "message_headers" => log.headers_reads += 1,
+                        "body_chunks" => {
+                            log.body_chunk_reads += 1;
+                            if log.deny_body_chunks {
+                                return Authorization::Deny;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        probe
+    }
+
+    fn deny_body_chunks(&self, deny: bool) {
+        self.state.lock().unwrap().deny_body_chunks = deny;
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        let log = self.state.lock().unwrap();
+        (log.exchanges_reads, log.headers_reads, log.body_chunk_reads)
+    }
+}
+
+fn is_auth_denied(err: &ProjectError) -> bool {
+    matches!(
+        err,
+        ProjectError::Storage { source, .. }
+            if source.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied)
+    )
+}
+
+/// Bytes of the large probe body: NUL and 0xFF runs, and a two-byte UTF-8
+/// character straddling the first window boundary.
+fn probe_body(len: usize) -> Vec<u8> {
+    let mut body = vec![0u8; len];
+    fixture::binary_bytes(DEFAULT_SEED, 0, &mut body);
+    body[BODY_WINDOW_LEN - 1] = 0xC3;
+    body[BODY_WINDOW_LEN] = 0xA9;
+    body
+}
+
+fn store_exchange(
+    project: &mut Project,
+    path: &str,
+    response: Option<&[u8]>,
+    request_body: Option<&[u8]>,
+) -> StartedExchange {
+    let started = project
+        .begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "POST".to_string(),
+            authority: "probe.test".to_string(),
+            path: path.to_string(),
+            protocol_version: "HTTP/1.1".to_string(),
+            headers: vec![
+                HeaderField::text("Host", "probe.test"),
+                HeaderField::text("Set-Cookie", "a=1"),
+                HeaderField::text("set-cookie", "b=2"),
+                HeaderField::new("X-Raw", b"\xff\x00raw".to_vec()),
+            ],
+            fidelity: HeaderFidelity::ParsedFields,
+            started_at_ms: 1,
+            body: request_body.map(|_| NewBody::new(BodyCaptureLayer::SyntheticUnframed)),
+        })
+        .unwrap();
+    if let (Some(id), Some(bytes)) = (started.request_body_id, request_body) {
+        project.append_body_bytes(id, bytes).unwrap();
+    }
+    project
+        .finish_message(started.request_revision_id, &FinishMessage::complete())
+        .unwrap();
+    if let Some(bytes) = response {
+        let resp = project
+            .begin_response(
+                started.exchange_id,
+                &NewResponse {
+                    status_code: 200,
+                    reason_phrase: Some("OK".to_string()),
+                    protocol_version: "HTTP/1.1".to_string(),
+                    headers: vec![HeaderField::text(
+                        "Content-Type",
+                        "application/octet-stream",
+                    )],
+                    fidelity: HeaderFidelity::ParsedFields,
+                    recorded_at_ms: 2,
+                    body: Some(NewBody::new(BodyCaptureLayer::SyntheticUnframed)),
+                },
+            )
+            .unwrap();
+        if !bytes.is_empty() {
+            project
+                .append_body_bytes(resp.body_id.unwrap(), bytes)
+                .unwrap();
+        }
+        project
+            .finish_message(resp.revision_id, &FinishMessage::complete())
+            .unwrap();
+    }
+    project
+        .finish_exchange(
+            started.exchange_id,
+            &FinishExchange::complete(Some(3), Some(2)),
+        )
+        .unwrap();
+    started
+}
+
+/// Pages the whole history through the session, letting `between_pages` run
+/// after every page.
+fn page_all(
+    session: &mut BrowseSession,
+    reader: &ProjectReader,
+    mut between_pages: impl FnMut(usize),
+) {
+    while let Some(request) = session.next_page_request() {
+        let result = request.run(reader);
+        assert_eq!(session.accept_page(request, result), Accepted::Applied);
+        assert!(session.page_error().is_none(), "{:?}", session.page_error());
+        between_pages(session.pages_loaded());
+    }
+}
+
+#[test]
+fn paging_reads_no_body_chunks_and_selection_reads_one_bounded_window() {
+    let dir = TempDir::new("reads");
+    let mut project = Project::create(dir.0.join("reads.wbproj")).unwrap();
+    let options = StoreOptions {
+        seed: DEFAULT_SEED,
+        rows: 300,
+        large_bodies: false,
+        leave_last_active: false,
+    };
+    fixture::store_history(&mut project, &options).unwrap();
+    let body = probe_body(3 * BODY_WINDOW_LEN + 100);
+    let large = store_exchange(&mut project, "/large", Some(&body), Some(b"req\0\xff"));
+    let total = project.exchange_count().unwrap();
+
+    let mut reader = project.open_reader().unwrap();
+    let probe = ReadProbe::attach(&mut reader);
+    probe.deny_body_chunks(true);
+
+    // Page the whole history while the writer keeps inserting exchanges.
+    let mut session = BrowseSession::with_residency(1, project.info().id.clone(), 25, usize::MAX);
+    let mut inserted = Vec::new();
+    page_all(&mut session, &reader, |page| {
+        if page % 3 == 1 {
+            inserted.push(store_exchange(&mut project, "/late", Some(b"late"), None));
+        }
+    });
+    assert!(session.exhausted());
+    assert!(session.pages_loaded() > 10);
+    assert_eq!(session.row_count(), total, "no duplicates or skips");
+    assert_eq!(session.high_water(), Some(large.seq));
+    let seqs: Vec<i64> = (0..session.row_count())
+        .filter_map(|i| session.row(i).map(|r| r.seq))
+        .collect();
+    assert_eq!(seqs.len(), session.resident_rows());
+    assert!(seqs.windows(2).all(|w| w[0] > w[1]), "strictly descending");
+    assert_eq!(seqs.last(), Some(&1));
+    assert!(!inserted.is_empty());
+    for late in &inserted {
+        assert!(late.seq > large.seq);
+        assert_eq!(session.row_of(late.exchange_id), None);
+    }
+
+    let (exchange_reads, header_reads, chunk_reads) = probe.counts();
+    assert!(exchange_reads > 0, "the probe observed the paging queries");
+    assert_eq!(header_reads, 0, "paging reads no header rows");
+    assert_eq!(chunk_reads, 0, "paging prepared no body_chunks statement");
+    let stats = reader.read_stats();
+    assert_eq!(stats.summary_rows, total as u64);
+    assert_eq!(stats.body_chunk_rows, 0);
+    assert_eq!(stats.body_range_reads, 0);
+
+    // Selection reads headers and body metadata, still with no body chunk.
+    let detail_request = session.select(Some(large.exchange_id)).unwrap();
+    let detail = detail_request.run(&reader);
+    let (accepted, window_request) = session.accept_detail(detail_request, detail);
+    assert_eq!(accepted, Accepted::Applied);
+    let (_, header_reads, chunk_reads) = probe.counts();
+    assert!(header_reads > 0);
+    assert_eq!(chunk_reads, 0, "headers load before any body chunk");
+    assert_eq!(reader.read_stats().body_chunk_rows, 0);
+    let DetailPane::Loaded(loaded) = session.detail() else {
+        panic!("detail not loaded: {:?}", session.detail());
+    };
+    assert_eq!(loaded.direction, MessageDirection::Response);
+    let names: Vec<&str> = loaded
+        .detail
+        .request
+        .headers
+        .iter()
+        .map(|h| h.name.as_str())
+        .collect();
+    assert_eq!(names, ["Host", "Set-Cookie", "set-cookie", "X-Raw"]);
+    assert_eq!(loaded.detail.request.headers[3].value, b"\xff\x00raw");
+
+    // The first body read is one bounded window, after the headers.
+    let window_request = window_request.expect("a window is requested after the headers");
+    assert_eq!(
+        (window_request.offset, window_request.len),
+        (0, BODY_WINDOW_LEN)
+    );
+    let denied = window_request.run(&reader).unwrap_err();
+    assert!(is_auth_denied(&denied), "positive control: {denied}");
+    probe.deny_body_chunks(false);
+    let window = window_request.run(&reader);
+    assert_eq!(
+        session.accept_window(window_request, window),
+        Accepted::Applied
+    );
+    let stats = reader.read_stats();
+    assert_eq!(stats.body_bytes, BODY_WINDOW_LEN as u64);
+    assert!(stats.body_chunk_rows > 0);
+    assert!(
+        stats.body_chunk_rows <= 2,
+        "only the chunks under one window"
+    );
+
+    let DetailPane::Loaded(loaded) = session.detail() else {
+        unreachable!()
+    };
+    let BodyPane::Ready(window) = &loaded.body else {
+        panic!("window not ready: {:?}", loaded.body);
+    };
+    assert_eq!(window.bytes, &body[..BODY_WINDOW_LEN]);
+    assert_eq!(window.committed_len, body.len() as u64);
+    assert_eq!(window.completeness, BodyCompleteness::Complete);
+    assert_eq!(window.text.trailing_incomplete, 1);
+    assert!(window.hex_row(1).starts_with("00000010  "));
+
+    // Later windows keep byte identity and absolute alignment.
+    let mut rebuilt = window.bytes.clone();
+    while let Some(next) = session.step_window(1) {
+        let result = next.run(&reader);
+        assert_eq!(session.accept_window(next, result), Accepted::Applied);
+        let DetailPane::Loaded(loaded) = session.detail() else {
+            unreachable!()
+        };
+        let BodyPane::Ready(window) = &loaded.body else {
+            unreachable!()
+        };
+        assert_eq!(window.offset, rebuilt.len() as u64);
+        if window.offset == BODY_WINDOW_LEN as u64 {
+            assert_eq!(window.text.leading_continuation, 1);
+        }
+        rebuilt.extend_from_slice(&window.bytes);
+    }
+    assert_eq!(rebuilt, body);
+
+    // The request body is a separate window of the request revision.
+    let request_window = session
+        .set_direction(MessageDirection::Request)
+        .expect("request body window");
+    let result = request_window.run(&reader);
+    assert_eq!(
+        session.accept_window(request_window, result),
+        Accepted::Applied
+    );
+    let DetailPane::Loaded(loaded) = session.detail() else {
+        unreachable!()
+    };
+    let BodyPane::Ready(window) = &loaded.body else {
+        unreachable!()
+    };
+    assert_eq!(window.bytes, b"req\0\xff");
+    assert_eq!(window.text.rows, ["req\u{2400}\u{FFFD}"]);
+    assert_eq!(window.text.decode_errors, 1);
+}
+
+#[test]
+fn stale_results_are_discarded_and_empty_bodies_stay_distinct() {
+    let dir = TempDir::new("stale");
+    let mut project = Project::create(dir.0.join("stale.wbproj")).unwrap();
+    let a = store_exchange(&mut project, "/a", Some(&[1u8; 100]), None);
+    let b = store_exchange(&mut project, "/b", Some(&[2u8; 200]), None);
+    let empty = store_exchange(&mut project, "/empty", Some(&[]), None);
+    let reader = project.open_reader().unwrap();
+    let project_id = project.info().id.clone();
+
+    let mut session = BrowseSession::new(7, project_id.clone(), 10);
+    let page = session.next_page_request().unwrap();
+    let result = page.run(&reader);
+    session.accept_page(page, result);
+    assert_eq!(session.row_count(), 3);
+    assert_eq!(
+        session.select(Some(a.exchange_id)),
+        Some(DetailRequest {
+            session: 7,
+            generation: 1,
+            exchange_id: a.exchange_id,
+        })
+    );
+
+    // A late page from another session is ignored.
+    let foreign = PageRequest {
+        session: 6,
+        page: 0,
+        before_seq: None,
+        limit: 10,
+    };
+    let result = foreign.run(&reader);
+    assert_eq!(session.accept_page(foreign, result), Accepted::Stale);
+    assert_eq!(session.row_count(), 3);
+
+    // Selecting B before A's detail arrives makes A's detail stale.
+    let request_a = DetailRequest {
+        session: 7,
+        generation: 1,
+        exchange_id: a.exchange_id,
+    };
+    let request_b = session.select(Some(b.exchange_id)).unwrap();
+    let detail_a = request_a.run(&reader);
+    assert_eq!(
+        session.accept_detail(request_a, detail_a).0,
+        Accepted::Stale
+    );
+    assert!(
+        matches!(session.detail(), DetailPane::Loading { exchange_id } if *exchange_id == b.exchange_id)
+    );
+    let detail_b = request_b.run(&reader);
+    let (accepted, window_b) = session.accept_detail(request_b, detail_b);
+    assert_eq!(accepted, Accepted::Applied);
+    let window_b = window_b.unwrap();
+
+    // Switching direction makes B's response window stale; B has no request
+    // body, which is shown as absent, not as loading or empty.
+    assert_eq!(session.set_direction(MessageDirection::Request), None);
+    let result = window_b.run(&reader);
+    assert_eq!(session.accept_window(window_b, result), Accepted::Stale);
+    let DetailPane::Loaded(loaded) = session.detail() else {
+        unreachable!()
+    };
+    assert!(matches!(&loaded.body, BodyPane::Absent(text) if text == "The request has no body."));
+
+    // A zero-length body needs no read and is shown as empty.
+    let request = session.select(Some(empty.exchange_id)).unwrap();
+    let detail = request.run(&reader);
+    let (_, window) = session.accept_detail(request, detail);
+    assert_eq!(window, None);
+    let DetailPane::Loaded(loaded) = session.detail() else {
+        unreachable!()
+    };
+    assert_eq!(loaded.body, BodyPane::Empty);
+
+    // A window for a previous selection is stale even if it targets the same
+    // body after reselecting (new generation).
+    let request = session.select(Some(a.exchange_id)).unwrap();
+    let detail = request.run(&reader);
+    let window_old = session.accept_detail(request, detail).1.unwrap();
+    session.select(None);
+    let request = session.select(Some(a.exchange_id)).unwrap();
+    let result = window_old.run(&reader);
+    assert_eq!(session.accept_window(window_old, result), Accepted::Stale);
+    let detail = request.run(&reader);
+    assert_eq!(session.accept_detail(request, detail).0, Accepted::Applied);
+    assert!(session.stale_discarded() >= 4);
+    assert_eq!(session.selected_row(), session.row_of(a.exchange_id));
+}
+
+#[test]
+fn deep_history_pages_seek_the_sequence_index() {
+    let dir = TempDir::new("plan");
+    let project = Project::create(dir.0.join("plan.wbproj")).unwrap();
+    let mut reader = project.open_reader().unwrap();
+    for (order, cursor) in [(ListOrder::Descending, true), (ListOrder::Ascending, true)] {
+        let sql = format!("EXPLAIN QUERY PLAN {}", list_exchanges_query(order, cursor));
+        let conn = reader.connection_mut();
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params![25, 1000], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let top = plan
+            .iter()
+            .find(|line| line.contains(" e "))
+            .unwrap_or_else(|| panic!("no exchanges step in {plan:?}"));
+        assert!(
+            top.starts_with("SEARCH e USING") && (top.contains("seq<?") || top.contains("seq>?")),
+            "{order:?} page with cursor must seek the sequence index: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn reopened_history_keeps_order_bytes_and_partial_states() {
+    let dir = TempDir::new("reopen");
+    let path = dir.0.join("reopen.wbproj");
+    let options = StoreOptions {
+        seed: DEFAULT_SEED,
+        rows: 120,
+        large_bodies: false,
+        leave_last_active: true,
+    };
+    {
+        let mut project = Project::create(&path).unwrap();
+        fixture::store_history(&mut project, &options).unwrap();
+        // Dropped without finishing the last exchange.
+    }
+    let project = Project::open(&path).unwrap();
+    assert_eq!(project.recovery_report().exchanges_interrupted, 1);
+    let reader = project.open_reader().unwrap();
+    let mut session = BrowseSession::new(1, project.info().id.clone(), 40);
+    page_all(&mut session, &reader, |_| {});
+    assert_eq!(session.row_count(), 120);
+
+    let mut seen = [false; 4];
+    for row in 0..session.row_count() {
+        let summary = session.row(row).unwrap().clone();
+        let request = session.select(Some(summary.id)).unwrap();
+        let detail = request.run(&reader);
+        let (_, window_request) = session.accept_detail(request, detail);
+        let DetailPane::Loaded(loaded) = session.detail() else {
+            panic!("{:?}", session.detail());
+        };
+        let fixture_id: u64 = loaded
+            .detail
+            .request
+            .headers
+            .iter()
+            .find(|h| h.name == fixture::STORED_ROW_HEADER)
+            .and_then(|h| h.value_str()?.parse().ok())
+            .unwrap();
+        assert_eq!(fixture_id as i64, summary.seq, "insertion order kept");
+        let s = fixture::summary(options.seed, fixture_id);
+        let shape = fixture::stored_shape(&options, &s);
+        match shape {
+            StoredShape::NoResponse => {
+                seen[0] = true;
+                assert!(loaded.detail.response.is_none());
+                assert!(!summary.has_response);
+                session.set_direction(MessageDirection::Response);
+                let DetailPane::Loaded(loaded) = session.detail() else {
+                    unreachable!()
+                };
+                assert!(
+                    matches!(&loaded.body, BodyPane::Absent(text) if text.contains("ended as failed")),
+                    "{:?}",
+                    loaded.body
+                );
+                continue;
+            }
+            StoredShape::TruncatedResponse => {
+                seen[1] = true;
+                let meta = loaded.body_meta().unwrap();
+                assert_eq!(meta.completeness, BodyCompleteness::Truncated);
+                assert!(body_completeness_label(meta).starts_with("truncated, "));
+            }
+            StoredShape::LeftActive => {
+                seen[2] = true;
+                assert_eq!(summary.state, ExchangeState::Interrupted);
+                if s.status == 0 {
+                    assert!(loaded.detail.response.is_none());
+                    continue;
+                }
+                let meta = loaded.body_meta().unwrap();
+                assert_eq!(meta.completeness, BodyCompleteness::Interrupted);
+                assert!(body_completeness_label(meta).starts_with("interrupted, "));
+            }
+            StoredShape::Complete => seen[3] = true,
+        }
+        let committed = fixture::stored_committed_len(&options, &s);
+        let window_request = if loaded.direction == MessageDirection::Response {
+            window_request
+        } else {
+            session.set_direction(MessageDirection::Response)
+        };
+        let Some(window_request) = window_request else {
+            assert_eq!(committed, 0);
+            continue;
+        };
+        let result = window_request.run(&reader);
+        session.accept_window(window_request, result);
+        let DetailPane::Loaded(loaded) = session.detail() else {
+            unreachable!()
+        };
+        let BodyPane::Ready(window) = &loaded.body else {
+            panic!("{:?}", loaded.body);
+        };
+        let mut expected = vec![0u8; committed as usize];
+        fixture::stored_response_bytes(&options, &s, 0, &mut expected);
+        assert_eq!(window.bytes, expected, "row {fixture_id} bytes");
+    }
+    assert_eq!(seen, [true; 4], "every stored shape was browsed");
+}
+
+#[test]
+fn scrolling_keeps_pages_bounded_and_refetches_them_below_the_high_water() {
+    let dir = TempDir::new("evict");
+    let mut project = Project::create(dir.0.join("evict.wbproj")).unwrap();
+    let options = StoreOptions {
+        seed: DEFAULT_SEED,
+        rows: 500,
+        large_bodies: false,
+        leave_last_active: false,
+    };
+    fixture::store_history(&mut project, &options).unwrap();
+    let mut reader = project.open_reader().unwrap();
+    let probe = ReadProbe::attach(&mut reader);
+    probe.deny_body_chunks(true);
+    let mut session = BrowseSession::with_residency(3, project.info().id.clone(), 20, 3);
+
+    // Scroll down 10 rows at a time, the way the table reports its viewport.
+    let mut top = 0;
+    let mut max_resident = 0;
+    loop {
+        let requests = session.show_rows(top..top + 30);
+        if requests.is_empty() && session.exhausted() && top + 30 >= session.row_count() {
+            break;
+        }
+        for request in requests {
+            let result = request.run(&reader);
+            assert_eq!(session.accept_page(request, result), Accepted::Applied);
+        }
+        max_resident = max_resident.max(session.resident_pages());
+        top += 10;
+    }
+    assert_eq!(session.row_count(), 500);
+    assert_eq!(session.pages_loaded(), 25);
+    assert!(max_resident <= 3, "resident pages peaked at {max_resident}");
+    assert!(session.resident_rows() <= 60);
+    assert_eq!(session.row(0), None, "the top page was evicted");
+
+    // Newer exchanges do not appear when the top page is read again.
+    let late = store_exchange(&mut project, "/late", Some(b"late"), None);
+    let requests = session.show_rows(0..30);
+    assert_eq!(requests[0].page, 0);
+    assert_eq!(requests[0].before_seq, Some(501));
+    for request in requests {
+        let result = request.run(&reader);
+        assert_eq!(session.accept_page(request, result), Accepted::Applied);
+    }
+    assert!(session.page_error().is_none(), "{:?}", session.page_error());
+    assert_eq!(session.row(0).map(|r| r.seq), Some(500));
+    assert_eq!(session.row(25).map(|r| r.seq), Some(475));
+    assert_eq!(session.row_of(late.exchange_id), None);
+    assert_eq!(session.high_water(), Some(500));
+
+    // Selection survives eviction of its page.
+    let request = session.select_row(5).unwrap();
+    let id = request.exchange_id;
+    for top in (0..480).step_by(20) {
+        for request in session.show_rows(top..top + 20) {
+            let result = request.run(&reader);
+            session.accept_page(request, result);
+        }
+    }
+    assert_eq!(session.row_of(id), None);
+    assert_eq!(session.selected(), Some(id));
+    assert_eq!(session.selected_row(), Some(5));
+    assert_eq!(
+        probe.counts().2,
+        0,
+        "no body_chunks statement while scrolling"
+    );
+    assert_eq!(reader.read_stats().body_chunk_rows, 0);
+}

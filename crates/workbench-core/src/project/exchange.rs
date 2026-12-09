@@ -1,6 +1,7 @@
 //! Exchange, message revision, header and bounded chunked body storage
 //! (ADR 0002, ADR 0003, `docs/specs/projects.md`, `docs/specs/capture.md`).
 
+use std::cell::Cell;
 use std::fmt;
 use std::path::Path;
 
@@ -878,6 +879,57 @@ impl RecoveryReport {
     }
 }
 
+/// Cumulative read activity of one project connection, as counted by the read
+/// functions themselves.
+///
+/// `body_chunk_rows` counts `body_chunks` rows whose `data` BLOB was fetched;
+/// it is the only query in this crate that loads body bytes. A history page
+/// reads `exchanges` rows only, so paging leaves it unchanged; the first body
+/// window read after selecting an exchange advances it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadStats {
+    /// `list_exchanges` calls.
+    pub summary_queries: u64,
+    /// Exchange summary rows returned by `list_exchanges`.
+    pub summary_rows: u64,
+    /// `read_exchange` calls (metadata, headers and body metadata).
+    pub detail_reads: u64,
+    /// `read_body_range` calls.
+    pub body_range_reads: u64,
+    /// `body_chunks` rows whose data bytes were fetched.
+    pub body_chunk_rows: u64,
+    /// Body bytes returned to callers.
+    pub body_bytes: u64,
+}
+
+/// Interior-mutable counters behind [`ReadStats`], owned by one connection.
+#[derive(Debug, Default)]
+pub(crate) struct ReadCounters {
+    summary_queries: Cell<u64>,
+    summary_rows: Cell<u64>,
+    detail_reads: Cell<u64>,
+    body_range_reads: Cell<u64>,
+    body_chunk_rows: Cell<u64>,
+    body_bytes: Cell<u64>,
+}
+
+impl ReadCounters {
+    pub(crate) fn snapshot(&self) -> ReadStats {
+        ReadStats {
+            summary_queries: self.summary_queries.get(),
+            summary_rows: self.summary_rows.get(),
+            detail_reads: self.detail_reads.get(),
+            body_range_reads: self.body_range_reads.get(),
+            body_chunk_rows: self.body_chunk_rows.get(),
+            body_bytes: self.body_bytes.get(),
+        }
+    }
+}
+
+fn bump(cell: &Cell<u64>, by: u64) {
+    cell.set(cell.get().saturating_add(by));
+}
+
 // --- internal helpers --------------------------------------------------------
 
 fn to_sql_i64(value: u64, reason: &'static str) -> Result<i64, ProjectError> {
@@ -1747,51 +1799,54 @@ fn parse_exchange_summary_row(
     })
 }
 
+/// SQL of one history page. Statements with and without a cursor are kept
+/// separate: a single `(?2 IS NULL OR e.seq < ?2)` predicate makes SQLite walk
+/// the sequence index from its end instead of seeking to the cursor, so deep
+/// pages would cost O(depth). `?1` is the limit, `?2` the cursor.
+pub(crate) fn list_exchanges_query(order: ListOrder, with_cursor: bool) -> String {
+    const COLUMNS: &str = "SELECT
+             e.id, e.seq, e.connection_id, e.stream_id, e.method, e.authority, e.path,
+             e.status_code, e.started_at_ms, e.ended_at_ms, e.duration_ms,
+             e.state, e.error_category, e.terminal_reason,
+             EXISTS (
+                 SELECT 1 FROM message_revisions r
+                 WHERE r.exchange_id = e.id AND r.direction = 'response' AND r.source_revision_id IS NULL
+             ) AS has_response
+         FROM exchanges e";
+    match (order, with_cursor) {
+        (ListOrder::Ascending, false) => format!("{COLUMNS} ORDER BY e.seq ASC LIMIT ?1"),
+        (ListOrder::Ascending, true) => {
+            format!("{COLUMNS} WHERE e.seq > ?2 ORDER BY e.seq ASC LIMIT ?1")
+        }
+        (ListOrder::Descending, false) => format!("{COLUMNS} ORDER BY e.seq DESC LIMIT ?1"),
+        (ListOrder::Descending, true) => {
+            format!("{COLUMNS} WHERE e.seq < ?2 ORDER BY e.seq DESC LIMIT ?1")
+        }
+    }
+}
+
 pub(crate) fn list_exchanges(
     conn: &Connection,
     path: &Path,
     order: ListOrder,
     limit: Option<usize>,
     cursor_seq: Option<i64>,
+    counters: &ReadCounters,
 ) -> Result<Vec<ExchangeSummary>, ProjectError> {
     let sql = |err| ProjectError::sqlite(path, err);
+    bump(&counters.summary_queries, 1);
     let snapshot = ReadSnapshot::begin(conn, path)?;
     let limit_sql = match limit {
         Some(n) => i64::try_from(n).unwrap_or(i64::MAX),
         None => -1,
     };
-    let query = match order {
-        ListOrder::Ascending => {
-            "SELECT
-                 e.id, e.seq, e.connection_id, e.stream_id, e.method, e.authority, e.path,
-                 e.status_code, e.started_at_ms, e.ended_at_ms, e.duration_ms,
-                 e.state, e.error_category, e.terminal_reason,
-                 EXISTS (
-                     SELECT 1 FROM message_revisions r
-                     WHERE r.exchange_id = e.id AND r.direction = 'response' AND r.source_revision_id IS NULL
-                 ) AS has_response
-             FROM exchanges e
-             WHERE (?1 IS NULL OR e.seq > ?1)
-             ORDER BY e.seq ASC
-             LIMIT ?2"
-        }
-        ListOrder::Descending => {
-            "SELECT
-                 e.id, e.seq, e.connection_id, e.stream_id, e.method, e.authority, e.path,
-                 e.status_code, e.started_at_ms, e.ended_at_ms, e.duration_ms,
-                 e.state, e.error_category, e.terminal_reason,
-                 EXISTS (
-                     SELECT 1 FROM message_revisions r
-                     WHERE r.exchange_id = e.id AND r.direction = 'response' AND r.source_revision_id IS NULL
-                 ) AS has_response
-             FROM exchanges e
-             WHERE (?1 IS NULL OR e.seq < ?1)
-             ORDER BY e.seq DESC
-             LIMIT ?2"
-        }
-    };
-    let mut stmt = conn.prepare(query).map_err(sql)?;
-    let mut rows = stmt.query(params![cursor_seq, limit_sql]).map_err(sql)?;
+    let query = list_exchanges_query(order, cursor_seq.is_some());
+    let mut stmt = conn.prepare(&query).map_err(sql)?;
+    let mut rows = match cursor_seq {
+        Some(cursor) => stmt.query(params![limit_sql, cursor]),
+        None => stmt.query(params![limit_sql]),
+    }
+    .map_err(sql)?;
     let mut summaries = Vec::new();
     while let Some(row) = rows.next().map_err(sql)? {
         summaries.push(parse_exchange_summary_row(row, path)?);
@@ -1799,6 +1854,7 @@ pub(crate) fn list_exchanges(
     drop(rows);
     drop(stmt);
     snapshot.finish(path)?;
+    bump(&counters.summary_rows, summaries.len() as u64);
     Ok(summaries)
 }
 
@@ -2034,8 +2090,10 @@ pub(crate) fn read_exchange(
     conn: &Connection,
     path: &Path,
     exchange_id: ExchangeId,
+    counters: &ReadCounters,
 ) -> Result<ExchangeDetail, ProjectError> {
     let sql = |err| ProjectError::sqlite(path, err);
+    bump(&counters.detail_reads, 1);
     let snapshot = ReadSnapshot::begin(conn, path)?;
 
     let summary = {
@@ -2087,8 +2145,10 @@ pub(crate) fn read_body_range(
     body_id: BodyId,
     offset: u64,
     len: usize,
+    counters: &ReadCounters,
 ) -> Result<BodyRange, ProjectError> {
     let sql = |err| ProjectError::sqlite(path, err);
+    bump(&counters.body_range_reads, 1);
     let snapshot = ReadSnapshot::begin(conn, path)?;
     let meta = read_body_meta_inner(conn, path, body_id)?;
 
@@ -2149,6 +2209,7 @@ pub(crate) fn read_body_range(
         let chunk_start = from_sql_u64(row.get(0).map_err(sql)?, "body_chunks.offset", path)?;
         let chunk_end = from_sql_u64(row.get(1).map_err(sql)?, "body_chunks.end_offset", path)?;
         let data: Vec<u8> = row.get(2).map_err(sql)?;
+        bump(&counters.body_chunk_rows, 1);
 
         if chunk_end <= chunk_start || data.len() as u64 != chunk_end - chunk_start {
             return Err(ProjectError::Integrity {
@@ -2193,6 +2254,7 @@ pub(crate) fn read_body_range(
     }
 
     snapshot.finish(path)?;
+    bump(&counters.body_bytes, bytes.len() as u64);
     Ok(BodyRange {
         body_id: meta.id,
         requested_offset: offset,

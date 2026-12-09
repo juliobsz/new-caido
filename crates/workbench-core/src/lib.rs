@@ -6,6 +6,7 @@
 //! server. Local projects live in [`project`]; HTTP/HTTPS capture is added in
 //! later slices.
 
+pub mod browse;
 pub mod fixture;
 pub mod project;
 
@@ -19,8 +20,8 @@ pub use project::{
     FinishMessage, HeaderFidelity, HeaderField, ListOrder, MAX_BODY_CHUNK_SIZE,
     MIN_SUPPORTED_FORMAT_VERSION, MessageDirection, MessageRevision, MessageState, NewBody,
     NewConnection, NewRequest, NewResponse, PROJECT_FORMAT_VERSION, Project, ProjectError,
-    ProjectId, ProjectInfo, ProjectReader, RECOVERY_INTERRUPTED_REASON, RecoveryReport, RevisionId,
-    StartedExchange, StartedResponse, TerminalOutcome,
+    ProjectId, ProjectInfo, ProjectReader, RECOVERY_INTERRUPTED_REASON, ReadStats, RecoveryReport,
+    RevisionId, StartedExchange, StartedResponse, TerminalOutcome,
 };
 
 /// A project lifecycle step that blocks on disk I/O.

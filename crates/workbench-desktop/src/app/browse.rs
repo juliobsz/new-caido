@@ -1,0 +1,1158 @@
+//! History table and request/response inspector of the open project (M1.3).
+//!
+//! All reads run on the background executor through two read-only WAL
+//! connections: one for history pages and one for the selected exchange's
+//! detail and body window, so a body read never queues behind paging. The
+//! [`BrowseSession`] tags every request; results that arrive after the
+//! project, selection, direction or window changed are discarded.
+
+use super::{MONO, WorkbenchView};
+use gpui_kit::{prelude::*, *};
+use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use workbench_core::browse::{
+    self, BodyPane, BodyWindow, BodyWindowRequest, BrowseSession, DEFAULT_PAGE_SIZE, DetailPane,
+    DetailRequest, LoadedDetail, PageRequest,
+};
+use workbench_core::{
+    ExchangeState, ExchangeSummary, HeaderFidelity, MessageDirection, MessageRevision,
+    ProjectReader, ReadStats,
+};
+
+/// A reader shared with background reads. Taken out (and closed) under the
+/// lock before the project closes; a read that finds it gone is dropped.
+pub(super) type SharedReader = Arc<Mutex<Option<ProjectReader>>>;
+
+fn lock(reader: &SharedReader) -> MutexGuard<'_, Option<ProjectReader>> {
+    reader
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Closes both readers of a closed browse. Blocks until in-flight reads end,
+/// so call it off the UI thread.
+pub(super) fn close_readers(readers: Vec<SharedReader>) {
+    for reader in readers {
+        if let Some(reader) = lock(&reader).take() {
+            let _ = reader.close();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BodyView {
+    Hex,
+    Text,
+}
+
+/// Browse state of the open project.
+pub(super) struct Browse {
+    pub(super) session: BrowseSession,
+    history_reader: SharedReader,
+    detail_reader: SharedReader,
+    detail_task: Option<Task<()>>,
+    window_task: Option<Task<()>>,
+    /// Read activity of the history connection, as of the last page read.
+    pub(super) history_stats: ReadStats,
+    /// Read activity of the detail connection, as of the last detail read.
+    pub(super) detail_stats: ReadStats,
+    /// Row to select once its page is read again.
+    pending_row: Option<usize>,
+    pub(super) selected_at: Option<Instant>,
+    pub(super) headers_ms: Option<f64>,
+    pub(super) window_ms: Option<f64>,
+}
+
+impl Browse {
+    pub(super) fn readers(&self) -> Vec<SharedReader> {
+        vec![self.history_reader.clone(), self.detail_reader.clone()]
+    }
+}
+
+/// Runs `read` on `reader` off the UI thread, returning `None` if the reader
+/// was closed first.
+async fn run_read<T: Send + 'static>(
+    executor: BackgroundExecutor,
+    reader: SharedReader,
+    read: impl FnOnce(&ProjectReader) -> T + Send + 'static,
+) -> Option<(T, ReadStats)> {
+    executor
+        .spawn(async move {
+            let guard = lock(&reader);
+            let reader = guard.as_ref()?;
+            let result = read(reader);
+            Some((result, reader.read_stats()))
+        })
+        .await
+}
+
+impl WorkbenchView {
+    /// Opens the read connections of the just-opened project and reads the
+    /// first history page.
+    pub(super) fn start_browse(&mut self, cx: &mut Context<Self>) {
+        self.browse = None;
+        self.browse_error = None;
+        let Some(info) = self.core.project_info().cloned() else {
+            return;
+        };
+        let readers = self
+            .core
+            .open_reader()
+            .and_then(|history| self.core.open_reader().map(|detail| (history, detail)));
+        let (history, detail) = match readers {
+            Ok(readers) => readers,
+            Err(err) => {
+                self.browse_error = Some(format!("Could not read the project history: {err}"));
+                return;
+            }
+        };
+        self.next_session += 1;
+        self.browse = Some(Browse {
+            session: BrowseSession::new(self.next_session, info.id, DEFAULT_PAGE_SIZE),
+            history_reader: Arc::new(Mutex::new(Some(history))),
+            detail_reader: Arc::new(Mutex::new(Some(detail))),
+            detail_task: None,
+            window_task: None,
+            history_stats: ReadStats::default(),
+            detail_stats: ReadStats::default(),
+            pending_row: None,
+            selected_at: None,
+            headers_ms: None,
+            window_ms: None,
+        });
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.reset_body_cursor();
+        let first = self
+            .browse
+            .as_mut()
+            .and_then(|b| b.session.next_page_request());
+        if let Some(request) = first {
+            self.spawn_page(request, cx);
+        }
+    }
+
+    /// Reports the rows the table shows; reads the pages they need. The
+    /// table calls this for its visible range while rendering.
+    pub(super) fn show_history_rows(&mut self, rows: Range<usize>, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        for request in browse.session.show_rows(rows) {
+            self.spawn_page(request, cx);
+        }
+    }
+
+    fn spawn_page(&mut self, request: PageRequest, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_ref() else {
+            return;
+        };
+        let reader = browse.history_reader.clone();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let Some((result, stats)) = run_read(executor, reader, move |r| request.run(r)).await
+            else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let Some(browse) = this.browse.as_mut() else {
+                    return;
+                };
+                if browse.session.session() != request.session {
+                    return;
+                }
+                browse.history_stats = stats;
+                browse.session.accept_page(request, result);
+                if let Some(row) = browse.pending_row
+                    && browse.session.row(row).is_some()
+                {
+                    browse.pending_row = None;
+                    this.select_row(row, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // --- selection ---------------------------------------------------------
+
+    /// Selects the history row `row` and starts reading its detail.
+    pub(super) fn select_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        let count = browse.session.row_count();
+        if count == 0 {
+            return;
+        }
+        let row = row.min(count - 1);
+        self.list_scroll
+            .scroll_to_item(row, ScrollStrategy::Nearest);
+        if browse.session.row(row).is_none() {
+            // Its page was evicted; select once it is read again.
+            browse.pending_row = Some(row);
+            self.show_history_rows(row..row + 1, cx);
+            cx.notify();
+            return;
+        }
+        browse.pending_row = None;
+        let Some(request) = browse.session.select_row(row) else {
+            return;
+        };
+        browse.selected_at = Some(Instant::now());
+        browse.headers_ms = None;
+        browse.window_ms = None;
+        // Dropping the previous tasks cancels reads not yet started; results
+        // of started ones are discarded by the session's tags.
+        browse.window_task = None;
+        self.reset_body_cursor();
+        self.spawn_detail(request, cx);
+        cx.notify();
+    }
+
+    pub(super) fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_ref() else {
+            return;
+        };
+        let count = browse.session.row_count();
+        if count == 0 {
+            return;
+        }
+        let next = match browse.session.selected_row() {
+            Some(row) => (row as isize + delta).clamp(0, count as isize - 1) as usize,
+            None => top_row(&self.list_scroll).min(count - 1),
+        };
+        self.select_row(next, cx);
+    }
+
+    pub(super) fn select_last(&mut self, cx: &mut Context<Self>) {
+        let count = self.browse.as_ref().map_or(0, |b| b.session.row_count());
+        if count > 0 {
+            self.select_row(count - 1, cx);
+            // Reaching the end reads the next page, if any.
+            self.show_history_rows(count - 1..count, cx);
+        }
+    }
+
+    fn spawn_detail(&mut self, request: DetailRequest, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        let reader = browse.detail_reader.clone();
+        let executor = cx.background_executor().clone();
+        browse.detail_task = Some(cx.spawn(async move |this, cx| {
+            let Some((result, stats)) = run_read(executor, reader, move |r| request.run(r)).await
+            else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let Some(browse) = this.browse.as_mut() else {
+                    return;
+                };
+                if browse.session.session() != request.session {
+                    return;
+                }
+                browse.detail_stats = stats;
+                let (accepted, window) = browse.session.accept_detail(request, result);
+                if accepted == browse::Accepted::Applied {
+                    browse.headers_ms = browse.selected_at.map(|t| t.elapsed().as_secs_f64() * 1e3);
+                }
+                if let Some(window) = window {
+                    this.spawn_window(window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn spawn_window(&mut self, request: BodyWindowRequest, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        let reader = browse.detail_reader.clone();
+        let executor = cx.background_executor().clone();
+        browse.window_task = Some(cx.spawn(async move |this, cx| {
+            let Some((result, stats)) = run_read(executor, reader, move |r| request.run(r)).await
+            else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let Some(browse) = this.browse.as_mut() else {
+                    return;
+                };
+                if browse.session.session() != request.session {
+                    return;
+                }
+                browse.detail_stats = stats;
+                if browse.session.accept_window(request, result) == browse::Accepted::Applied
+                    && browse.window_ms.is_none()
+                {
+                    browse.window_ms = browse.selected_at.map(|t| t.elapsed().as_secs_f64() * 1e3);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    // --- body view -----------------------------------------------------------
+
+    fn reset_body_cursor(&mut self) {
+        self.body_cursor = 0;
+        self.body_anchor = None;
+        self.body_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    pub(super) fn toggle_body_view(&mut self, cx: &mut Context<Self>) {
+        self.body_view = match self.body_view {
+            BodyView::Hex => BodyView::Text,
+            BodyView::Text => BodyView::Hex,
+        };
+        self.reset_body_cursor();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_direction(&mut self, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        let DetailPane::Loaded(loaded) = browse.session.detail() else {
+            return;
+        };
+        let next = match loaded.direction {
+            MessageDirection::Request => MessageDirection::Response,
+            MessageDirection::Response => MessageDirection::Request,
+        };
+        browse.window_task = None;
+        let request = browse.session.set_direction(next);
+        self.reset_body_cursor();
+        if let Some(request) = request {
+            self.spawn_window(request, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn step_window(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        let Some(request) = browse.session.step_window(delta) else {
+            return;
+        };
+        browse.window_task = None;
+        self.reset_body_cursor();
+        self.spawn_window(request, cx);
+        cx.notify();
+    }
+
+    fn ready_window(&self) -> Option<&BodyWindow> {
+        let DetailPane::Loaded(loaded) = self.browse.as_ref()?.session.detail() else {
+            return None;
+        };
+        match &loaded.body {
+            BodyPane::Ready(window) => Some(window),
+            _ => None,
+        }
+    }
+
+    fn body_row_count(&self) -> usize {
+        self.ready_window().map_or(0, |w| match self.body_view {
+            BodyView::Hex => w.hex_row_count(),
+            BodyView::Text => w.text.rows.len(),
+        })
+    }
+
+    pub(super) fn move_body_cursor(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        let rows = self.body_row_count();
+        if rows == 0 {
+            return;
+        }
+        if extend && self.body_view == BodyView::Hex {
+            self.body_anchor.get_or_insert(self.body_cursor);
+        } else {
+            self.body_anchor = None;
+        }
+        self.body_cursor = (self.body_cursor as isize + delta).clamp(0, rows as isize - 1) as usize;
+        self.body_scroll
+            .scroll_to_item(self.body_cursor, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Copies the selected hex rows' exact bytes as hex pairs.
+    pub(super) fn copy_body_bytes(&mut self, cx: &mut Context<Self>) {
+        let copied = match (self.body_view, self.ready_window()) {
+            (BodyView::Hex, Some(window)) => {
+                let anchor = self.body_anchor.unwrap_or(self.body_cursor);
+                let (start, bytes) = window.hex_rows_bytes(anchor, self.body_cursor);
+                Some((start, bytes.len(), browse::hex_copy(bytes)))
+            }
+            _ => None,
+        };
+        match copied {
+            Some((start, len, text)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.report(
+                    format!(
+                        "Copied bytes {start:#x}..{:#x} ({len} bytes) as hex.",
+                        start + len as u64
+                    ),
+                    cx,
+                );
+            }
+            None => self.report(
+                "Nothing to copy: select hex rows of a loaded body window (Ctrl+T switches to hex).".to_string(),
+                cx,
+            ),
+        }
+    }
+
+    // --- rendering -------------------------------------------------------------
+
+    /// History table body: virtualized rows, or the reason there are none.
+    pub(super) fn render_history(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(browse) = self.browse.as_ref() else {
+            let message =
+                self.browse_error
+                    .clone()
+                    .unwrap_or_else(|| match self.core.project_info() {
+                        Some(_) => "Reading history…".to_string(),
+                        None => "No project open. Open a project with Ctrl+O.".to_string(),
+                    });
+            return status_note("history-empty", message);
+        };
+        let session = &browse.session;
+        if session.row_count() == 0 {
+            let message = match (session.page_error(), session.exhausted()) {
+                (Some(err), _) => format!("Could not read history: {err}"),
+                (None, true) => "No capture yet.".to_string(),
+                (None, false) => "Reading history…".to_string(),
+            };
+            return status_note("history-empty", message);
+        }
+        let tail = usize::from(!session.exhausted() || session.page_error().is_some());
+        let count = session.row_count() + tail;
+        uniform_list(
+            "history-rows",
+            count,
+            cx.processor(|this, range: Range<usize>, _window, cx| {
+                this.show_history_rows(range.clone(), cx);
+                range
+                    .map(|row| this.render_history_row(row, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1()
+        .track_scroll(&self.list_scroll)
+        .into_any_element()
+    }
+
+    fn render_history_row(&self, row: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let Some(browse) = self.browse.as_ref() else {
+            return div().id(("history-row", row));
+        };
+        let session = &browse.session;
+        let base = div()
+            .id(("history-row", row))
+            .w_full()
+            .overflow_hidden()
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .px_2()
+            .gap_2()
+            .font_family(MONO)
+            .text_xs();
+        if row >= session.row_count() {
+            let text = match session.page_error() {
+                Some(err) => format!("Could not read more history: {err}"),
+                None => "Reading more history…".to_string(),
+            };
+            return base
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .text_color(rgb(0x9399b2))
+                .child(text);
+        }
+        let Some(summary) = session.row(row) else {
+            return base
+                .role(Role::ListBoxOption)
+                .aria_label(format!("Row {} loading", row + 1))
+                .text_color(rgb(0x6c7086))
+                .child("…");
+        };
+        let selected = session.selected() == Some(summary.id);
+        let status = summary
+            .status_code
+            .map_or_else(|| "—".to_string(), |s| s.to_string());
+        let status_color = match summary.status_code {
+            None => rgb(0x9399b2),
+            Some(200..=299) => rgb(0xa6e3a1),
+            Some(300..=399) => rgb(0x89b4fa),
+            Some(400..=499) => rgb(0xf9e2af),
+            Some(_) => rgb(0xf38ba8),
+        };
+        let state = state_text(summary);
+        let label = format!(
+            "Exchange {}, {} {}{}, status {}, {}",
+            summary.seq,
+            summary.method,
+            summary.authority,
+            summary.path,
+            summary
+                .status_code
+                .map_or_else(|| "none".to_string(), |s| s.to_string()),
+            state
+        );
+        let cell = |w: f32| {
+            div()
+                .w(px(w))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+        };
+        base
+            // AccessKit's Windows adapter does not expose selection on table
+            // rows (M0.1 finding 1), so the history is a listbox of options.
+            .role(Role::ListBoxOption)
+            .aria_label(label)
+            .aria_selected(selected)
+            .aria_position_in_set(row + 1)
+            .aria_size_of_set(session.row_count())
+            .when(selected, |d| d.aria_active_descendant())
+            .cursor_pointer()
+            .when(selected, |d| d.bg(rgb(0x45475a)))
+            .when(!selected && row % 2 == 1, |d| d.bg(rgb(0x1f1f2e)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.history_focus, cx);
+                this.select_row(row, cx);
+            }))
+            .child(cell(56.).child(summary.seq.to_string()))
+            .child(cell(64.).child(summary.method.clone()))
+            .child(cell(150.).child(summary.authority.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(summary.path.clone()),
+            )
+            .child(cell(44.).text_color(status_color).child(status))
+            .child(
+                cell(136.)
+                    .text_color(state_color(summary.state))
+                    .child(state),
+            )
+    }
+
+    /// Request/response inspector.
+    pub(super) fn render_detail(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(browse) = self.browse.as_ref() else {
+            let message = if self.core.project_info().is_some() {
+                "Reading history…"
+            } else {
+                "No project open."
+            };
+            return status_note("detail-empty", message.to_string());
+        };
+        let message = match browse.session.detail() {
+            DetailPane::Empty if browse.session.row_count() == 0 && browse.session.exhausted() => {
+                "No capture yet. Recorded exchanges will appear here.".to_string()
+            }
+            DetailPane::Empty => {
+                "Select an exchange (Up/Down in the history) to inspect its headers and body."
+                    .to_string()
+            }
+            DetailPane::Loading { exchange_id } => {
+                format!("Reading headers of exchange {exchange_id}…")
+            }
+            DetailPane::Failed {
+                exchange_id,
+                message,
+            } => format!("Could not read exchange {exchange_id}: {message}"),
+            DetailPane::Loaded(_) => String::new(),
+        };
+        if !message.is_empty() {
+            return status_note("detail-empty", message);
+        }
+        let DetailPane::Loaded(loaded) = browse.session.detail() else {
+            unreachable!("handled above");
+        };
+        let loaded: &LoadedDetail = loaded;
+        let summary = &loaded.detail.summary;
+        let title = format!(
+            "Exchange {} · {} {}{} · {}",
+            summary.seq,
+            summary.method,
+            summary.authority,
+            summary.path,
+            state_text(summary)
+        );
+        let request = header_block("request-headers", &loaded.detail.request);
+        let response = match &loaded.detail.response {
+            Some(revision) => header_block("response-headers", revision),
+            None => status_note(
+                "response-missing",
+                format!(
+                    "No response recorded. The exchange is {}.",
+                    browse::exchange_state_label(summary.state)
+                ),
+            ),
+        };
+        let body_state = body_state_text(loaded, self.body_view);
+        let rows = self.body_row_count();
+        let focused = self.detail_focus.is_focused(window);
+        let tab = |id: &'static str, label: &'static str, active: bool| {
+            div()
+                .id(id)
+                .role(Role::Tab)
+                .aria_label(label)
+                .aria_selected(active)
+                .px_2()
+                .rounded_sm()
+                .when(active, |d| d.bg(rgb(0x45475a)))
+                .child(label)
+        };
+        div()
+            .id("detail-content")
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(
+                div()
+                    .id("detail-title")
+                    .role(Role::Heading)
+                    .aria_label(title.clone())
+                    .px_2()
+                    .py_1()
+                    .text_color(rgb(0xf5e0dc))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .id("headers")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .max_h(relative(0.45))
+                    .overflow_y_scroll()
+                    .px_2()
+                    .child(request)
+                    .child(response),
+            )
+            .child(
+                div()
+                    .id("body-tabs")
+                    .role(Role::TabList)
+                    .aria_label("Body view")
+                    .flex()
+                    .gap_2()
+                    .px_2()
+                    .pt_1()
+                    .child(tab(
+                        "tab-request",
+                        "Request body",
+                        loaded.direction == MessageDirection::Request,
+                    ))
+                    .child(tab(
+                        "tab-response",
+                        "Response body",
+                        loaded.direction == MessageDirection::Response,
+                    ))
+                    .child(div().w(px(12.)))
+                    .child(tab("tab-hex", "Hex", self.body_view == BodyView::Hex))
+                    .child(tab("tab-text", "Text", self.body_view == BodyView::Text))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(rgb(0x9399b2))
+                            .child(
+                                "Ctrl+R request/response · Ctrl+T hex/text · Ctrl+PgUp/PgDn window",
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("body-state")
+                    .role(Role::Status)
+                    .aria_label(body_state.clone())
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgb(0xbac2de))
+                    .child(body_state),
+            )
+            .child(
+                div()
+                    .id("body")
+                    .role(Role::ListBox)
+                    .aria_label(match self.body_view {
+                        BodyView::Hex => "Body hex rows",
+                        BodyView::Text => "Body decoded text rows",
+                    })
+                    .flex_1()
+                    .min_h_0()
+                    .font_family(MONO)
+                    .text_xs()
+                    .when(focused, |d| d.border_1().border_color(rgb(0xf5c2e7)))
+                    .child(
+                        uniform_list(
+                            "body-rows",
+                            rows,
+                            cx.processor(|this, range: Range<usize>, _window, _cx| {
+                                this.render_body_rows(range)
+                            }),
+                        )
+                        .size_full()
+                        .track_scroll(&self.body_scroll),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_body_rows(&self, range: Range<usize>) -> Vec<Stateful<Div>> {
+        let Some(window) = self.ready_window() else {
+            return Vec::new();
+        };
+        let anchor = self.body_anchor.unwrap_or(self.body_cursor);
+        let (first, last) = (anchor.min(self.body_cursor), anchor.max(self.body_cursor));
+        range
+            .map(|row| {
+                let line = match self.body_view {
+                    BodyView::Hex => window.hex_row(row),
+                    BodyView::Text => window.text.rows.get(row).cloned().unwrap_or_default(),
+                };
+                let in_selection = row >= first && row <= last;
+                let cursor = row == self.body_cursor;
+                div()
+                    .id(("body-row", row))
+                    .role(Role::ListBoxOption)
+                    .aria_label(line.clone())
+                    .aria_selected(in_selection)
+                    .when(cursor, |d| d.aria_active_descendant())
+                    .h(px(18.))
+                    .px_2()
+                    .whitespace_nowrap()
+                    .when(in_selection, |d| d.bg(rgb(0x313244)))
+                    .when(cursor, |d| d.border_l_2().border_color(rgb(0xf5c2e7)))
+                    .child(line)
+            })
+            .collect()
+    }
+}
+
+fn status_note(id: &'static str, message: String) -> AnyElement {
+    div()
+        .id(id)
+        .role(Role::Status)
+        .aria_label(message.clone())
+        .p_4()
+        .text_color(rgb(0x9399b2))
+        .child(message)
+        .into_any_element()
+}
+
+fn state_text(summary: &ExchangeSummary) -> String {
+    match (summary.state, summary.has_response) {
+        (ExchangeState::Complete, _) => "complete".to_string(),
+        (ExchangeState::Active, _) => "in progress".to_string(),
+        (state, false) => format!("{}, no response", browse::exchange_state_label(state)),
+        (state, true) => browse::exchange_state_label(state).to_string(),
+    }
+}
+
+fn state_color(state: ExchangeState) -> Rgba {
+    match state {
+        ExchangeState::Complete => rgb(0x9399b2),
+        ExchangeState::Active => rgb(0x89b4fa),
+        _ => rgb(0xf9e2af),
+    }
+}
+
+const fn fidelity_label(fidelity: HeaderFidelity) -> &'static str {
+    match fidelity {
+        HeaderFidelity::ParsedFields => "parsed fields",
+        HeaderFidelity::Reconstructed => "reconstructed",
+        HeaderFidelity::WireObserved => "observed on the wire",
+    }
+}
+
+/// Start line and ordered header fields of one message, as stored.
+fn header_block(id: &'static str, revision: &MessageRevision) -> AnyElement {
+    let (start_line, heading) = match revision.direction {
+        MessageDirection::Request => (
+            format!("{} request", revision.protocol_version),
+            "Request headers",
+        ),
+        MessageDirection::Response => (
+            format!(
+                "{} {} {}",
+                revision.protocol_version,
+                revision
+                    .status_code
+                    .map_or_else(String::new, |s| s.to_string()),
+                revision.reason_phrase.as_deref().unwrap_or("")
+            ),
+            "Response headers",
+        ),
+    };
+    let summary = format!(
+        "{heading} · {start_line} · {} field{} ({})",
+        revision.headers.len(),
+        if revision.headers.len() == 1 { "" } else { "s" },
+        fidelity_label(revision.fidelity)
+    );
+    let rows = revision.headers.iter().enumerate().map(|(i, field)| {
+        let value = browse::escape_header_value(&field.value);
+        div()
+            .id(("header", i))
+            .role(Role::Row)
+            .aria_label(format!("{}: {value}", field.name))
+            .flex()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(160.))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(rgb(0x89b4fa))
+                    .child(field.name.clone()),
+            )
+            .child(div().min_w_0().overflow_hidden().child(value))
+    });
+    div()
+        .id(id)
+        .role(Role::Table)
+        .aria_label(summary.clone())
+        .flex()
+        .flex_col()
+        .font_family(MONO)
+        .text_xs()
+        .child(div().text_color(rgb(0xa6adc8)).child(summary))
+        .children(rows)
+        .into_any_element()
+}
+
+/// One line explaining what the body area shows: completeness, capture layer
+/// and window, or why there is no body.
+fn body_state_text(loaded: &LoadedDetail, view: BodyView) -> String {
+    let direction = browse::direction_label(loaded.direction);
+    match &loaded.body {
+        BodyPane::Absent(reason) => reason.clone(),
+        BodyPane::Empty => {
+            let state = loaded
+                .body_meta()
+                .map_or_else(String::new, browse::body_completeness_label);
+            format!("The {direction} body is empty ({state}).")
+        }
+        BodyPane::Loading { offset } => {
+            format!("Reading the {direction} body window at byte {offset:#x}…")
+        }
+        BodyPane::Failed(err) => format!("Could not read the {direction} body: {err}"),
+        BodyPane::Ready(window) => {
+            let state = browse::body_state_text(
+                window.committed_len,
+                window.expected_len,
+                window.completeness,
+                window.terminal_reason.as_deref(),
+            );
+            let range = format!(
+                "bytes {:#x}..{:#x} of {}",
+                window.offset,
+                window.end(),
+                window.committed_len
+            );
+            let layer = browse::capture_layer_label(window.capture_layer);
+            match view {
+                BodyView::Hex => format!(
+                    "{direction} body: {state}; {layer}. Hex, {range}. Shift+Up/Down selects rows, Ctrl+C copies them as hex."
+                ),
+                BodyView::Text => {
+                    let t = &window.text;
+                    let mut notes = format!(
+                        "{} decode error{}",
+                        t.decode_errors,
+                        if t.decode_errors == 1 { "" } else { "s" }
+                    );
+                    if let Some(at) = t.first_error_offset {
+                        notes.push_str(&format!(", first at byte {at:#x}"));
+                    }
+                    if t.leading_continuation > 0 {
+                        notes.push_str(&format!(
+                            "; {} byte(s) continue a character from the previous window",
+                            t.leading_continuation
+                        ));
+                    }
+                    if t.trailing_incomplete > 0 {
+                        notes.push_str(&format!(
+                            "; {} byte(s) start a character completed in the next window",
+                            t.trailing_incomplete
+                        ));
+                    }
+                    format!(
+                        "{direction} body: {state}; {layer}. Decoded as {}, {range}. {notes}. NUL shows as ␀, invalid bytes as �; stored bytes are unchanged.",
+                        t.encoding
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Index of the first visible row of a uniform list, from its scroll offset.
+pub(super) fn top_row(handle: &UniformListScrollHandle) -> usize {
+    let state = handle.0.borrow();
+    let Some(size) = state.last_item_size else {
+        return 0;
+    };
+    let item_h = size.item.height.as_f32();
+    if item_h <= 0.0 {
+        return 0;
+    }
+    (-state.base_handle.offset().y.as_f32() / item_h).max(0.0) as usize
+}
+
+// --- smoke evidence ------------------------------------------------------------
+
+/// Polls `view` every few milliseconds until `done` holds or `limit` passes.
+async fn wait_until(
+    view: &WeakEntity<WorkbenchView>,
+    cx: &mut AsyncApp,
+    limit: Duration,
+    done: impl Fn(&WorkbenchView) -> bool,
+) -> bool {
+    let start = Instant::now();
+    loop {
+        match view.read_with(cx, |this, _| done(this)) {
+            Ok(true) => return true,
+            Ok(false) if start.elapsed() < limit => {}
+            _ => return false,
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(2))
+            .await;
+    }
+}
+
+fn stats_text(stats: &ReadStats) -> String {
+    format!(
+        "summary_queries={} summary_rows={} detail_reads={} body_range_reads={} body_chunk_rows={} body_bytes={}",
+        stats.summary_queries,
+        stats.summary_rows,
+        stats.detail_reads,
+        stats.body_range_reads,
+        stats.body_chunk_rows,
+        stats.body_bytes
+    )
+}
+
+/// Smoke-launch evidence for M1.3 through the same controller calls the
+/// table and keyboard use: pages the whole history by asking for the row
+/// after the last paged one, selects `row`, waits for its headers and first
+/// body window, and checks the read counters. Returns the log lines and
+/// whether every check held.
+pub(super) async fn smoke_browse(
+    view: WeakEntity<WorkbenchView>,
+    row: usize,
+    cx: &mut AsyncApp,
+) -> (Vec<String>, bool) {
+    let limit = Duration::from_secs(300);
+    let mut lines = Vec::new();
+    let mut ok = true;
+    if !wait_until(&view, cx, limit, |this| {
+        this.browse_error.is_some()
+            || this
+                .browse
+                .as_ref()
+                .is_some_and(|b| !b.session.page_loading())
+    })
+    .await
+    {
+        return (vec!["browse: history did not load".to_string()], false);
+    }
+    let start = Instant::now();
+    loop {
+        let state = view.read_with(cx, |this, _| {
+            this.browse.as_ref().map(|b| {
+                (
+                    b.session.row_count(),
+                    b.session.exhausted() || b.session.page_error().is_some(),
+                    b.session.page_loading(),
+                )
+            })
+        });
+        let Ok(Some((rows, done, loading))) = state else {
+            let error = view
+                .read_with(cx, |this, _| this.browse_error.clone())
+                .ok()
+                .flatten();
+            return (
+                vec![format!(
+                    "browse: no history ({})",
+                    error.unwrap_or_default()
+                )],
+                false,
+            );
+        };
+        if done && !loading {
+            break;
+        }
+        if start.elapsed() > limit {
+            return (vec!["browse: paging timed out".to_string()], false);
+        }
+        if !loading {
+            view.update(cx, |this, cx| this.show_history_rows(rows..rows + 1, cx))
+                .ok();
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(1))
+            .await;
+    }
+    let paged_ms = start.elapsed().as_secs_f64() * 1e3;
+    let Ok(Some(history)) = view.read_with(cx, |this, _| {
+        this.browse.as_ref().map(|b| {
+            (
+                b.session.pages_loaded(),
+                b.session.row_count(),
+                b.session.resident_pages(),
+                b.session.resident_rows(),
+                b.session.high_water(),
+                b.session.page_error().map(str::to_string),
+                b.history_stats,
+                b.detail_stats,
+            )
+        })
+    }) else {
+        return (vec!["browse: closed while paging".to_string()], false);
+    };
+    let (pages, rows, resident_pages, resident_rows, high_water, page_error, hist, det) = history;
+    lines.push(format!(
+        "history paged: pages={pages} rows={rows} resident_pages={resident_pages} resident_rows={resident_rows} high_water={} elapsed_ms={paged_ms:.1}{}",
+        high_water.map_or_else(|| "none".to_string(), |h| h.to_string()),
+        page_error.map_or_else(String::new, |e| format!(" error={e}"))
+    ));
+    lines.push(format!(
+        "history connection after paging: {}",
+        stats_text(&hist)
+    ));
+    lines.push(format!(
+        "detail connection before selection: {}",
+        stats_text(&det)
+    ));
+    if hist.body_chunk_rows != 0 || hist.body_range_reads != 0 || det != ReadStats::default() {
+        lines.push("CHECK FAILED: paging read body data or touched the detail connection".into());
+        ok = false;
+    }
+    if rows == 0 {
+        lines.push("no exchanges to select".to_string());
+        return (lines, ok);
+    }
+
+    view.update(cx, |this, cx| {
+        this.list_scroll.scroll_to_item(row, ScrollStrategy::Top);
+        this.select_row(row, cx);
+    })
+    .ok();
+    let settled = wait_until(&view, cx, limit, |this| {
+        this.browse
+            .as_ref()
+            .is_some_and(|b| match b.session.detail() {
+                DetailPane::Loaded(d) => !matches!(d.body, BodyPane::Loading { .. }),
+                DetailPane::Failed { .. } => true,
+                _ => false,
+            })
+    })
+    .await;
+    if !settled {
+        lines.push("CHECK FAILED: the selected detail did not load".into());
+        return (lines, false);
+    }
+    let report = view.read_with(cx, |this, _| {
+        let b = this.browse.as_ref()?;
+        let DetailPane::Loaded(d) = b.session.detail() else {
+            return Some(vec![format!("detail failed: {:?}", b.session.detail())]);
+        };
+        let s = &d.detail.summary;
+        let mut out = vec![
+            format!(
+                "selected row={row} seq={} exchange={} {} {}{} status={} state={}",
+                s.seq,
+                s.id,
+                s.method,
+                s.authority,
+                s.path,
+                s.status_code.map_or_else(|| "none".to_string(), |c| c.to_string()),
+                state_text(s)
+            ),
+            format!(
+                "detail: request_headers={} response_headers={} headers_ms={:.1}",
+                d.detail.request.headers.len(),
+                d.detail
+                    .response
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), |r| r.headers.len().to_string()),
+                b.headers_ms.unwrap_or(f64::NAN)
+            ),
+            format!("body: {}", body_state_text(d, BodyView::Hex)),
+        ];
+        if let BodyPane::Ready(w) = &d.body {
+            out.push(format!(
+                "body window: offset={:#x} len={} (bound {}) window_ms={:.1} first hex row: {}",
+                w.offset,
+                w.bytes.len(),
+                browse::BODY_WINDOW_LEN,
+                b.window_ms.unwrap_or(f64::NAN),
+                w.hex_row(0)
+            ));
+        }
+        out.push(format!(
+            "history connection after selection: {}",
+            stats_text(&b.history_stats)
+        ));
+        out.push(format!(
+            "detail connection after selection: {}",
+            stats_text(&b.detail_stats)
+        ));
+        let expect_window = matches!(d.body, BodyPane::Ready(_));
+        let det = b.detail_stats;
+        let hist = b.history_stats;
+        let pass = hist.body_chunk_rows == 0
+            && det.detail_reads == 1
+            && det.body_range_reads == u64::from(expect_window)
+            && (det.body_chunk_rows > 0) == expect_window
+            && det.body_bytes <= browse::BODY_WINDOW_LEN as u64;
+        out.push(if pass {
+            format!(
+                "check: paging read 0 body chunks; selection read headers, then {} bounded body window(s)",
+                det.body_range_reads
+            )
+        } else {
+            "CHECK FAILED: unexpected body reads around selection".to_string()
+        });
+        Some(out)
+    });
+    match report {
+        Ok(Some(more)) => {
+            ok &= !more
+                .iter()
+                .any(|l| l.starts_with("CHECK FAILED") || l.starts_with("detail failed"));
+            lines.extend(more);
+        }
+        _ => {
+            lines.push("browse closed before the report".to_string());
+            ok = false;
+        }
+    }
+    (lines, ok)
+}

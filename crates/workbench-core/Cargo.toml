@@ -24,3 +24,8 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
+
+# Test-only SQLite authorizer (`Connection::authorizer`) that proves at the SQL
+# level which tables a read touches. Production builds keep their features.
+[dev-dependencies]
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup", "hooks"] }

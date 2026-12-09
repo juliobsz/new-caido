@@ -132,3 +132,27 @@ jobs:
             exit 1
           fi
           [ "$before" = "$(cksum < "$project")" ]
+
+      - name: Smoke desktop history browse
+        timeout-minutes: 10
+        run: |
+          exe=./target/debug/workbench-desktop
+          launch() {
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              xvfb-run -a -s "-screen 0 1920x1080x24" "$exe" "$@"
+            else
+              "$exe" "$@"
+            fi
+          }
+          dir="$RUNNER_TEMP/m13-smoke"
+          mkdir -p "$dir"
+          project="$dir/history.wbproj"
+          cargo run --locked -q -p workbench-core --example generate_history --             "$project" --rows 1200 --leave-last-active
+          # Row 0 is the newest exchange, left active and recovered as
+          # interrupted on open; row 1090 is fixture row 110, whose response
+          # body is truncated.
+          for row in 0 1090; do
+            launch --smoke-launch --open "$project" --smoke-row "$row" 2>&1 | tee "$dir/browse-$row.log"
+            grep -q 'history connection after paging: .* body_range_reads=0 body_chunk_rows=0' "$dir/browse-$row.log"
+            grep -q '^workbench-desktop: check: paging read 0 body chunks' "$dir/browse-$row.log"
+          done

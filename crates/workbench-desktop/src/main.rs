@@ -23,6 +23,7 @@ pub enum StartupProject {
 enum LaunchAction {
     Run {
         smoke_launch: bool,
+        smoke_row: usize,
         project: Option<StartupProject>,
     },
     Help,
@@ -34,6 +35,7 @@ where
     S: Into<OsString>,
 {
     let mut smoke_launch = false;
+    let mut smoke_row = 0;
     let mut project = None;
     let mut args = args.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
@@ -41,6 +43,12 @@ where
         match flag.as_str() {
             "--smoke-launch" => smoke_launch = true,
             "--help" | "-h" => return Ok(LaunchAction::Help),
+            "--smoke-row" => {
+                smoke_row = args
+                    .next()
+                    .and_then(|v| v.to_string_lossy().parse().ok())
+                    .ok_or_else(|| "--smoke-row requires a row number".to_string())?;
+            }
             "--create" | "--open" => {
                 if project.is_some() {
                     return Err("pass at most one of --create or --open".to_string());
@@ -60,26 +68,30 @@ where
     }
     Ok(LaunchAction::Run {
         smoke_launch,
+        smoke_row,
         project,
     })
 }
 
 fn usage() -> &'static str {
-    "Usage: workbench-desktop [--create <path> | --open <path>] [--smoke-launch] [--help]\n\n\
+    "Usage: workbench-desktop [--create <path> | --open <path>] [--smoke-launch [--smoke-row <n>]] [--help]\n\n\
      Options:\n  \
      --create <path>  Create a new project at <path> and open it.\n  \
      --open <path>    Open the existing project at <path>.\n  \
      --smoke-launch   Open the real window, render the first frame, log window info and quit.\n                   \
-     Exits 1 if a requested --create or --open failed.\n  \
+     Exits 1 if a requested --create or --open failed. With a project, pages\n                   \
+     the whole history, selects a row, reads its detail and logs read counts.\n  \
+     --smoke-row <n>  History row (0 = newest) the smoke launch selects.\n  \
      -h, --help       Print this help message."
 }
 
 fn main() {
-    let (smoke_launch, project) = match parse_args(std::env::args_os().skip(1)) {
+    let (smoke_launch, smoke_row, project) = match parse_args(std::env::args_os().skip(1)) {
         Ok(LaunchAction::Run {
             smoke_launch,
+            smoke_row,
             project,
-        }) => (smoke_launch, project),
+        }) => (smoke_launch, smoke_row, project),
         Ok(LaunchAction::Help) => {
             println!("{}", usage());
             return;
@@ -107,7 +119,9 @@ fn main() {
                 ..Default::default()
             },
             cx,
-            |window, cx| cx.new(|cx| app::WorkbenchView::new(smoke_launch, project, window, cx)),
+            |window, cx| {
+                cx.new(|cx| app::WorkbenchView::new(smoke_launch, smoke_row, project, window, cx))
+            },
         )
         .expect("failed to open the workbench window");
         cx.activate(true);
@@ -125,6 +139,7 @@ mod tests {
             parse_args(Vec::<&str>::new()),
             Ok(LaunchAction::Run {
                 smoke_launch: false,
+                smoke_row: 0,
                 project: None,
             })
         );
@@ -136,6 +151,7 @@ mod tests {
             parse_args(["--smoke-launch"]),
             Ok(LaunchAction::Run {
                 smoke_launch: true,
+                smoke_row: 0,
                 project: None,
             })
         );
@@ -149,6 +165,7 @@ mod tests {
             parse_args(["--create", "a.wbproj", "--smoke-launch"]),
             Ok(LaunchAction::Run {
                 smoke_launch: true,
+                smoke_row: 0,
                 project: Some(StartupProject::Create(PathBuf::from("a.wbproj"))),
             })
         );
@@ -156,9 +173,19 @@ mod tests {
             parse_args(["--open", "b.wbproj"]),
             Ok(LaunchAction::Run {
                 smoke_launch: false,
+                smoke_row: 0,
                 project: Some(StartupProject::Open(PathBuf::from("b.wbproj"))),
             })
         );
+        assert_eq!(
+            parse_args(["--open", "c.wbproj", "--smoke-launch", "--smoke-row", "7"]),
+            Ok(LaunchAction::Run {
+                smoke_launch: true,
+                smoke_row: 7,
+                project: Some(StartupProject::Open(PathBuf::from("c.wbproj"))),
+            })
+        );
+        assert!(parse_args(["--smoke-row", "x"]).is_err());
         assert!(parse_args(["--open"]).is_err());
         assert!(parse_args(["--open", "a", "--create", "b"]).is_err());
     }
