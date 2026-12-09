@@ -1,13 +1,15 @@
 //! Headless window tests of exchange annotations: keyboard editing, saving
 //! through the core, injected save failures, per-exchange drafts, removal,
-//! reopening the project and a save that outlives a project switch.
+//! reopening the project, a save that outlives a project switch, and the
+//! note's caret, selection and clipboard.
 
 use super::super::WorkbenchView;
 use super::super::tests::{Fixture, WAIT, open, press};
 use super::AnnotationKey;
 use gpui_kit::test::{TestAppContextExt, TestWindowExt};
-use gpui_kit::{AnyWindowHandle, AppContext, Entity, Role, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext, ClipboardItem, Entity, Role, TestAppContext};
 use std::path::Path;
+use workbench_core::browse::{BodyPane, DetailPane, hex_copy};
 use workbench_core::{Annotation, AnnotationColor, ExchangeId, ProjectId};
 
 /// Waits until the history of the open project is fully read.
@@ -424,4 +426,200 @@ async fn save_in_flight_never_lands_on_the_next_project(cx: &mut TestAppContext)
             assert!(back.error.is_some_and(|e| e.contains("no longer open")));
         }
     }
+}
+
+/// The platform's copy/cut/paste/select-all modifier, as `secondary-`
+/// resolves it: Cmd on macOS, Ctrl elsewhere.
+fn secondary(key: &str) -> String {
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    format!("{modifier}-{key}")
+}
+
+fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+    cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+}
+
+fn seed_clipboard(cx: &mut TestAppContext, text: &str) {
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(text.to_string())));
+}
+
+/// Waits until the shown exchange's body window is read; returns its bytes.
+async fn wait_body(
+    handle: AnyWindowHandle,
+    view: &Entity<WorkbenchView>,
+    cx: &mut TestAppContext,
+) -> Vec<u8> {
+    cx.wait_for(handle, WAIT, |_, cx| body_bytes(view.read(cx)).is_some())
+        .await;
+    view.read_with(cx, |this, _| body_bytes(this).unwrap())
+}
+
+fn body_bytes(this: &WorkbenchView) -> Option<Vec<u8>> {
+    let DetailPane::Loaded(loaded) = this.browse.as_ref()?.session.detail() else {
+        return None;
+    };
+    match &loaded.body {
+        BodyPane::Ready(window) => Some(window.bytes.clone()),
+        _ => None,
+    }
+}
+
+/// The hex a body copy of the current hex selection must yield.
+fn expected_body_copy(view: &Entity<WorkbenchView>, cx: &mut TestAppContext) -> String {
+    view.read_with(cx, |this, _| {
+        let DetailPane::Loaded(loaded) = this.browse.as_ref().unwrap().session.detail() else {
+            panic!("detail should be loaded");
+        };
+        let BodyPane::Ready(window) = &loaded.body else {
+            panic!("body should be ready");
+        };
+        let anchor = this.body_anchor.unwrap_or(this.body_cursor);
+        hex_copy(window.hex_rows_bytes(anchor, this.body_cursor).1)
+    })
+}
+
+/// Copy in the focused note never copies captured body bytes: with no
+/// selection the clipboard is left as it was, with a selection it holds
+/// exactly the selected note text. Copy from the focused detail pane still
+/// copies the selected body bytes as hex.
+#[gpui_kit::test]
+async fn note_copy_never_copies_body_bytes(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("annotate-copy", 3);
+    let (handle, view) = open(cx, &fixture.path);
+    wait_rows(handle, &view, cx).await;
+    select(handle, &view, cx, "home").await;
+    let mut bytes = wait_body(handle, &view, cx).await;
+    press(handle, cx, "ctrl-2");
+    if bytes.is_empty() {
+        // Show the direction that has a body.
+        press(handle, cx, "ctrl-r");
+        bytes = wait_body(handle, &view, cx).await;
+    }
+    assert!(!bytes.is_empty(), "the fixture exchange has no body bytes");
+
+    // Body copy from the detail pane is unchanged.
+    press(handle, cx, "shift-down");
+    let body_copy = expected_body_copy(&view, cx);
+    assert!(!body_copy.is_empty());
+    seed_clipboard(cx, "sentinel");
+    press(handle, cx, "ctrl-c");
+    assert_eq!(clipboard(cx).as_deref(), Some(body_copy.as_str()));
+
+    // In the note, copy without a selection leaves the clipboard alone.
+    seed_clipboard(cx, "sentinel");
+    press(handle, cx, "ctrl-3");
+    assert!(focused(handle, cx, "annotation-note"));
+    press(handle, cx, &secondary("c"));
+    assert_eq!(clipboard(cx).as_deref(), Some("sentinel"));
+    type_text(handle, cx, "héllo");
+    press(handle, cx, "enter");
+    type_text(handle, cx, "wörld");
+    for key in [secondary("c"), "ctrl-c".to_string(), secondary("x")] {
+        press(handle, cx, &key);
+        assert_eq!(clipboard(cx).as_deref(), Some("sentinel"), "{key}");
+    }
+    assert_eq!(shown(handle, cx).note, "héllo\nwörld");
+
+    // With a selection, exactly the selected note text is copied.
+    for _ in 0..4 {
+        press(handle, cx, "shift-left");
+    }
+    press(handle, cx, &secondary("c"));
+    assert_eq!(clipboard(cx).as_deref(), Some("örld"));
+    press(handle, cx, "shift-up");
+    press(handle, cx, &secondary("c"));
+    assert_eq!(clipboard(cx).as_deref(), Some("éllo\nwörld"));
+    press(handle, cx, &secondary("a"));
+    press(handle, cx, &secondary("c"));
+    assert_eq!(clipboard(cx).as_deref(), Some("héllo\nwörld"));
+    // Ctrl+C, even where it is not the copy key (macOS), never reaches the
+    // body copy from the note.
+    seed_clipboard(cx, "sentinel");
+    press(handle, cx, "ctrl-c");
+    let after = clipboard(cx).unwrap();
+    assert_ne!(after, body_copy);
+    assert!(after == "sentinel" || after == "héllo\nwörld", "{after}");
+    assert!(focused(handle, cx, "annotation-note"));
+}
+
+/// The caret moves by chars across lines of multibyte text; typing inserts
+/// at the caret, a Shift selection is replaced by typed text, Delete and
+/// Backspace remove one char at the caret.
+#[gpui_kit::test]
+async fn note_caret_edits_multibyte_lines(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("annotate-caret", 3);
+    let (handle, view) = open(cx, &fixture.path);
+    wait_rows(handle, &view, cx).await;
+    let key = select(handle, &view, cx, "home").await;
+    press(handle, cx, "ctrl-3");
+    type_text(handle, cx, "añb");
+    press(handle, cx, "enter");
+    type_text(handle, cx, "çd€");
+
+    press(handle, cx, "home");
+    press(handle, cx, "right");
+    press(handle, cx, "up");
+    type_text(handle, cx, "X");
+    assert_eq!(shown(handle, cx).note, "aXñb\nçd€");
+    press(handle, cx, "right");
+    type_text(handle, cx, "Y");
+    assert_eq!(shown(handle, cx).note, "aXñYb\nçd€");
+    // Down keeps the column, clamped to the shorter line's end.
+    press(handle, cx, "down");
+    type_text(handle, cx, "Z");
+    assert_eq!(shown(handle, cx).note, "aXñYb\nçd€Z");
+    press(handle, cx, "left");
+    press(handle, cx, "left");
+    press(handle, cx, "shift-left");
+    type_text(handle, cx, "é");
+    assert_eq!(shown(handle, cx).note, "aXñYb\nçé€Z");
+    press(handle, cx, "delete");
+    press(handle, cx, "backspace");
+    assert_eq!(shown(handle, cx).note, "aXñYb\nçZ");
+    // A selection across the line break is replaced as a whole.
+    press(handle, cx, "end");
+    press(handle, cx, "shift-up");
+    press(handle, cx, "shift-home");
+    type_text(handle, cx, "—");
+    assert_eq!(shown(handle, cx).note, "—");
+    press(handle, cx, "ctrl-s");
+    wait_saved(handle, &view, cx).await;
+    assert_eq!(
+        core_annotation(&view, cx, key.1).map(|a| a.note),
+        Some("—".to_string())
+    );
+}
+
+/// Cut puts the selected note text on the clipboard and removes it; paste
+/// inserts it at the caret, replacing a selection.
+#[gpui_kit::test]
+async fn note_cut_and_paste_round_trip(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("annotate-cut", 3);
+    let (handle, view) = open(cx, &fixture.path);
+    wait_rows(handle, &view, cx).await;
+    select(handle, &view, cx, "home").await;
+    press(handle, cx, "ctrl-3");
+    type_text(handle, cx, "one twö");
+    for _ in 0..3 {
+        press(handle, cx, "shift-left");
+    }
+    press(handle, cx, &secondary("x"));
+    assert_eq!(clipboard(cx).as_deref(), Some("twö"));
+    assert_eq!(shown(handle, cx).note, "one ");
+    press(handle, cx, "home");
+    press(handle, cx, &secondary("v"));
+    assert_eq!(shown(handle, cx).note, "twöone ");
+    // Paste replaces the selection and drops carriage returns.
+    seed_clipboard(cx, "a\r\nb");
+    press(handle, cx, "shift-end");
+    press(handle, cx, &secondary("v"));
+    assert_eq!(shown(handle, cx).note, "twöa\nb");
+    press(handle, cx, &secondary("a"));
+    press(handle, cx, &secondary("x"));
+    assert_eq!(clipboard(cx).as_deref(), Some("twöa\nb"));
+    assert_eq!(shown(handle, cx).note, "");
 }

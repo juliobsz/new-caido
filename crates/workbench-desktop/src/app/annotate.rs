@@ -10,10 +10,18 @@
 //! was started for and is applied only to that key, so a save that finishes
 //! after a project switch never reaches the exchange shown now. A failed save
 //! keeps the draft and explains what happened in the section.
+//!
+//! The note is a small text editor with a caret and a selection, counted in
+//! byte offsets on UTF-8 char boundaries. Copy and cut in the note only ever
+//! touch the clipboard with selected note text: with an empty selection they
+//! leave the clipboard unchanged, and the detail pane's body-bytes copy is
+//! never reached from the focused note.
 
-use super::{MONO, SelectFirst, SelectLast, SelectNext, SelectPrev, WorkbenchView, browse};
+use super::{CopyBytes, MONO, SelectNext, SelectPrev, WorkbenchView, browse};
 use gpui_kit::{prelude::*, *};
 use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
 use workbench_core::browse::DetailPane;
 use workbench_core::{Annotation, AnnotationColor, ExchangeId, ProjectError, ProjectId};
 
@@ -25,18 +33,54 @@ actions!(
         RevertAnnotation,
         RemoveAnnotation,
         NoteBackspace,
+        NoteDelete,
         NoteNewline,
+        NoteLeft,
+        NoteRight,
+        NoteUp,
+        NoteDown,
+        NoteHome,
+        NoteEnd,
+        NoteSelectLeft,
+        NoteSelectRight,
+        NoteSelectUp,
+        NoteSelectDown,
+        NoteSelectHome,
+        NoteSelectEnd,
+        NoteSelectAll,
+        NoteCopy,
+        NoteCut,
+        NotePaste,
         NextColor,
         PrevColor,
     ]
 );
 
+/// The note's own key context. Its bindings are deeper than the detail
+/// pane's ("Detail"), so they win while the note is focused: Ctrl+C (Cmd+C
+/// on macOS) copies note text and never reaches the body-bytes copy.
+const NOTE_CONTEXT: &str = "AnnotationNote";
+
 pub fn bind_keys(cx: &mut App) {
+    let note = Some(NOTE_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("ctrl-3", FocusAnnotationNote, None),
         KeyBinding::new("ctrl-s", SaveAnnotation, Some("Annotation")),
-        KeyBinding::new("backspace", NoteBackspace, Some("AnnotationNote")),
-        KeyBinding::new("enter", NoteNewline, Some("AnnotationNote")),
+        KeyBinding::new("backspace", NoteBackspace, note),
+        KeyBinding::new("delete", NoteDelete, note),
+        KeyBinding::new("enter", NoteNewline, note),
+        KeyBinding::new("left", NoteLeft, note),
+        KeyBinding::new("right", NoteRight, note),
+        KeyBinding::new("up", NoteUp, note),
+        KeyBinding::new("down", NoteDown, note),
+        KeyBinding::new("home", NoteHome, note),
+        KeyBinding::new("end", NoteEnd, note),
+        KeyBinding::new("shift-left", NoteSelectLeft, note),
+        KeyBinding::new("shift-right", NoteSelectRight, note),
+        KeyBinding::new("shift-up", NoteSelectUp, note),
+        KeyBinding::new("shift-down", NoteSelectDown, note),
+        KeyBinding::new("shift-home", NoteSelectHome, note),
+        KeyBinding::new("shift-end", NoteSelectEnd, note),
         KeyBinding::new("right", NextColor, Some("AnnotationColors")),
         KeyBinding::new("left", PrevColor, Some("AnnotationColors")),
         KeyBinding::new("enter", SaveAnnotation, Some("AnnotationSaveButton")),
@@ -46,6 +90,25 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", RemoveAnnotation, Some("AnnotationRemoveButton")),
         KeyBinding::new("space", RemoveAnnotation, Some("AnnotationRemoveButton")),
     ]);
+    // `secondary` is Cmd on macOS and Ctrl on Windows and Linux; only a
+    // binding loaded with the host OS resolves it.
+    let note_context = KeyBindingContextPredicate::parse(NOTE_CONTEXT)
+        .map(Rc::new)
+        .ok();
+    let clipboard_keys: [(&str, Box<dyn Action>); 4] = [
+        ("secondary-a", Box::new(NoteSelectAll)),
+        ("secondary-c", Box::new(NoteCopy)),
+        ("secondary-x", Box::new(NoteCut)),
+        ("secondary-v", Box::new(NotePaste)),
+    ];
+    let bindings = clipboard_keys
+        .into_iter()
+        .map(|(keys, action)| {
+            KeyBinding::load(keys, action, note_context.clone(), false, None, cx)
+                .expect("static note key binding")
+        })
+        .collect::<Vec<_>>();
+    cx.bind_keys(bindings);
 }
 
 /// Annotation key: the project and the exchange in it.
@@ -106,6 +169,89 @@ pub(super) struct Annotate {
     /// does not replace what that save stored.
     save_epoch: u64,
     saving: Option<Saving>,
+    /// Caret and selection of the note of one exchange; any other exchange
+    /// starts with the caret at the end of its note.
+    caret: Option<NoteCaret>,
+}
+
+/// Caret of the note editor. `anchor == cursor` means no selection. Offsets
+/// are clamped to the shown note and its char boundaries before use, since
+/// the note can change underneath (a read, a save, Revert or Remove).
+struct NoteCaret {
+    key: AnnotationKey,
+    anchor: usize,
+    cursor: usize,
+}
+
+/// A caret movement in the note.
+#[derive(Clone, Copy)]
+enum Motion {
+    Left,
+    Right,
+    Up,
+    Down,
+    LineStart,
+    LineEnd,
+}
+
+/// `at` clamped into `text` and moved back onto a char boundary.
+fn clamp_offset(text: &str, at: usize) -> usize {
+    text.floor_char_boundary(at.min(text.len()))
+}
+
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |i| i + 1)
+}
+
+fn line_end(text: &str, at: usize) -> usize {
+    text[at..].find('\n').map_or(text.len(), |i| at + i)
+}
+
+/// The offset `column` chars into the line starting at `start`, or its end.
+fn column_offset(text: &str, start: usize, column: usize) -> usize {
+    let end = line_end(text, start);
+    text[start..end]
+        .char_indices()
+        .nth(column)
+        .map_or(end, |(i, _)| start + i)
+}
+
+/// Where `motion` moves the caret at `at` in `text`.
+fn moved(text: &str, at: usize, motion: Motion) -> usize {
+    match motion {
+        Motion::Left => text[..at]
+            .chars()
+            .next_back()
+            .map_or(0, |c| at - c.len_utf8()),
+        Motion::Right => text[at..].chars().next().map_or(at, |c| at + c.len_utf8()),
+        Motion::LineStart => line_start(text, at),
+        Motion::LineEnd => line_end(text, at),
+        Motion::Up => {
+            let start = line_start(text, at);
+            if start == 0 {
+                return 0;
+            }
+            let column = text[start..at].chars().count();
+            column_offset(text, line_start(text, start - 1), column)
+        }
+        Motion::Down => {
+            let end = line_end(text, at);
+            if end == text.len() {
+                return end;
+            }
+            let column = text[line_start(text, at)..at].chars().count();
+            column_offset(text, end + 1, column)
+        }
+    }
+}
+
+/// Pasted text without control characters other than new lines and tabs;
+/// Windows line endings become `\n`.
+fn paste_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .collect()
 }
 
 impl Annotate {
@@ -126,7 +272,33 @@ impl Annotate {
             load_task: None,
             save_epoch: 0,
             saving: None,
+            caret: None,
         }
+    }
+
+    /// Anchor and cursor of the note caret for `key` in `note`.
+    fn note_caret(&self, key: &AnnotationKey, note: &str) -> (usize, usize) {
+        match &self.caret {
+            Some(caret) if caret.key == *key => (
+                clamp_offset(note, caret.anchor),
+                clamp_offset(note, caret.cursor),
+            ),
+            _ => (note.len(), note.len()),
+        }
+    }
+
+    /// The selected byte range of the note (empty at the caret).
+    fn note_selection(&self, key: &AnnotationKey, note: &str) -> Range<usize> {
+        let (anchor, cursor) = self.note_caret(key, note);
+        anchor.min(cursor)..anchor.max(cursor)
+    }
+
+    fn set_caret(&mut self, key: AnnotationKey, anchor: usize, cursor: usize) {
+        self.caret = Some(NoteCaret {
+            key,
+            anchor,
+            cursor,
+        });
     }
 
     /// Forgets stored annotations and reads in flight when a project action
@@ -241,9 +413,14 @@ impl WorkbenchView {
 
     /// Applies `edit` to the draft of the shown exchange, starting it from
     /// the stored annotation. Refused while that annotation is being read.
-    fn edit_annotation(&mut self, edit: impl FnOnce(&mut Annotation), cx: &mut Context<Self>) {
+    /// Returns whether the edit was applied.
+    fn edit_annotation(
+        &mut self,
+        edit: impl FnOnce(&mut Annotation),
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(key) = self.annotation_key() else {
-            return;
+            return false;
         };
         let state = &mut self.annotate;
         let base = match state.stored.get(&key) {
@@ -254,7 +431,7 @@ impl WorkbenchView {
                     "The annotation is still being read; try again in a moment.".to_string(),
                     cx,
                 );
-                return;
+                return false;
             }
         };
         let mut draft = state.drafts.remove(&key).unwrap_or_else(|| base.clone());
@@ -263,10 +440,139 @@ impl WorkbenchView {
             state.drafts.insert(key, draft);
         }
         cx.notify();
+        true
     }
 
     fn set_annotation_color(&mut self, color: Option<AnnotationColor>, cx: &mut Context<Self>) {
         self.edit_annotation(|draft| draft.color = color, cx);
+    }
+
+    /// The shown exchange and the note shown for it (empty while unknown).
+    fn shown_note(&self) -> Option<(AnnotationKey, String)> {
+        let key = self.annotation_key()?;
+        let note = self
+            .annotate
+            .shown(&key)
+            .map(|a| a.note.clone())
+            .unwrap_or_default();
+        Some((key, note))
+    }
+
+    /// Replaces the range `pick` chooses from the note's selection (and
+    /// caret) with `text`, then puts the caret after the inserted text.
+    fn replace_note(
+        &mut self,
+        pick: impl FnOnce(&str, Range<usize>, usize) -> Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((key, note)) = self.shown_note() else {
+            return;
+        };
+        let (_, cursor) = self.annotate.note_caret(&key, &note);
+        let range = pick(&note, self.annotate.note_selection(&key, &note), cursor);
+        if range.is_empty() && text.is_empty() {
+            return;
+        }
+        let at = range.start + text.len();
+        let applied = self.edit_annotation(
+            |draft| {
+                // The draft starts from the shown note, so `range` fits it.
+                draft.note.replace_range(range, text);
+            },
+            cx,
+        );
+        if applied {
+            self.annotate.set_caret(key, at, at);
+        }
+    }
+
+    /// Inserts `text` at the caret, replacing the selection.
+    fn insert_note_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.replace_note(|_, selection, _| selection, text, cx);
+    }
+
+    /// Deletes the selection, or the char before (`forward == false`) or
+    /// after the caret.
+    fn delete_note_char(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.replace_note(
+            |note, selection, cursor| {
+                if !selection.is_empty() {
+                    selection
+                } else if forward {
+                    cursor..moved(note, cursor, Motion::Right)
+                } else {
+                    moved(note, cursor, Motion::Left)..cursor
+                }
+            },
+            "",
+            cx,
+        );
+    }
+
+    /// Moves the caret; with `extend`, the selection grows from its anchor.
+    /// Without it, Left and Right collapse a selection to its edge.
+    fn move_note_caret(&mut self, motion: Motion, extend: bool, cx: &mut Context<Self>) {
+        let Some((key, note)) = self.shown_note() else {
+            return;
+        };
+        let (anchor, cursor) = self.annotate.note_caret(&key, &note);
+        let selection = anchor.min(cursor)..anchor.max(cursor);
+        let (anchor, cursor) = match motion {
+            _ if extend => (anchor, moved(&note, cursor, motion)),
+            Motion::Left if !selection.is_empty() => (selection.start, selection.start),
+            Motion::Right if !selection.is_empty() => (selection.end, selection.end),
+            _ => {
+                let at = moved(&note, cursor, motion);
+                (at, at)
+            }
+        };
+        self.annotate.set_caret(key, anchor, cursor);
+        cx.notify();
+    }
+
+    fn select_all_note(&mut self, cx: &mut Context<Self>) {
+        let Some((key, note)) = self.shown_note() else {
+            return;
+        };
+        self.annotate.set_caret(key, 0, note.len());
+        cx.notify();
+    }
+
+    /// The selected note text, if any.
+    fn selected_note_text(&self) -> Option<String> {
+        let (key, note) = self.shown_note()?;
+        let selection = self.annotate.note_selection(&key, &note);
+        (!selection.is_empty()).then(|| note[selection].to_string())
+    }
+
+    /// Copies the selected note text. With no selection the clipboard is
+    /// left unchanged: nothing else, least of all body bytes, is copied.
+    fn copy_note(&mut self, cx: &mut Context<Self>) {
+        match self.selected_note_text() {
+            Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            None => self.report(
+                "Nothing to copy: select note text first (Shift+arrows).".to_string(),
+                cx,
+            ),
+        }
+    }
+
+    /// Cuts the selected note text; does nothing without a selection.
+    fn cut_note(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.selected_note_text() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.insert_note_text("", cx);
+    }
+
+    /// Pastes clipboard text at the caret, replacing the selection.
+    fn paste_note(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        self.insert_note_text(&paste_text(&text), cx);
     }
 
     fn step_annotation_color(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -488,13 +794,48 @@ impl WorkbenchView {
                 .child(choice_label(choice))
         });
 
-        let mut lines: Vec<String> = annotation.note.split('\n').map(str::to_string).collect();
         let placeholder = annotation.note.is_empty() && !note_focused;
-        if placeholder {
-            lines = vec!["Add a note (Ctrl+3)".to_string()];
-        } else if note_focused && let Some(last) = lines.last_mut() {
-            last.push('▏');
-        }
+        let lines: Vec<AnyElement> = if placeholder {
+            vec![note_line(vec!["Add a note (Ctrl+3)".into_any_element()])]
+        } else {
+            let note = annotation.note.as_str();
+            let (_, cursor) = state.note_caret(&key, note);
+            let selection = state.note_selection(&key, note);
+            let mut start = 0;
+            note.split('\n')
+                .map(|line| {
+                    let end = start + line.len();
+                    let line_selection =
+                        selection.start.clamp(start, end)..selection.end.clamp(start, end);
+                    let caret = (note_focused && (start..=end).contains(&cursor)).then_some(cursor);
+                    // Cut the line at the selection edges and the caret.
+                    let mut cuts = vec![start, line_selection.start, line_selection.end, end];
+                    cuts.extend(caret);
+                    cuts.sort_unstable();
+                    cuts.dedup();
+                    let mut parts: Vec<AnyElement> = Vec::new();
+                    for pair in cuts.windows(2) {
+                        if caret == Some(pair[0]) {
+                            parts.push(caret_mark());
+                        }
+                        let text = note[pair[0]..pair[1]].to_string();
+                        let selected =
+                            line_selection.start <= pair[0] && pair[1] <= line_selection.end;
+                        parts.push(
+                            div()
+                                .when(selected, |d| d.bg(rgb(0x585b70)))
+                                .child(text)
+                                .into_any_element(),
+                        );
+                    }
+                    if caret == Some(end) {
+                        parts.push(caret_mark());
+                    }
+                    start = end + 1;
+                    note_line(parts)
+                })
+                .collect()
+        };
 
         let button = |id: &'static str,
                       context: &'static str,
@@ -624,7 +965,7 @@ impl WorkbenchView {
                     .aria_label("Annotation note")
                     .aria_value(annotation.note.clone())
                     .aria_placeholder("Add a note")
-                    .key_context("AnnotationNote")
+                    .key_context(NOTE_CONTEXT)
                     .track_focus(&state.note_focus)
                     .on_key_down(cx.listener(|this, e: &KeyDownEvent, _w, cx| {
                         let m = &e.keystroke.modifiers;
@@ -635,26 +976,42 @@ impl WorkbenchView {
                             && !ch.chars().any(char::is_control)
                         {
                             let ch = ch.clone();
-                            this.edit_annotation(|draft| draft.note.push_str(&ch), cx);
+                            this.insert_note_text(&ch, cx);
                             cx.stop_propagation();
                         }
                     }))
                     .on_action(cx.listener(|this, _: &NoteBackspace, _w, cx| {
-                        this.edit_annotation(
-                            |draft| {
-                                draft.note.pop();
-                            },
-                            cx,
-                        )
+                        this.delete_note_char(false, cx)
                     }))
-                    .on_action(cx.listener(|this, _: &NoteNewline, _w, cx| {
-                        this.edit_annotation(|draft| draft.note.push('\n'), cx)
-                    }))
-                    // Navigation keys of the detail pane do nothing here.
-                    .on_action(cx.listener(|_, _: &SelectNext, _w, _cx| {}))
-                    .on_action(cx.listener(|_, _: &SelectPrev, _w, _cx| {}))
-                    .on_action(cx.listener(|_, _: &SelectFirst, _w, _cx| {}))
-                    .on_action(cx.listener(|_, _: &SelectLast, _w, _cx| {}))
+                    .on_action(
+                        cx.listener(|this, _: &NoteDelete, _w, cx| this.delete_note_char(true, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &NoteNewline, _w, cx| {
+                            this.insert_note_text("\n", cx)
+                        }),
+                    )
+                    .on_action(note_motion::<NoteLeft>(Motion::Left, false, cx))
+                    .on_action(note_motion::<NoteRight>(Motion::Right, false, cx))
+                    .on_action(note_motion::<NoteUp>(Motion::Up, false, cx))
+                    .on_action(note_motion::<NoteDown>(Motion::Down, false, cx))
+                    .on_action(note_motion::<NoteHome>(Motion::LineStart, false, cx))
+                    .on_action(note_motion::<NoteEnd>(Motion::LineEnd, false, cx))
+                    .on_action(note_motion::<NoteSelectLeft>(Motion::Left, true, cx))
+                    .on_action(note_motion::<NoteSelectRight>(Motion::Right, true, cx))
+                    .on_action(note_motion::<NoteSelectUp>(Motion::Up, true, cx))
+                    .on_action(note_motion::<NoteSelectDown>(Motion::Down, true, cx))
+                    .on_action(note_motion::<NoteSelectHome>(Motion::LineStart, true, cx))
+                    .on_action(note_motion::<NoteSelectEnd>(Motion::LineEnd, true, cx))
+                    .on_action(
+                        cx.listener(|this, _: &NoteSelectAll, _w, cx| this.select_all_note(cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &NoteCopy, _w, cx| this.copy_note(cx)))
+                    .on_action(cx.listener(|this, _: &NoteCut, _w, cx| this.cut_note(cx)))
+                    .on_action(cx.listener(|this, _: &NotePaste, _w, cx| this.paste_note(cx)))
+                    // A body-bytes copy bound to another key (Ctrl+C on
+                    // macOS) stops here and copies nothing.
+                    .on_action(cx.listener(|_, _: &CopyBytes, _w, _cx| {}))
                     .on_click(cx.listener(|this, _, w, cx| w.focus(&this.annotate.note_focus, cx)))
                     .min_h(px(40.))
                     .max_h(px(96.))
@@ -668,11 +1025,7 @@ impl WorkbenchView {
                     .border_1()
                     .border_color(focus_border(note_focused))
                     .when(placeholder, |d| d.text_color(rgb(0x6c7086)))
-                    .children(
-                        lines
-                            .into_iter()
-                            .map(|line| div().min_h(px(14.)).whitespace_nowrap().child(line)),
-                    ),
+                    .children(lines),
             )
             .child(
                 div()
@@ -727,6 +1080,33 @@ impl WorkbenchView {
             })
             .into_any_element()
     }
+}
+
+/// Handler moving the note caret by `motion` for the action `A`.
+fn note_motion<A: Action>(
+    motion: Motion,
+    extend: bool,
+    cx: &mut Context<WorkbenchView>,
+) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    cx.listener(move |this, _: &A, _w, cx| this.move_note_caret(motion, extend, cx))
+}
+
+/// One line of the note, made of text parts and the caret.
+fn note_line(parts: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .min_h(px(14.))
+        .whitespace_nowrap()
+        .children(parts)
+        .into_any_element()
+}
+
+fn caret_mark() -> AnyElement {
+    div()
+        .w(px(1.))
+        .h(px(14.))
+        .bg(rgb(0xf5e0dc))
+        .into_any_element()
 }
 
 /// Inline explanation of a failed save; the draft is always kept.
