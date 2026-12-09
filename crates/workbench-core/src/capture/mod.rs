@@ -22,6 +22,7 @@
 mod faults;
 mod http1;
 mod inspect;
+mod intercept;
 #[cfg(test)]
 mod tests;
 mod tunnel;
@@ -40,10 +41,12 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::project::{Project, ProjectId};
+use crate::trust::{CredentialStore, TrustStatus, evaluate_trust_status};
 
 #[cfg(any(test, feature = "test-faults"))]
 pub use faults::StorageFaults;
 pub use inspect::{InspectionConfigError, InspectionTarget, MAX_UPSTREAM_ROOTS_FILE_BYTES};
+pub use intercept::INSPECTED_PROTOCOL;
 pub(crate) use tunnel::CONNECT_METHOD;
 pub use upstream_tls::{
     UPSTREAM_TLS_HANDSHAKE_TIMEOUT, UpstreamRoots, UpstreamRootsError, UpstreamTlsConnector,
@@ -495,6 +498,8 @@ pub struct CaptureStartJob {
     pub(crate) session_id: u64,
     pub(crate) config: CaptureConfig,
     pub(crate) project: Project,
+    /// Source of the project CA private key when hosts are selected.
+    pub(crate) credential_store: Arc<dyn CredentialStore>,
 }
 
 impl CaptureStartJob {
@@ -503,6 +508,7 @@ impl CaptureStartJob {
             session_id,
             config,
             project,
+            credential_store,
         } = self;
         let project_id = project.info().id.clone();
 
@@ -512,6 +518,20 @@ impl CaptureStartJob {
                 result: Err((project, err)),
             };
         }
+
+        let inspection = if config.inspect.is_empty() {
+            None
+        } else {
+            match prepare_inspection(&project, &config, credential_store.as_ref()) {
+                Ok(inspection) => Some(Arc::new(inspection)),
+                Err(reason) => {
+                    return CaptureStartOutcome {
+                        session_id,
+                        result: Err((project, CaptureError::InspectionCaUnavailable { reason })),
+                    };
+                }
+            }
+        };
 
         let runtime = match RuntimeBuilder::new_multi_thread()
             .worker_threads(2)
@@ -602,6 +622,7 @@ impl CaptureStartJob {
             writer,
             shutdown_rx,
             drain_guard,
+            inspection,
         });
         let accept_handle = runtime.spawn(http1::run_accept_loop(
             listener,
@@ -632,6 +653,29 @@ impl CaptureStartJob {
             }),
         }
     }
+}
+
+/// Loads the project CA and its protected private key and issues the
+/// session's inspection leaves. The key is held only for issuance.
+fn prepare_inspection(
+    project: &Project,
+    config: &CaptureConfig,
+    store: &dyn CredentialStore,
+) -> Result<intercept::Inspection, String> {
+    let identity = project
+        .read_ca_identity()
+        .map_err(|_| "the project CA record could not be read".to_string())?
+        .ok_or_else(|| {
+            "this project has no local CA yet; create it in the Trust panel and trust it in the disposable test browser profile".to_string()
+        })?;
+    match evaluate_trust_status(Some(&identity), store) {
+        TrustStatus::Ready { .. } => {}
+        other => return Err(other.detail_message()),
+    }
+    let key = store
+        .get(&identity.credential_ref)
+        .map_err(|err| format!("the project CA private key is unavailable ({:?})", err.kind))?;
+    intercept::Inspection::prepare(&config.inspect, &identity, &key)
 }
 
 /// Result of [`CaptureStartJob::run`], applied by
