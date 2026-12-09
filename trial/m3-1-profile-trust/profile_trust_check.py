@@ -44,6 +44,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 
 # ---------------------------------------------------------------- utilities
@@ -184,17 +185,22 @@ class Fixture:
             daemon_threads = True
             allow_reuse_address = False
 
-            def get_request(self):
-                raw, addr = self.socket.accept()
-                raw.settimeout(10)
+            def finish_request(self, request, client_address):
+                request.settimeout(10)
                 try:
-                    tls = ctx.wrap_socket(raw, server_side=True)
+                    tls = ctx.wrap_socket(request, server_side=True)
                 except (ssl.SSLError, OSError) as e:
                     fixture.record({"kind": "handshake_failed", "error": getattr(e, "reason", None) or str(e)})
-                    raw.close()
-                    raise
+                    request.close()
+                    return
                 fixture.record({"kind": "handshake_ok", "conn": id(tls), "version": tls.version()})
-                return tls, addr
+                try:
+                    super().finish_request(tls, client_address)
+                finally:
+                    try:
+                        tls.close()
+                    except OSError:
+                        pass
 
             def handle_error(self, request, client_address):
                 pass  # handshake/read failures are recorded above
@@ -222,9 +228,11 @@ class Fixture:
 
 
 class Marionette:
-    def __init__(self, port: int, timeout: float = 60):
+    def __init__(self, port: int, timeout: float = 60, proc: subprocess.Popen | None = None):
         deadline = time.time() + timeout
         while True:
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(f"Firefox exited early with code {proc.returncode} before Marionette opened")
             try:
                 self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
                 break
@@ -232,11 +240,18 @@ class Marionette:
                 if time.time() > deadline:
                     raise
                 time.sleep(0.3)
-        self.sock.settimeout(60)
-        self.buf = b""
-        self.msg_id = 0
-        self._read()  # server hello
-        self.cmd("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {"acceptInsecureCerts": False}}})
+        try:
+            self.sock.settimeout(60)
+            self.buf = b""
+            self.msg_id = 0
+            self._read()  # server hello
+            self.cmd("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {"acceptInsecureCerts": False}}})
+        except Exception:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            raise
 
     def _read(self):
         while b":" not in self.buf:
@@ -278,10 +293,14 @@ class Marionette:
 
     def quit(self):
         try:
+            self.sock.settimeout(5)
             self.cmd("Marionette:Quit", {"flags": ["eForceQuit"]})
         except Exception:
             pass
-        self.sock.close()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 class MarionetteError(Exception):
@@ -295,10 +314,28 @@ user_pref("marionette.port", {port});
 user_pref("network.proxy.type", 0);
 user_pref("security.enterprise_roots.enabled", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.shell.didSkipDefaultBrowserCheckOnFirstRun", true);
+user_pref("browser.startup.page", 0);
+user_pref("browser.startup.homepage", "about:blank");
 user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("browser.startup.firstrunSkipsHomepage", true);
+user_pref("browser.newtabpage.enabled", false);
 user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.laterrun.enabled", false);
 user_pref("datareporting.policy.dataSubmissionEnabled", false);
 user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+user_pref("app.normandy.enabled", false);
+user_pref("app.normandy.first_run", false);
+user_pref("messaging-system.rsexperimentloader.enabled", false);
+user_pref("network.captive-portal-service.enabled", false);
+user_pref("network.connectivity-service.enabled", false);
+user_pref("network.http.speculative-parallel-limit", 0);
+user_pref("browser.region.network.url", "");
+user_pref("app.update.auto", false);
+user_pref("browser.safebrowsing.malware.enabled", false);
+user_pref("browser.safebrowsing.phishing.enabled", false);
+user_pref("browser.safebrowsing.downloads.enabled", false);
+user_pref("security.OCSP.enabled", 0);
 """
 
 
@@ -307,6 +344,8 @@ class Firefox:
         self.exe, self.profile, self.headless = exe, profile, headless
         self.proc = None
         self.m: Marionette | None = None
+        self.stderr_path = profile.parent / f"{profile.name}.stderr.log"
+        self._stderr_file = None
 
     def start(self) -> Marionette:
         self.profile.mkdir(parents=True, exist_ok=True)
@@ -317,21 +356,53 @@ class Firefox:
             args.append("-headless")
         # chrome-context scripts (cert DB import/delete) need system access in Firefox >= 138
         env = dict(os.environ, MOZ_CRASHREPORTER_DISABLE="1", MOZ_REMOTE_ALLOW_SYSTEM_ACCESS="1")
-        self.proc = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.m = Marionette(port)
+        self._stderr_file = open(self.stderr_path, "ab")
+        self.proc = subprocess.Popen(
+            args,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=self._stderr_file,
+        )
+        try:
+            self.m = Marionette(port, proc=self.proc)
+        except Exception:
+            self.stop()
+            raise
         return self.m
 
+    def stderr_tail(self, limit: int = 1200) -> str:
+        try:
+            if self._stderr_file:
+                self._stderr_file.flush()
+            if self.stderr_path.exists():
+                text = self.stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+                return text[-limit:]
+        except OSError:
+            pass
+        return ""
+
     def stop(self):
+        had_marionette = self.m is not None
         if self.m:
             self.m.quit()
             self.m = None
         if self.proc:
+            if not had_marionette and self.proc.poll() is None:
+                self.proc.terminate()
+            wait_s = 30 if had_marionette else 5
             try:
-                self.proc.wait(30)
+                self.proc.wait(wait_s)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(10)
             self.proc = None
+        if self._stderr_file:
+            try:
+                self._stderr_file.close()
+            except OSError:
+                pass
+            self._stderr_file = None
 
 
 # privileged helpers, run in Firefox's chrome context
@@ -519,6 +590,8 @@ def validate_product_cert(
             out["failures"].append("Firefox did not return a dbKey for the imported product CA")
             return out
 
+        ff_a.stop()
+
         mb = ff_b.start()
         ctrl = mb.chrome(JS_FIND_BY_DBKEY, [db_key])
         out["control_profile_b"] = ctrl
@@ -526,7 +599,6 @@ def validate_product_cert(
             out["failures"].append(f"product CA leaked into control profile B: {ctrl}")
         ff_b.stop()
 
-        ff_a.stop()
         m = ff_a.start()
         persisted = m.chrome(JS_FIND_BY_DBKEY, [db_key])
         out["after_restart"] = persisted
@@ -557,6 +629,12 @@ def validate_product_cert(
             f"product cert validation sha256={fp} -> "
             + ("PASS" if not out["failures"] else "FAIL " + "; ".join(out["failures"]))
         )
+    except Exception:
+        for label, inst in (("product_profile_a", ff_a), ("product_profile_b", ff_b)):
+            tail = inst.stderr_tail()
+            if tail:
+                log(f"{label} stderr tail:\n{tail}")
+        raise
     finally:
         ff_b.stop()
         ff_a.stop()
@@ -581,7 +659,9 @@ def main() -> int:
                     "work_dir": str(work), "nonce": nonce, "phases": [], "failures": []}
     log(f"work dir {work}")
     ff_a = ff_b = None
+    stage = "init"
     try:
+        stage = "pki-and-fixture"
         (work / "pki").mkdir()
         pki = make_pki(openssl, work / "pki", nonce)
         record["pki"] = {k: pki[k] for k in ("ca_cn", "ca_fp", "leaf_fp")}
@@ -591,6 +671,7 @@ def main() -> int:
         record["endpoint"] = f"https://127.0.0.1:{fx.port}/"
         log(f"fixture listening on {record['endpoint']}")
 
+        stage = "start-profile-a"
         ff_a = Firefox(firefox, work / "profile-a", not a.headed)
         m = ff_a.start()
         record["firefox_version"] = m.chrome("return Services.appinfo.version;")
@@ -607,16 +688,26 @@ def main() -> int:
                 f"err={(r.get('cert_error') or {}).get('error_code')} server={r['server']} -> "
                 f"{'PASS' if not errs else 'FAIL ' + '; '.join(errs)}")
 
+        stage = "p1-untrusted"
         r = load(ff_a, fx, "p1-untrusted")
         step("P1 untrusted", r, expect_reject(r, "p1-untrusted"))
 
+        stage = "trust-add-profile-a"
         added = m.chrome(JS_ADD, [pki["ca_b64"]])
         record["trust_added"] = added
         log(f"trusted CA in profile A: {added}")
 
+        stage = "p2-trusted"
         r = load(ff_a, fx, "p2-trusted")
         step("P2 trusted", r, expect_accept(r, "p2-trusted", fx, pki))
 
+        # Stop profile A before launching control profile B so only one
+        # disposable Firefox instance runs at a time while profile A's cert9.db
+        # remains persisted on disk for P4.
+        stage = "stop-profile-a-before-p3"
+        ff_a.stop()
+
+        stage = "p3-control-profile-b"
         ff_b = Firefox(firefox, work / "profile-b", not a.headed)
         ff_b.start()
         r = load(ff_b, fx, "p3-control-profile")
@@ -624,12 +715,13 @@ def main() -> int:
         ff_b.stop()
         ff_b = None
 
-        ff_a.stop()
+        stage = "p4-restart-profile-a"
         m = ff_a.start()
         record["after_restart_find"] = m.chrome(JS_FIND, [pki["ca_b64"]])
         r = load(ff_a, fx, "p4-trusted-restart")
         step("P4 restart A (trust persisted)", r, expect_accept(r, "p4-trusted-restart", fx, pki))
 
+        stage = "p5-remove-profile-a"
         m.chrome(JS_DELETE, [pki["ca_b64"]])
         record["after_delete_find"] = m.chrome(JS_FIND, [pki["ca_b64"]])
         log(f"removed CA from profile A: {record['after_delete_find']}")
@@ -639,6 +731,7 @@ def main() -> int:
         r = load(ff_a, fx, "p5-removed")
         step("P5 removed", r, expect_reject(r, "p5-removed"))
 
+        stage = "p6-restart-profile-a"
         ff_a.stop()
         m = ff_a.start()
         record["after_removed_restart_find"] = m.chrome(JS_FIND, [pki["ca_b64"]])
@@ -647,6 +740,7 @@ def main() -> int:
         ff_a.stop()
         ff_a = None
 
+        stage = "os-store-after"
         record["os_store_after"] = os_store_probe(pki)
         for k, v in record["os_store_after"].items():
             if v == "present":
@@ -654,11 +748,26 @@ def main() -> int:
         fx.server.shutdown()
 
         if a.product_cert:
+            stage = "product-cert-validation"
             prod = validate_product_cert(firefox, work, Path(a.product_cert), a.product_fingerprint, not a.headed)
             record["product_cert_validation"] = prod
             record["failures"].extend(prod["failures"])
     except Exception as e:  # report, then clean up
-        record["failures"].append(f"exception: {type(e).__name__}: {e}")
+        tb = traceback.format_exc()
+        record["failed_stage"] = stage
+        record["traceback"] = tb
+        diag_stderr = {}
+        for label, inst in (("profile_a", ff_a), ("profile_b", ff_b)):
+            if inst is not None:
+                tail = inst.stderr_tail()
+                if tail:
+                    diag_stderr[label] = tail
+        if diag_stderr:
+            record["firefox_stderr_tail"] = diag_stderr
+        record["failures"].append(f"exception at stage {stage}: {type(e).__name__}: {e}")
+        log(f"EXCEPTION at stage {stage}:\n{tb.rstrip()}")
+        for label, tail in diag_stderr.items():
+            log(f"{label} stderr tail:\n{tail}")
     finally:
         for f in (ff_b, ff_a):
             if f:

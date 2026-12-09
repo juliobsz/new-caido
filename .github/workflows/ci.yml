@@ -249,11 +249,14 @@ jobs:
           empty_ns="${ns}-empty"
 
           run_trust_smokes() {
-            local launch_prefix=()
-            if [ "$RUNNER_OS" = "Linux" ]; then
-              launch_prefix=(xvfb-run -a -s "-screen 0 1920x1080x24")
-            fi
-            "${launch_prefix[@]}" "$exe" --smoke-launch --create "$project" \
+            launch_desktop() {
+              if [ "$RUNNER_OS" = "Linux" ]; then
+                xvfb-run -a -s "-screen 0 1920x1080x24" "$exe" "$@"
+              else
+                "$exe" "$@"
+              fi
+            }
+            launch_desktop --smoke-launch --create "$project" \
               --smoke-trust --smoke-trust-namespace "$ns" --smoke-trust-keep-creds \
               --smoke-export "$product_ca" 2>&1 | tee "$dir/trust.log"
             grep -q 'trust: created gen=1 ' "$dir/trust.log"
@@ -269,12 +272,12 @@ jobs:
             printf '%s\n' "$fp2" > "$dir/fp2.txt"
 
             # Reopen in a fresh desktop process with the same OS namespace (verifies Ready + cleans up ref2).
-            "${launch_prefix[@]}" "$exe" --smoke-launch --open "$project" \
+            launch_desktop --smoke-launch --open "$project" \
               --smoke-trust-reopen --smoke-trust-namespace "$ns" 2>&1 | tee "$dir/reopen-ready.log"
             grep -q "trust: reopen ready gen=2 .* sha256=${fp2}" "$dir/reopen-ready.log"
 
             # Reopen with an empty namespace (simulating a copied/restored project on another machine).
-            "${launch_prefix[@]}" "$exe" --smoke-launch --open "$project" \
+            launch_desktop --smoke-launch --open "$project" \
               --smoke-trust-missing --smoke-trust-namespace "$empty_ns" 2>&1 | tee "$dir/reopen-missing.log"
             grep -q "trust: reopen missing-key actionable gen=2 .* sha256=${fp2}" "$dir/reopen-missing.log"
           }
@@ -291,21 +294,80 @@ jobs:
               run_trust_smokes
             '
           elif [ "$RUNNER_OS" = "macOS" ]; then
-            kc="$dir/ci-temp.keychain-db"
+            orig_default=$(security default-keychain -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+            orig_keychains_raw=$(security list-keychains -d user)
+            orig_keychains_count=0
+            while IFS= read -r line; do
+              kc_entry=$(printf '%s' "$line" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+              if [ -n "$kc_entry" ]; then
+                orig_keychains[$orig_keychains_count]="$kc_entry"
+                orig_keychains_count=$((orig_keychains_count + 1))
+              fi
+            done <<EOF
+          $orig_keychains_raw
+          EOF
+
+            mkdir -p "$HOME/Library/Keychains"
+            kc_name="workbench-ci-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}.keychain-db"
+            kc="$HOME/Library/Keychains/$kc_name"
+            if [ -f "$kc" ]; then
+              security delete-keychain "$kc" || rm -f "$kc"
+            fi
+            kc_cleaned=0
+            restore_and_cleanup_kc() {
+              if [ "$kc_cleaned" -ne 0 ]; then
+                return 0
+              fi
+              kc_cleaned=1
+              if [ -f "$kc" ]; then
+                security delete-keychain "$kc"
+              elif [ -f "${kc}-db" ]; then
+                security delete-keychain "${kc}-db"
+              fi
+              rm -f "$kc" "${kc}-db"
+              if [ "$orig_keychains_count" -gt 0 ]; then
+                security list-keychains -d user -s "${orig_keychains[@]}"
+              fi
+              if [ -n "${orig_default:-}" ]; then
+                security default-keychain -d user -s "$orig_default"
+              fi
+            }
+            cleanup_kc_on_exit() {
+              restore_and_cleanup_kc || true
+            }
+            trap cleanup_kc_on_exit EXIT
+
             security create-keychain -p "ci-temp-pass" "$kc"
             security set-keychain-settings -t 600 "$kc"
             security unlock-keychain -p "ci-temp-pass" "$kc"
-            orig_default=$(security default-keychain -d user | tr -d '"[:space:]')
-            cleanup_kc() {
-              if [ -n "${orig_default:-}" ]; then
-                security default-keychain -d user -s "$orig_default" || true
-              fi
-              security delete-keychain "$kc" || true
-            }
-            trap cleanup_kc EXIT
             security list-keychains -d user -s "$kc"
             security default-keychain -d user -s "$kc"
+
+            active_default=$(security default-keychain -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+            case "$active_default" in
+              *"$kc_name"*) ;;
+              *)
+                echo "expected disposable default keychain $kc_name, got: $active_default" >&2
+                exit 1
+                ;;
+            esac
+
             run_trust_smokes
+
+            restore_and_cleanup_kc
+            if [ -e "$kc" ] || [ -e "${kc}-db" ]; then
+              echo "disposable keychain was not deleted: $kc" >&2
+              exit 1
+            fi
+            restored_default=$(security default-keychain -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+            if [ -n "${orig_default:-}" ] && [ "$restored_default" != "$orig_default" ]; then
+              echo "default keychain was not restored: expected $orig_default, got $restored_default" >&2
+              exit 1
+            fi
+            if security list-keychains -d user | grep -Fq "$kc_name"; then
+              echo "disposable keychain remained in user keychain search list" >&2
+              exit 1
+            fi
           else
             run_trust_smokes
           fi
@@ -318,7 +380,7 @@ jobs:
           product_ca="$dir/product-ca.crt"
           fp2=$(cat "$dir/fp2.txt")
           py=python3
-          firefox_args=()
+          ff_bin=""
           if [ "$RUNNER_OS" = "Windows" ]; then
             py=python
           elif [ "$RUNNER_OS" = "Linux" ]; then
@@ -330,14 +392,20 @@ jobs:
               tar -xf "$dir/firefox.tar.xz" -C "$dir/ff-bin"
               ff_bin="$dir/ff-bin/firefox/firefox"
             fi
-            firefox_args=(--firefox "$ff_bin")
           elif [ "$RUNNER_OS" = "macOS" ]; then
             if [ ! -x "/Applications/Firefox.app/Contents/MacOS/firefox" ] && ! command -v firefox >/dev/null 2>&1; then
               brew install --cask firefox
             fi
           fi
-          "$py" -I trial/m3-1-profile-trust/profile_trust_check.py \
-            "${firefox_args[@]}" \
-            --product-cert "$product_ca" \
-            --product-fingerprint "$fp2" \
-            --json "$dir/firefox-trust.json"
+          if [ -n "$ff_bin" ]; then
+            "$py" -I trial/m3-1-profile-trust/profile_trust_check.py \
+              --firefox "$ff_bin" \
+              --product-cert "$product_ca" \
+              --product-fingerprint "$fp2" \
+              --json "$dir/firefox-trust.json"
+          else
+            "$py" -I trial/m3-1-profile-trust/profile_trust_check.py \
+              --product-cert "$product_ca" \
+              --product-fingerprint "$fp2" \
+              --json "$dir/firefox-trust.json"
+          fi

@@ -934,6 +934,47 @@ fn m22_client(
     c
 }
 
+/// Sends a GET through the listener and drains until the listener closes or
+/// resets the connection (used when storage failure is expected to abort the
+/// stream before a fixed byte count is delivered).
+fn m22_client_drain_until_abort(
+    listener: std::net::SocketAddr,
+    origin: std::net::SocketAddr,
+) -> Vec<u8> {
+    use std::io::{ErrorKind, Read, Write};
+    let mut c = std::net::TcpStream::connect(listener).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    c.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        c,
+        "GET http://{origin}/m2.2 HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    c.flush().unwrap();
+    let mut received = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match c.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::UnexpectedEof
+                ) =>
+            {
+                break;
+            }
+            Err(err) => panic!("client read failed unexpectedly: {err}"),
+        }
+    }
+    received
+}
+
 async fn m22_start(
     cx: &mut TestAppContext,
     handle: AnyWindowHandle,
@@ -1055,7 +1096,14 @@ async fn desktop_storage_failure_stops_listener_and_stays_visible(cx: &mut TestA
     config.faults = Some(faults.clone());
     let listener = m22_start(cx, handle, &view, config).await;
     let (origin, origin_thread, release) = m22_stalled_origin(1 << 20, 64 * 1024);
-    let client = m22_client(listener, origin, 16 * 1024);
+    // Storage fails after 8 KiB, which immediately aborts active connections,
+    // so drain until EOF/reset rather than demanding more bytes than the fault
+    // budget allows.
+    let received = m22_client_drain_until_abort(listener, origin);
+    assert!(
+        received.len() < (1 << 20),
+        "client must not receive a complete body after storage failure"
+    );
 
     cx.wait_for(handle, WAIT, |_, cx| {
         let this = view.read(cx);
@@ -1077,7 +1125,6 @@ async fn desktop_storage_failure_stops_listener_and_stays_visible(cx: &mut TestA
 
     let _ = release.send(());
     origin_thread.join().unwrap();
-    drop(client);
 
     // The next open honestly marks the unrecordable exchange interrupted.
     view.update(cx, |this, cx| this.close_project(cx));
