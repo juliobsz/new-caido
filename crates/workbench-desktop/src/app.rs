@@ -3,6 +3,7 @@
 //! inspector.
 
 mod annotate;
+mod backup;
 mod browse;
 mod capture;
 mod saved_filters;
@@ -12,6 +13,7 @@ pub(crate) mod trust;
 
 use crate::StartupProject;
 use browse::{BodyView, Browse};
+use gpui_kit::base::A11yDisabledExt;
 use gpui_kit::{prelude::*, *};
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -46,6 +48,8 @@ actions!(
         NewProject,
         OpenProject,
         CloseProject,
+        BackUpProject,
+        RestoreBackup,
         SelectNext,
         SelectPrev,
         PageNext,
@@ -102,6 +106,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-n", NewProject, None),
         KeyBinding::new("ctrl-o", OpenProject, None),
         KeyBinding::new("ctrl-shift-w", CloseProject, None),
+        KeyBinding::new("ctrl-shift-b", BackUpProject, None),
+        KeyBinding::new("ctrl-shift-r", RestoreBackup, None),
         KeyBinding::new("down", SelectNext, None),
         KeyBinding::new("up", SelectPrev, None),
         KeyBinding::new("pagedown", PageNext, None),
@@ -179,6 +185,8 @@ pub struct WorkbenchView {
     /// The window was asked to close while a project was open or a project
     /// action was running; the app quits once the project is closed.
     quit_requested: bool,
+    project_picker_open: bool,
+    backup: backup::BackupState,
 }
 
 /// Capture smoke run by a `--smoke-launch` with a project.
@@ -298,6 +306,8 @@ impl WorkbenchView {
             startup_pending: false,
             startup_failed: false,
             quit_requested: false,
+            project_picker_open: false,
+            backup: backup::BackupState::default(),
         };
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
@@ -331,18 +341,35 @@ impl WorkbenchView {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
+    fn project_files_busy(&self) -> bool {
+        self.project_picker_open || self.backup.busy() || self.core.project_busy()
+    }
+
+    fn can_pick_project_file(&self) -> bool {
+        !self.quit_requested && !self.project_files_busy()
+    }
+
     fn prompt_new_project(&mut self, cx: &mut Context<Self>) {
-        if self.quit_requested {
+        if !self.can_pick_project_file() {
             return;
         }
+        self.project_picker_open = true;
+        cx.notify();
         let suggested = format!("project.{PROJECT_FILE_EXTENSION}");
         let rx = cx.prompt_for_new_path(&self.dialog_directory(), Some(&suggested));
         cx.spawn(async move |this, cx| {
             let choice = rx.await;
-            this.update(cx, |this, cx| match choice {
-                Ok(Ok(Some(path))) => this.create_project(&path, cx),
-                Ok(Ok(None)) | Err(_) => {}
-                Ok(Err(err)) => this.report(format!("Could not show the file dialog: {err}"), cx),
+            this.update(cx, |this, cx| {
+                this.project_picker_open = false;
+                match choice {
+                    Ok(Ok(Some(path))) => this.create_project(&path, cx),
+                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(Err(err)) => {
+                        this.report(format!("Could not show the file dialog: {err}"), cx)
+                    }
+                }
+                cx.notify();
+                this.continue_quit(cx);
             })
             .ok();
         })
@@ -350,9 +377,11 @@ impl WorkbenchView {
     }
 
     fn prompt_open_project(&mut self, cx: &mut Context<Self>) {
-        if self.quit_requested {
+        if !self.can_pick_project_file() {
             return;
         }
+        self.project_picker_open = true;
+        cx.notify();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -361,14 +390,21 @@ impl WorkbenchView {
         });
         cx.spawn(async move |this, cx| {
             let choice = rx.await;
-            this.update(cx, |this, cx| match choice {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.first() {
-                        this.open_project(path, cx);
+            this.update(cx, |this, cx| {
+                this.project_picker_open = false;
+                match choice {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first() {
+                            this.open_project(path, cx);
+                        }
+                    }
+                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(Err(err)) => {
+                        this.report(format!("Could not show the file dialog: {err}"), cx)
                     }
                 }
-                Ok(Ok(None)) | Err(_) => {}
-                Ok(Err(err)) => this.report(format!("Could not show the file dialog: {err}"), cx),
+                cx.notify();
+                this.continue_quit(cx);
             })
             .ok();
         })
@@ -402,7 +438,7 @@ impl WorkbenchView {
     /// background executor, and then the app quits. A failed close still
     /// quits; dropping the handle has released the claim by then.
     fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.core.project_busy()
+        if !self.project_files_busy()
             && !self.core.listener_busy()
             && !self.core.trust_busy()
             && self.core.project_info().is_none()
@@ -416,15 +452,14 @@ impl WorkbenchView {
         false
     }
 
-    /// Advances a deferred quit after each finished project, trust or listener action.
+    /// Advances a deferred quit after a picker or background action finishes.
     pub(super) fn continue_quit(&mut self, cx: &mut Context<Self>) {
         if !self.quit_requested {
             return;
         }
-        if self.core.project_busy() || self.core.listener_busy() || self.core.trust_busy() {
+        if self.project_files_busy() || self.core.listener_busy() || self.core.trust_busy() {
             self.report(
-                "Closing the window after the running project/trust/listener action finishes…"
-                    .to_string(),
+                "Closing the window after the current operation finishes…".to_string(),
                 cx,
             );
         } else if self.core.project_info().is_some() {
@@ -444,12 +479,16 @@ impl WorkbenchView {
     /// previous project are closed first, on the same background task, after
     /// any read in flight ends.
     fn start_project_job(&mut self, action: ProjectAction, cx: &mut Context<Self>) {
+        if self.project_picker_open || self.backup.busy() {
+            return;
+        }
         let previous_project = self.core.project_info().map(|info| info.id.clone());
         let job = self.core.begin_project_job(action);
         self.refresh(cx);
         let Ok(job) = job else {
             return;
         };
+        self.backup = backup::BackupState::default();
         self.capture_wake_task = None;
         self.live_refresh_needed = false;
         self.pending_updated_ids.clear();
@@ -607,6 +646,8 @@ impl Render for WorkbenchView {
         let trust_button = self.render_trust_toolbar_button(cx);
         let trust_alert = self.render_trust_alert(cx);
         let trust_panel = self.render_trust_panel(cx);
+        let backup_controls = self.render_backup_controls(cx);
+        let project_file_actions_available = self.can_pick_project_file();
         let history_failure = self.render_history_failure(window, cx);
         let project_open = matches!(self.snapshot.project, ProjectState::Open(_));
         let project_label = self.snapshot.project.label();
@@ -642,6 +683,8 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &NewProject, _w, cx| this.prompt_new_project(cx)))
             .on_action(cx.listener(|this, _: &OpenProject, _w, cx| this.prompt_open_project(cx)))
             .on_action(cx.listener(|this, _: &CloseProject, _w, cx| this.close_project(cx)))
+            .on_action(cx.listener(|this, _: &BackUpProject, _w, cx| this.prompt_backup(cx)))
+            .on_action(cx.listener(|this, _: &RestoreBackup, _w, cx| this.prompt_restore(cx)))
             .on_action(cx.listener(|this, _: &ToggleBodyView, _w, cx| this.toggle_body_view(cx)))
             .on_action(cx.listener(|this, _: &ToggleDirection, _w, cx| this.toggle_direction(cx)))
             .on_action(cx.listener(|this, _: &NextWindow, _w, cx| this.step_window(1, cx)))
@@ -677,23 +720,28 @@ impl Render for WorkbenchView {
                             .aria_label(project_label.clone())
                             .child(format!("Project: {project_label}")),
                     )
-                    .child(
-                        toolbar_button("new-project", "New project… (Ctrl+N)", "New…")
-                            .on_click(cx.listener(|this, _, _w, cx| this.prompt_new_project(cx))),
-                    )
-                    .child(
-                        toolbar_button("open-project", "Open project… (Ctrl+O)", "Open…")
-                            .on_click(cx.listener(|this, _, _w, cx| this.prompt_open_project(cx))),
-                    )
+                    .child(toolbar_button(
+                        "new-project",
+                        "New project… (Ctrl+N)",
+                        "New…",
+                        project_file_actions_available,
+                        cx.listener(|this, _, _w, cx| this.prompt_new_project(cx)),
+                    ))
+                    .child(toolbar_button(
+                        "open-project",
+                        "Open project… (Ctrl+O)",
+                        "Open…",
+                        project_file_actions_available,
+                        cx.listener(|this, _, _w, cx| this.prompt_open_project(cx)),
+                    ))
                     .when(project_open, |d| {
-                        d.child(
-                            toolbar_button(
-                                "close-project",
-                                "Close project (Ctrl+Shift+W)",
-                                "Close",
-                            )
-                            .on_click(cx.listener(|this, _, _w, cx| this.close_project(cx))),
-                        )
+                        d.child(toolbar_button(
+                            "close-project",
+                            "Close project (Ctrl+Shift+W)",
+                            "Close",
+                            project_file_actions_available,
+                            cx.listener(|this, _, _w, cx| this.close_project(cx)),
+                        ))
                     })
                     .children(trust_button)
                     .child(listener_controls)
@@ -790,6 +838,7 @@ impl Render for WorkbenchView {
                 )
             })
             .children(saved_filters)
+            .child(backup_controls)
             // Outside the history listbox, so its Retry button is not read
             // as part of the list.
             .children(history_failure)
@@ -1037,16 +1086,27 @@ fn smoke_project_line(project: &ProjectState) -> String {
     }
 }
 
-fn toolbar_button(id: &'static str, label: &'static str, text: &'static str) -> Stateful<Div> {
+fn toolbar_button(
+    id: &'static str,
+    label: &'static str,
+    text: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     div()
         .id(id)
         .role(Role::Button)
         .aria_label(label)
-        .cursor_pointer()
         .px_2()
         .rounded_sm()
         .border_1()
         .border_color(rgb(0x45475a))
-        .hover(|d| d.bg(rgb(0x313244)))
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .hover(|d| d.bg(rgb(0x313244)))
+                .on_click(on_click)
+        })
+        .when(!enabled, |d| d.text_color(rgb(0x9399b2)))
         .child(text)
+        .a11y_disabled(!enabled)
 }
