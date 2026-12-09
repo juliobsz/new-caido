@@ -491,6 +491,15 @@ impl WorkbenchCore {
         self.status_line = msg;
     }
 
+    /// `host:port` of each HTTPS host the running session inspects; empty
+    /// when no session runs or every tunnel passes through opaquely.
+    pub fn inspected_hosts(&self) -> Vec<String> {
+        self.capture
+            .as_ref()
+            .map(|c| c.info().inspected_hosts)
+            .unwrap_or_default()
+    }
+
     /// Report of the most recently stopped capture session, if any.
     pub fn last_stop_report(&self) -> Option<&CaptureStopReport> {
         self.last_stop.as_ref()
