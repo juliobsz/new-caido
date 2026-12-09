@@ -32,7 +32,7 @@ M01_REVISION=$(git rev-parse HEAD) M01_MACHINE="describe the machine" \
   ./target/release/workbench-desktop-trial --qualify 600 --out evidence/<platform>
 ```
 
-The fixture directory defaults to the system temp directory. Generation runs before the window opens and is reported separately from every measured interval. Options: `--rows N`, `--seed HEX`, `--fixture-dir DIR`.
+The fixture directory defaults to the system temp directory. Preparation writes the two large bodies on first use and reuses them on later runs. It runs before the window opens, so it is outside every interaction interval. It is inside **cold_start_to_first_render**, which starts at `main`. Each report records the preparation time and whether the bodies were generated or reused in `notes.fixture_prepare`. Options: `--rows N`, `--seed HEX`, `--fixture-dir DIR`.
 
 On Windows, `scripts/windows-keyboard-uia-smoke.ps1` drives the window with real keystrokes only and reads the result through UI Automation, the interface Narrator uses.
 
@@ -57,4 +57,6 @@ Filter terms are `method:GET`, `status:404`, `status:4xx`, `status:none` and `ho
 - **select_to_headers_render** and **select_to_body_window_render** run from the selection event to the render pass that contains the headers or the first 256 KiB body window. Presentation adds at most one display refresh.
 - **scroll_frame_interval** is the time between consecutive frames while the list scrolls continuously at 20–100 px per frame. **scroll_frame_build_cpu** is render through paint for those frames, excluding GPU present.
 - **filter_submit_to_first_page_render** runs from submission to the render pass showing the first filtered page. The index scan is part of it.
+- **cold_start_to_first_render** runs from the start of `main` to the first rendered frame. It includes fixture preparation and the history index build.
+- **append_rate_per_s** is the target, 100 summaries per second. **appended_rows** is what the run achieved. Divide it by the run duration for the effective rate.
 - **resources** samples resident memory, queued read bytes, resident summaries and held body bytes every five seconds, then once after fifteen idle seconds.

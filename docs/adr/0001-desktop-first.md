@@ -4,7 +4,7 @@
 
 **M0 decision.** Pin GPUI Kit `=0.12.0`, which pins GPUI as `gpui-pre =0.3.15`, and keep the lockfile. The [trial report](../../trial/m0-desktop/REPORT.md) records the evidence:
 - **Physical Windows machine:** every proposed budget passed.
-- **Hosted macOS VM:** the budgets passed.
+- **Hosted macOS VM:** the budgets passed, but the run appended rows at 63% of the 100/s target load.
 - **Software-rendered Linux and Windows VMs:** these missed the scroll budget. Those timings apply only to the environments measured.
 
 Keyboard and screen-reader results:
