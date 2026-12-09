@@ -108,24 +108,33 @@ pub(crate) fn publish_new(source: &Path, destination: &Path) -> io::Result<()> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
         let wide = |p: &Path| {
-            p.as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect::<Vec<_>>()
+            let mut units: Vec<_> = p.as_os_str().encode_wide().collect();
+            if units.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "NUL in snapshot path",
+                ));
+            }
+            units.push(0);
+            Ok(units)
         };
+        let source = wide(source)?;
+        let destination = wide(destination)?;
         // SAFETY: both buffers are NUL terminated and live through the call.
-        if unsafe {
+        let rc = unsafe {
             MoveFileExW(
-                wide(source).as_ptr(),
-                wide(destination).as_ptr(),
+                source.as_ptr(),
+                destination.as_ptr(),
                 MOVEFILE_WRITE_THROUGH,
             )
-        } != 0
-        {
-            return Ok(());
+        };
+        if rc == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
         }
     }
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
         let source = CString::new(source.as_os_str().as_bytes())?;
@@ -144,11 +153,20 @@ pub(crate) fn publish_new(source: &Path, destination: &Path) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         let rc =
             unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
-        if rc == 0 {
-            return Ok(());
+        if rc == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
         }
     }
-    Err(io::Error::last_os_error())
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (source, destination);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic no-replace publication is unavailable",
+        ))
+    }
 }
 
 /// Creates the empty database file exclusively with user-private access.

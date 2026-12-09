@@ -1722,3 +1722,77 @@ fn hollow_v3_database_missing_project_ca_is_refused_before_write() {
     let after = snapshot(&dir.0);
     assert_eq!(after, before);
 }
+
+#[test]
+fn restore_is_no_clobber_for_competing_publishers_sidecars_and_invalid_input() {
+    let dir = TempDir::new("restore-race");
+    share_directory(&dir.0);
+    let project = Project::create(dir.join("source")).unwrap();
+    let backup = dir.join("backup");
+    project.open_reader().unwrap().backup_to(&backup).unwrap();
+    let id = project.info().id.clone();
+    project.close().unwrap();
+    let target = dir.join("restored");
+    let bad = dir.join("incomplete");
+    fs::write(&bad, b"partial backup").unwrap();
+    let before = snapshot(&dir.0);
+    assert!(workbench_core::restore_backup(&bad, &target).is_err());
+    assert_eq!(snapshot(&dir.0), before);
+
+    for suffix in ["-wal", "-shm", "-journal", LOCK_SUFFIX] {
+        let sentinel = with_suffix(&target, suffix);
+        fs::write(&sentinel, b"keep").unwrap();
+        let before = snapshot(&dir.0);
+        assert!(matches!(
+            workbench_core::restore_backup(&backup, &target),
+            Err(ProjectError::AlreadyExists { .. })
+        ));
+        assert_eq!(snapshot(&dir.0), before);
+        fs::remove_file(sentinel).unwrap();
+    }
+
+    let barrier = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let run = || {
+            barrier.wait();
+            workbench_core::restore_backup(&backup, &target)
+        };
+        let other = scope.spawn(run);
+        let a = run();
+        let b = other.join().unwrap();
+        assert!(matches!(
+            (a, b),
+            (Ok(()), Err(ProjectError::AlreadyExists { .. }))
+                | (Err(ProjectError::AlreadyExists { .. }), Ok(()))
+        ));
+    });
+    assert_eq!(fs::read(&backup).unwrap(), fs::read(&target).unwrap());
+    assert!(is_user_private(&backup).unwrap());
+    assert!(is_user_private(&target).unwrap());
+    assert_eq!(Project::open(&target).unwrap().info().id, id);
+}
+
+#[test]
+fn restore_rejects_a_sqlite_valid_file_with_an_unusable_project_schema() {
+    let dir = TempDir::new("snapshot-schema");
+    let project = Project::create(dir.join("source")).unwrap();
+    let backup = dir.join("backup");
+    project.open_reader().unwrap().backup_to(&backup).unwrap();
+    let raw = Connection::open(&backup).unwrap();
+    raw.execute_batch("ALTER TABLE connections RENAME COLUMN peer TO removed_peer")
+        .unwrap();
+    assert_eq!(
+        raw.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    drop(raw);
+    let before = fs::read(&backup).unwrap();
+    let target = dir.join("restored");
+    assert!(matches!(
+        workbench_core::restore_backup(&backup, &target),
+        Err(ProjectError::NotAProject { .. })
+    ));
+    assert_eq!(fs::read(&backup).unwrap(), before);
+    assert!(!target.exists());
+}

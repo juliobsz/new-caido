@@ -2,6 +2,7 @@
 //! All SQLite writes, validation sidecars and interrupted work stay in a new
 //! owner-only directory on the destination volume.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,8 +12,9 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
 use super::{
-    ProjectError, ProjectInfo, ProjectReader, check_format, read_info, sidecar, storage,
-    validate_schema, validation_connection,
+    ProjectError, ProjectInfo, ProjectReader, SCHEMA_V1, SCHEMA_V2_EXTENSIONS,
+    SCHEMA_V3_EXTENSIONS, check_format, read_info, sidecar, storage, validate_schema,
+    validation_connection,
 };
 
 const COMPANIONS: [&str; 4] = ["-wal", "-shm", "-journal", storage::LOCK_SUFFIX];
@@ -195,6 +197,7 @@ impl Stage {
         )
         .map_err(sql)?;
         let info = validate_schema(&conn, &self.db, display)?;
+        verify_columns(&conn, info.format_version, display)?;
         if expected.is_some_and(|e| {
             e.id != info.id
                 || e.created_at_ms != info.created_at_ms
@@ -244,15 +247,53 @@ impl Drop for Stage {
     }
 }
 
+/// A table can pass SQLite integrity checks after a required column has been
+/// renamed or removed. Derive the required columns from the shipped DDL so a
+/// structurally sound but unusable project never becomes a published copy.
+fn verify_columns(conn: &Connection, version: u32, display: &Path) -> Result<(), ProjectError> {
+    let sql = |err| ProjectError::sqlite(display, err);
+    let reference = Connection::open_in_memory().map_err(sql)?;
+    for (introduced, ddl) in [
+        (1, SCHEMA_V1),
+        (2, SCHEMA_V2_EXTENSIONS),
+        (3, SCHEMA_V3_EXTENSIONS),
+    ] {
+        if introduced <= version {
+            reference.execute_batch(ddl).map_err(sql)?;
+        }
+    }
+    let columns = |db: &Connection| -> rusqlite::Result<BTreeSet<(String, String, String, i64)>> {
+        db.prepare(
+            "SELECT t.name, c.name, upper(c.type), c.pk
+             FROM sqlite_schema t, pragma_table_info(t.name) c
+             WHERE t.type = 'table' AND t.name NOT GLOB 'sqlite_*'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect()
+    };
+    if !columns(&reference)
+        .map_err(sql)?
+        .is_subset(&columns(conn).map_err(sql)?)
+    {
+        return Err(ProjectError::NotAProject {
+            path: display.into(),
+            reason: "the snapshot is missing required project columns or keys",
+        });
+    }
+    Ok(())
+}
+
 fn verify_body_ranges(conn: &Connection, path: &Path) -> Result<(), ProjectError> {
     // The index orders chunks by body and offset. Every body must start at
     // zero, have adjacent ranges, and end exactly at the published length.
     let invalid: bool = conn.query_row(
         "SELECT EXISTS (
-             SELECT 1 FROM (
-                 SELECT offset, lag(end_offset, 1, 0) OVER (PARTITION BY body_id ORDER BY offset) AS previous_end
-                 FROM body_chunks
-             ) WHERE offset != previous_end
+             SELECT 1 FROM body_chunks c
+             WHERE c.offset != COALESCE((
+                 SELECT p.end_offset FROM body_chunks p
+                 WHERE p.body_id = c.body_id AND p.offset < c.offset
+                 ORDER BY p.offset DESC LIMIT 1
+             ), 0) OR c.end_offset <= c.offset OR length(c.data) != c.end_offset - c.offset
          ) OR EXISTS (
              SELECT 1 FROM bodies b WHERE b.committed_len != COALESCE((
                  SELECT c.end_offset FROM body_chunks c WHERE c.body_id = b.id ORDER BY c.offset DESC LIMIT 1

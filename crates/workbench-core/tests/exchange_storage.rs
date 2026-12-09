@@ -1327,3 +1327,47 @@ fn interrupting_active_exchange_preserves_complete_sibling_direction_and_committ
     assert_eq!(range.terminal_reason.as_deref(), Some("upstream_eof"));
     core.close_project().unwrap();
 }
+
+#[test]
+fn live_backup_restores_only_committed_ranges_and_recovers_on_first_open() {
+    let dir = TempDir::new("live-backup");
+    let mut core = WorkbenchCore::new();
+    core.create_project(dir.join("source")).unwrap();
+    let mut request = sample_request("POST", "local.test", "/stream", 123);
+    request.body = Some(NewBody {
+        capture_layer: BodyCaptureLayer::PostTransferPreContentDecode,
+        expected_len: Some(19),
+        chunk_limit: Some(4),
+    });
+    let exchange = core.begin_exchange(&request).unwrap();
+    let body = exchange.request_body_id.unwrap();
+    core.append_body_bytes(body, ORACLE_A).unwrap();
+    core.append_body_bytes(body, ORACLE_B).unwrap();
+    let backup = dir.join("backup");
+    core.open_reader().unwrap().backup_to(&backup).unwrap();
+    core.append_body_bytes(body, ORACLE_C).unwrap();
+
+    let original = fs::read(&backup).unwrap();
+    let destination = dir.join("restored");
+    workbench_core::restore_backup(&backup, &destination).unwrap();
+    assert!(is_user_private(&destination).unwrap());
+    assert!(is_user_private(&backup).unwrap());
+    assert_eq!(fs::read(&backup).unwrap(), original);
+
+    let restored = Project::open(&destination).unwrap();
+    assert_eq!(restored.info().id, core.open_reader().unwrap().info().id);
+    let range = restored.read_body_range(body, 3, 20).unwrap();
+    assert_eq!(range.committed_len, 11);
+    assert_eq!(range.bytes, [ORACLE_A, ORACLE_B].concat()[3..]);
+    assert_eq!(range.completeness, BodyCompleteness::Interrupted);
+    assert_eq!(
+        range.terminal_reason.as_deref(),
+        Some(RECOVERY_INTERRUPTED_REASON)
+    );
+    restored.close().unwrap();
+    let reopened = Project::open(&destination).unwrap();
+    assert_eq!(reopened.recovery_report(), RecoveryReport::default());
+    let live = core.read_body_range(body, 0, 19).unwrap();
+    assert_eq!(live.bytes, [ORACLE_A, ORACLE_B, ORACLE_C].concat());
+    assert_eq!(live.completeness, BodyCompleteness::InProgress);
+}
