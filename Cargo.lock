@@ -8936,6 +8936,7 @@ dependencies = [
  "rcgen",
  "ring",
  "rusqlite",
+ "rustls",
  "secret-service",
  "security-framework",
  "tokio",
