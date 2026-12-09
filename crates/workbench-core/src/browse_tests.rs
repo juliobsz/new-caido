@@ -18,7 +18,7 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use super::*;
 use crate::fixture::{self, DEFAULT_SEED, StoreOptions, StoredShape};
-use crate::project::list_exchanges_query;
+use crate::project::{history_query, list_exchanges_query};
 use crate::{
     BodyCaptureLayer, FinishExchange, FinishMessage, HeaderFidelity, HeaderField, NewBody,
     NewRequest, NewResponse, Project, ProjectReader, StartedExchange,
@@ -376,6 +376,7 @@ fn stale_results_are_discarded_and_empty_bodies_stay_distinct() {
         page: 0,
         before_seq: None,
         limit: 10,
+        filter: HistoryFilter::default(),
     };
     let result = foreign.run(&reader);
     assert_eq!(session.accept_page(foreign, result), Accepted::Stale);
@@ -666,7 +667,7 @@ fn failed_append_stays_visible_and_is_not_reissued_on_repaint() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].page, 1);
     assert_eq!(
-        session.accept_page(requests[0], Err(read_failure("page 1 is corrupt"))),
+        session.accept_page(requests[0].clone(), Err(read_failure("page 1 is corrupt"))),
         Accepted::Applied
     );
     let shown = session.append_error().map(str::to_string);
@@ -782,7 +783,7 @@ fn failed_refill_stays_visible_at_its_rows_and_is_not_reissued_on_repaint() {
     );
     let mut changed = requests[0].run(&reader).unwrap();
     changed.pop();
-    session.accept_page(requests[0], Ok(changed));
+    session.accept_page(requests[0].clone(), Ok(changed));
     assert!(
         session
             .row_error(0)
@@ -802,7 +803,7 @@ fn failed_refill_stays_visible_at_its_rows_and_is_not_reissued_on_repaint() {
     assert_eq!(requests.iter().map(|r| r.page).collect::<Vec<_>>(), [0]);
     assert!(session.page_loading());
     let result = requests[0].run(&reader);
-    session.accept_page(requests[0], result);
+    session.accept_page(requests[0].clone(), result);
     assert_eq!(session.row_error(0), None);
     assert_eq!(session.page_error(), None);
     assert!(session.complete());
@@ -930,4 +931,88 @@ fn live_refresh_prepends_arrivals_preserves_selection_and_reads_no_body_chunks()
     );
     assert_eq!(reader.read_stats().body_chunk_rows, 0);
     assert_eq!(reader.read_stats().body_range_reads, 0);
+}
+
+#[test]
+fn filtered_history_pages_and_live_arrivals_do_not_read_bodies() {
+    let dir = TempDir::new("filtered-history");
+    let path = dir.0.join("history.wbproj");
+    let mut project = Project::create(&path).unwrap();
+    let first = store_exchange(&mut project, "/first", Some(b"first"), None);
+    store_exchange(&mut project, "/no-status", None, None);
+    let second = store_exchange(&mut project, "/second", Some(b"second"), None);
+    let mut reader = project.open_reader().unwrap();
+    let probe = ReadProbe::attach(&mut reader);
+    probe.deny_body_chunks(true);
+    let filter =
+        HistoryFilter::parse("method = POST AND host = PROBE.test and status=200").unwrap();
+    let mut browse = BrowseSession::with_filter(1, project.info().id.clone(), 1, filter);
+    let page = browse.next_page_request().unwrap();
+    let rows = page.run(&reader);
+    assert_eq!(browse.accept_page(page, rows), Accepted::Applied);
+    assert_eq!(browse.row(0).unwrap().id, second.exchange_id);
+    let _ = browse.select(Some(second.exchange_id));
+    let third = store_exchange(&mut project, "/third", Some(b"third"), None);
+    store_exchange(&mut project, "/still-no-status", None, None);
+    page_all(&mut browse, &reader, |_| {});
+    assert_eq!(browse.row_count(), 2);
+    assert_eq!(browse.row(1).unwrap().id, first.exchange_id);
+
+    let refresh = browse.live_refresh_request(&[]).unwrap();
+    let rows = refresh.run(&reader);
+    assert_eq!(browse.accept_live_refresh(refresh, rows).1.prepended, 1);
+    assert_eq!(browse.row(0).unwrap().id, third.exchange_id);
+    assert_eq!(browse.selected(), Some(second.exchange_id));
+    assert_eq!(browse.selected_row(), Some(1));
+    assert_eq!(probe.counts().1, 0);
+    assert_eq!(probe.counts().2, 0);
+    assert_eq!(reader.read_stats().body_range_reads, 0);
+}
+
+#[test]
+fn filtered_history_queries_seek_field_indexes() {
+    use rusqlite::types::Value;
+    let dir = TempDir::new("filter-plans");
+    let project = Project::create(dir.0.join("history.wbproj")).unwrap();
+    let mut reader = project.open_reader().unwrap();
+    for (text, expected, term) in [
+        (
+            "method=POST",
+            "idx_exchanges_method_seq",
+            Value::Text("POST".into()),
+        ),
+        (
+            "host=probe.test",
+            "idx_exchanges_host_seq",
+            Value::Text("probe.test".into()),
+        ),
+        (
+            "status=200",
+            "idx_exchanges_status_seq",
+            Value::Integer(200),
+        ),
+    ] {
+        let filter = HistoryFilter::parse(text).unwrap();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            history_query(ListOrder::Descending, true, &filter)
+        );
+        let mut stmt = reader.connection_mut().prepare(&sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params![25, 1000, term], |row| row.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH e USING INDEX")
+                    && step.contains(expected)
+                    && step.contains("seq<?")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
 }

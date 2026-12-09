@@ -47,23 +47,31 @@ pub const HEX_ROW_LEN: usize = 16;
 /// characters so the text view can be virtualized.
 pub const TEXT_ROW_CHARS: usize = 160;
 
+pub use crate::history_filter::{FilterError, HistoryFilter};
+
 // --- requests ----------------------------------------------------------------
 
 /// One history page to read: up to `limit` summaries with sequence below
 /// `before_seq` (all rows when `None`), newest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageRequest {
     pub session: u64,
     /// Page index within the session.
     pub page: usize,
     pub before_seq: Option<i64>,
     pub limit: usize,
+    pub filter: HistoryFilter,
 }
 
 impl PageRequest {
     /// Reads the page. Touches summary rows only, never body chunks.
     pub fn run(&self, reader: &ProjectReader) -> Result<Vec<ExchangeSummary>, ProjectError> {
-        reader.list_exchanges(ListOrder::Descending, Some(self.limit), self.before_seq)
+        reader.list_filtered_history(
+            ListOrder::Descending,
+            self.limit,
+            self.before_seq,
+            &self.filter,
+        )
     }
 }
 
@@ -76,6 +84,7 @@ pub struct LiveRefreshRequest {
     pub after_seq: Option<i64>,
     pub limit: usize,
     pub refresh_ids: Vec<ExchangeId>,
+    pub filter: HistoryFilter,
 }
 
 /// Summaries returned by [`LiveRefreshRequest::run`].
@@ -104,8 +113,12 @@ impl LiveRefreshRequest {
     /// Runs the live refresh. Touches `exchanges` summary rows only, never
     /// headers or body chunks.
     pub fn run(&self, reader: &ProjectReader) -> Result<LiveRefreshResult, ProjectError> {
-        let arrivals =
-            reader.list_exchanges(ListOrder::Ascending, Some(self.limit), self.after_seq)?;
+        let arrivals = reader.list_filtered_history(
+            ListOrder::Ascending,
+            self.limit,
+            self.after_seq,
+            &self.filter,
+        )?;
         let has_more = arrivals.len() >= self.limit;
         let updated = reader.read_exchange_summaries(&self.refresh_ids)?;
         Ok(LiveRefreshResult {
@@ -308,6 +321,7 @@ pub struct BrowseSession {
     project_id: ProjectId,
     page_size: usize,
     max_resident_pages: usize,
+    filter: HistoryFilter,
     /// Live arrivals above the paged `high_water`, newest first (strictly descending `seq`).
     live: VecDeque<ExchangeSummary>,
     /// Sequence number of each live arrival, for O(log n) lookup in `live`.
@@ -344,6 +358,17 @@ impl BrowseSession {
         Self::with_residency(session, project_id, page_size, DEFAULT_RESIDENT_PAGES)
     }
 
+    pub fn with_filter(
+        session: u64,
+        project_id: ProjectId,
+        page_size: usize,
+        filter: HistoryFilter,
+    ) -> Self {
+        let mut browse = Self::new(session, project_id, page_size);
+        browse.filter = filter;
+        browse
+    }
+
     /// Like [`new`](Self::new) with an explicit bound on resident pages
     /// (at least 2).
     pub fn with_residency(
@@ -357,6 +382,7 @@ impl BrowseSession {
             project_id,
             page_size: page_size.max(1),
             max_resident_pages: max_resident_pages.max(2),
+            filter: HistoryFilter::default(),
             live: VecDeque::new(),
             live_seq: HashMap::new(),
             live_high_water: None,
@@ -406,8 +432,9 @@ impl BrowseSession {
             page: self.pages.len(),
             before_seq: self.pages.last().map(|p| p.last_seq),
             limit: self.page_size,
+            filter: self.filter.clone(),
         };
-        self.appending = Some(request);
+        self.appending = Some(request.clone());
         Some(request)
     }
 
@@ -437,8 +464,9 @@ impl BrowseSession {
                         page,
                         before_seq: slot.before_seq,
                         limit: self.page_size,
+                        filter: self.filter.clone(),
                     };
-                    self.refilling.push(request);
+                    self.refilling.push(request.clone());
                     requests.push(request);
                 }
             }
@@ -477,8 +505,9 @@ impl BrowseSession {
                 page,
                 before_seq: slot.before_seq,
                 limit: self.page_size,
+                filter: self.filter.clone(),
             };
-            self.refilling.push(request);
+            self.refilling.push(request.clone());
             requests.push(request);
         }
         if self.append_error.take().is_some()
@@ -503,8 +532,8 @@ impl BrowseSession {
         request: PageRequest,
         result: Result<Vec<ExchangeSummary>, ProjectError>,
     ) -> Accepted {
-        let appended = self.appending == Some(request);
-        let refill = self.refilling.iter().position(|r| *r == request);
+        let appended = self.appending.as_ref() == Some(&request);
+        let refill = self.refilling.iter().position(|r| r == &request);
         if request.session != self.session || (!appended && refill.is_none()) {
             self.stale_discarded += 1;
             return Accepted::Stale;
@@ -623,6 +652,7 @@ impl BrowseSession {
             session: self.session,
             after_seq: self.live_high_water,
             limit: self.page_size,
+            filter: self.filter.clone(),
             refresh_ids,
         };
         self.live_in_flight = Some(request.clone());

@@ -317,8 +317,10 @@ impl WorkbenchView {
         };
         let reader = browse.history_reader.clone();
         let executor = cx.background_executor().clone();
+        let read_request = request.clone();
         cx.spawn(async move |this, cx| {
-            let Some((result, stats)) = run_read(executor, reader, move |r| request.run(r)).await
+            let Some((result, stats)) =
+                run_read(executor, reader, move |r| read_request.run(r)).await
             else {
                 return;
             };
@@ -331,15 +333,16 @@ impl WorkbenchView {
                 }
                 browse.history_stats = stats;
                 let appended = request.page >= browse.session.pages_loaded();
+                let page = request.page;
                 if browse.session.accept_page(request, result) == browse::Accepted::Applied {
                     let session = &browse.session;
                     let error = if appended {
                         session.append_error()
                     } else {
-                        session.row_error(request.page * session.page_size())
+                        session.row_error(page * session.page_size())
                     };
                     let error = error.map(str::to_string);
-                    this.finish_retried_page(request.page, error, cx);
+                    this.finish_retried_page(page, error, cx);
                 }
                 let Some(browse) = this.browse.as_mut() else {
                     return;
@@ -350,7 +353,7 @@ impl WorkbenchView {
                     browse.pending_row = None;
                     this.select_row(row, cx);
                 }
-                if request.page == 0 {
+                if page == 0 {
                     this.maybe_spawn_live_refresh(cx);
                 }
                 cx.notify();

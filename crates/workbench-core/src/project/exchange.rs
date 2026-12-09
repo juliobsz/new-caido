@@ -1,6 +1,7 @@
 //! Exchange, message revision, header and bounded chunked body storage
 //! (ADR 0002, ADR 0003, `docs/specs/projects.md`, `docs/specs/capture.md`).
 
+use crate::history_filter::HistoryFilter;
 use std::cell::Cell;
 use std::fmt;
 use std::path::Path;
@@ -1848,11 +1849,31 @@ fn parse_exchange_summary_row(
     })
 }
 
-/// SQL of one history page. Statements with and without a cursor are kept
-/// separate: a single `(?2 IS NULL OR e.seq < ?2)` predicate makes SQLite walk
-/// the sequence index from its end instead of seeking to the cursor, so deep
-/// pages would cost O(depth). `?1` is the limit, `?2` the cursor.
+// Keep the expression identical in the query and index so SQLite can seek
+// by host while retaining sequence order. Bracketed IPv6 hosts keep brackets.
+const HISTORY_HOST: &str = "CASE
+    WHEN substr(authority, 1, 1) = '[' AND instr(authority, ']') > 0
+        THEN substr(authority, 1, instr(authority, ']'))
+    WHEN instr(authority, ':') > 0 THEN substr(authority, 1, instr(authority, ':') - 1)
+    ELSE authority END COLLATE NOCASE";
+
+pub(crate) fn ensure_history_host_index(
+    conn: &Connection,
+    path: &Path,
+) -> Result<(), ProjectError> {
+    conn.execute_batch(&format!(
+        "CREATE INDEX IF NOT EXISTS idx_exchanges_host_seq
+         ON exchanges ({HISTORY_HOST}, seq DESC)"
+    ))
+    .map_err(|err| ProjectError::sqlite(path, err))
+}
+
+#[cfg(test)]
 pub(crate) fn list_exchanges_query(order: ListOrder, with_cursor: bool) -> String {
+    history_query(order, with_cursor, &HistoryFilter::default())
+}
+
+pub(crate) fn history_query(order: ListOrder, with_cursor: bool, filter: &HistoryFilter) -> String {
     const COLUMNS: &str = "SELECT
              e.id, e.seq, e.connection_id, e.stream_id, e.method, e.authority, e.path,
              e.status_code, e.started_at_ms, e.ended_at_ms, e.duration_ms,
@@ -1862,16 +1883,36 @@ pub(crate) fn list_exchanges_query(order: ListOrder, with_cursor: bool) -> Strin
                  WHERE r.exchange_id = e.id AND r.direction = 'response' AND r.source_revision_id IS NULL
              ) AS has_response
          FROM exchanges e";
-    match (order, with_cursor) {
-        (ListOrder::Ascending, false) => format!("{COLUMNS} ORDER BY e.seq ASC LIMIT ?1"),
-        (ListOrder::Ascending, true) => {
-            format!("{COLUMNS} WHERE e.seq > ?2 ORDER BY e.seq ASC LIMIT ?1")
-        }
-        (ListOrder::Descending, false) => format!("{COLUMNS} ORDER BY e.seq DESC LIMIT ?1"),
-        (ListOrder::Descending, true) => {
-            format!("{COLUMNS} WHERE e.seq < ?2 ORDER BY e.seq DESC LIMIT ?1")
-        }
+    let (direction, comparison) = match order {
+        ListOrder::Ascending => ("ASC", ">"),
+        ListOrder::Descending => ("DESC", "<"),
+    };
+    let mut predicates = Vec::new();
+    let mut bind = |left: &str| {
+        let position = predicates.len() + 2;
+        predicates.push(format!("{left} ?{position}"));
+    };
+    if with_cursor {
+        bind(&format!("e.seq {comparison}"));
     }
+    if filter.method.is_some() {
+        bind("e.method =");
+    }
+    if filter.host.is_some() {
+        bind(&format!("({HISTORY_HOST}) ="));
+    }
+    if filter.status.is_some() {
+        bind("e.status_code =");
+    }
+    if filter.impossible {
+        predicates.push("0".into());
+    }
+    let condition = if predicates.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", predicates.join(" AND "))
+    };
+    format!("{COLUMNS}{condition} ORDER BY e.seq {direction} LIMIT ?1")
 }
 
 pub(crate) fn list_exchanges(
@@ -1880,6 +1921,7 @@ pub(crate) fn list_exchanges(
     order: ListOrder,
     limit: Option<usize>,
     cursor_seq: Option<i64>,
+    filter: &HistoryFilter,
     counters: &ReadCounters,
 ) -> Result<Vec<ExchangeSummary>, ProjectError> {
     let sql = |err| ProjectError::sqlite(path, err);
@@ -1889,13 +1931,25 @@ pub(crate) fn list_exchanges(
         Some(n) => i64::try_from(n).unwrap_or(i64::MAX),
         None => -1,
     };
-    let query = list_exchanges_query(order, cursor_seq.is_some());
-    let mut stmt = conn.prepare(&query).map_err(sql)?;
-    let mut rows = match cursor_seq {
-        Some(cursor) => stmt.query(params![limit_sql, cursor]),
-        None => stmt.query(params![limit_sql]),
+    use rusqlite::ToSql;
+    let mut values: Vec<&dyn ToSql> = vec![&limit_sql];
+    if let Some(ref cursor) = cursor_seq {
+        values.push(cursor);
     }
-    .map_err(sql)?;
+    if let Some(ref method) = filter.method {
+        values.push(method);
+    }
+    if let Some(ref host) = filter.host {
+        values.push(host);
+    }
+    if let Some(ref status) = filter.status {
+        values.push(status);
+    }
+    let query = history_query(order, cursor_seq.is_some(), filter);
+    let mut stmt = conn.prepare(&query).map_err(sql)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(values))
+        .map_err(sql)?;
     let mut summaries = Vec::new();
     while let Some(row) = rows.next().map_err(sql)? {
         summaries.push(parse_exchange_summary_row(row, path)?);
