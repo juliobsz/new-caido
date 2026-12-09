@@ -34,7 +34,7 @@ pub use project::{
     MAX_BODY_CHUNK_SIZE, MIN_SUPPORTED_FORMAT_VERSION, MessageDirection, MessageRevision,
     MessageState, NewBody, NewConnection, NewRequest, NewResponse, PROJECT_FORMAT_VERSION, Project,
     ProjectError, ProjectId, ProjectInfo, ProjectReader, RECOVERY_INTERRUPTED_REASON, ReadStats,
-    RecoveryReport, RevisionId, StartedExchange, StartedResponse, TerminalOutcome,
+    RecoveryReport, RevisionId, StartedExchange, StartedResponse, TerminalOutcome, restore_backup,
 };
 pub use trust::{
     CaIdentity, CaSummary, CredentialStore, CredentialStoreError, CredentialStoreErrorKind,

@@ -87,7 +87,20 @@ pub(crate) fn resolve_new(display: &Path) -> Result<PathBuf, ProjectError> {
     Ok(parent.join(name))
 }
 
-/// Move a finished sibling file into place in a single no-replace operation.
+/// Create a private directory from its first instant of existence.
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(windows)]
+    {
+        win::create_private_dir(path)
+    }
+}
+
+/// Move a finished file on the same volume in a single no-replace operation.
 /// A crash cannot leave two hard links to a project (which open would refuse).
 pub(crate) fn publish_new(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(windows)]
@@ -678,6 +691,18 @@ mod win {
         }
         // SAFETY: a fresh, owned file handle.
         Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+        let descriptor = owner_only()?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        // SAFETY: both the path and security descriptor live through the call.
+        check(unsafe { CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &attributes) })
     }
 
     /// Number of hard links to the file at `path`.
