@@ -205,3 +205,33 @@ jobs:
           grep -q 'selected row=0 seq=1 .* POST .*/m2.1/echo?case=binary status=201 state=complete' "$dir/reopen.log"
           grep -q 'body window: offset=0x0 len=256 ' "$dir/reopen.log"
           grep -q '^workbench-desktop: check: paging read 0 body chunks' "$dir/reopen.log"
+
+      - name: Smoke desktop Stop during streaming and reopen
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          exe=./target/debug/workbench-desktop
+          launch() {
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              xvfb-run -a -s "-screen 0 1920x1080x24" "$exe" "$@"
+            else
+              "$exe" "$@"
+            fi
+          }
+          dir="$RUNNER_TEMP/m22-smoke"
+          mkdir -p "$dir"
+          project="$dir/interrupt.wbproj"
+          launch --smoke-launch --create "$project" --smoke-interrupt 2>&1 | tee "$dir/interrupt.log"
+          grep -q 'interrupt: stopped mid-stream: row=0 state=interrupted category=shutdown committed=4096 ' "$dir/interrupt.log"
+          grep -q 'interrupt: alert: Listener stopped without a clean drain: 1 connection(s)' "$dir/interrupt.log"
+          grep -q 'interrupt: check: Stop mid-stream released 127.0.0.1:' "$dir/interrupt.log"
+
+          # A fresh process sees the interrupted exchange and its committed prefix
+          # without needing crash recovery.
+          launch --smoke-launch --open "$project" --smoke-row 0 2>&1 | tee "$dir/reopen.log"
+          grep -q 'selected row=0 seq=1 .* GET .*/m2.2/stream status=200 state=interrupted' "$dir/reopen.log"
+          grep -q 'body window: offset=0x0 len=4096 ' "$dir/reopen.log"
+          if grep -q 'recovered' "$dir/reopen.log"; then
+            echo "reopen needed crash recovery; Stop should have finalized the exchange" >&2
+            exit 1
+          fi

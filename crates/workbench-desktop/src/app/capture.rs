@@ -58,6 +58,7 @@ impl WorkbenchView {
 
     /// Stops the active HTTP/1.1 capture listener off the UI thread, flushing
     /// committed evidence and releasing the port while keeping the project open.
+    /// An unclean drain or storage failure stays visible in the listener alert.
     pub(super) fn stop_capture(&mut self, cx: &mut Context<Self>) {
         let job = self.core.begin_stop_capture();
         self.refresh(cx);
@@ -84,8 +85,25 @@ impl WorkbenchView {
     pub(super) fn toggle_capture(&mut self, cx: &mut Context<Self>) {
         match self.core.listener_state() {
             ListenerState::Stopped => self.start_capture(cx),
-            ListenerState::Listening { .. } => self.stop_capture(cx),
+            ListenerState::Listening { .. } | ListenerState::Failed { .. } => {
+                self.stop_capture(cx);
+            }
             ListenerState::Starting { .. } | ListenerState::Stopping { .. } => {}
+        }
+    }
+
+    /// Applies committed capture events. A session that failed on its own
+    /// (storage error or stall) has already stopped admission; finish it right
+    /// away so its unfinished exchanges are finalized and the project is
+    /// returned, while the failure stays visible.
+    fn on_capture_wake(&mut self, cx: &mut Context<Self>) {
+        let had_events = self.core.poll_capture_events();
+        if had_events {
+            self.refresh(cx);
+            self.maybe_spawn_live_refresh(cx);
+        }
+        if self.core.listener_state().is_failed() && !self.core.project_busy() {
+            self.stop_capture(cx);
         }
     }
 
@@ -103,15 +121,7 @@ impl WorkbenchView {
         };
         self.capture_wake_task = Some(cx.spawn(async move |this, cx| {
             while wake.changed().await {
-                let updated = this
-                    .update(cx, |this, cx| {
-                        let had_events = this.core.poll_capture_events();
-                        if had_events {
-                            this.refresh(cx);
-                            this.maybe_spawn_live_refresh(cx);
-                        }
-                    })
-                    .is_ok();
+                let updated = this.update(cx, |this, cx| this.on_capture_wake(cx)).is_ok();
                 if !updated {
                     break;
                 }
@@ -128,11 +138,7 @@ impl WorkbenchView {
                     .await;
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        let had_events = this.core.poll_capture_events();
-                        if had_events {
-                            this.refresh(cx);
-                            this.maybe_spawn_live_refresh(cx);
-                        }
+                        this.on_capture_wake(cx);
                         this.core.listener_state().is_listening()
                     })
                     .unwrap_or(false);
@@ -255,12 +261,18 @@ impl WorkbenchView {
             ListenerState::Stopping { .. } => {
                 ("Stopping…", "Stopping capture listener", rgb(0xf9e2af))
             }
+            ListenerState::Failed { .. } => (
+                "Stop capture",
+                "Finish the failed capture session (Ctrl+Shift+C)",
+                rgb(0xf38ba8),
+            ),
         };
 
         let status_label = listener.label();
         let status_color = match listener {
             ListenerState::Listening { .. } => rgb(0xa6e3a1),
             ListenerState::Starting { .. } | ListenerState::Stopping { .. } => rgb(0xf9e2af),
+            ListenerState::Failed { .. } => rgb(0xf38ba8),
             ListenerState::Stopped => rgb(0xa6adc8),
         };
 
@@ -344,8 +356,10 @@ impl WorkbenchView {
             .into_any_element()
     }
 
-    /// Actionable banner for listener bind or runtime errors; remains visible
-    /// after the listener stops until cleared by a successful start or close.
+    /// Actionable banner for listener bind, runtime and storage errors and for
+    /// an unclean stop; remains visible after the listener stops until cleared
+    /// by a successful start. It is rendered from in-memory core state, so it
+    /// shows even when the project database could not record the failure.
     pub(super) fn render_listener_error(&self) -> Option<AnyElement> {
         let message = self.snapshot.listener_error.as_ref()?.clone();
         Some(
@@ -798,4 +812,229 @@ pub(super) fn run_test_binary_exchange(listener: SocketAddr) -> Result<SocketAdd
 #[cfg(test)]
 pub(super) fn check_test_rebind(addr: SocketAddr) -> Result<Duration, String> {
     check_rebind(addr)
+}
+
+// --- M2.2 normal-app interruption smoke ----------------------------------------
+
+const INTERRUPT_PATH: &str = "/m2.2/stream";
+const INTERRUPT_DECLARED: usize = 1024 * 1024;
+const INTERRUPT_SENT: usize = 4096;
+const INTERRUPT_DRAIN: Duration = Duration::from_millis(300);
+
+/// Owned loopback origin that sends a response head and the first
+/// `INTERRUPT_SENT` bytes of a longer body, then holds the connection until
+/// released (or a bounded timeout).
+fn spawn_stalled_origin() -> Result<
+    (
+        SocketAddr,
+        thread::JoinHandle<()>,
+        std::sync::mpsc::Sender<()>,
+    ),
+    String,
+> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind origin: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("origin local_addr: {e}"))?;
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let handle = thread::spawn(move || {
+        let Ok((mut s, _)) = listener.accept() else {
+            return;
+        };
+        let _ = s.set_read_timeout(Some(SMOKE_IO_TIMEOUT));
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match s.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => return,
+            }
+        }
+        let _ = write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {INTERRUPT_DECLARED}\r\nConnection: close\r\n\r\n"
+        );
+        let body: Vec<u8> = (0..INTERRUPT_SENT).map(|i| (i % 251) as u8).collect();
+        let _ = s.write_all(&body);
+        let _ = s.flush();
+        let _ = release_rx.recv_timeout(SMOKE_IO_TIMEOUT * 2);
+    });
+    Ok((addr, handle, release_tx))
+}
+
+/// Explicit client that requests the stalled origin through the listener and
+/// reads the committed prefix, keeping the connection open.
+fn open_streaming_client(listener: SocketAddr, origin: SocketAddr) -> Result<TcpStream, String> {
+    let mut c = TcpStream::connect_timeout(&listener, SMOKE_IO_TIMEOUT)
+        .map_err(|e| format!("connect: {e}"))?;
+    c.set_read_timeout(Some(SMOKE_IO_TIMEOUT))
+        .map_err(|e| e.to_string())?;
+    write!(
+        c,
+        "GET http://{origin}{INTERRUPT_PATH} HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(|e| e.to_string())?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match c.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            other => return Err(format!("client head: {other:?}")),
+        }
+    }
+    let mut body = vec![0u8; INTERRUPT_SENT];
+    c.read_exact(&mut body)
+        .map_err(|e| format!("client body prefix: {e}"))?;
+    Ok(c)
+}
+
+/// Runs the M2.2 interruption smoke through the real desktop window: start a
+/// loopback listener, stream a local exchange that does not finish, click
+/// Stop mid-stream, and verify the row turns interrupted with its committed
+/// prefix, the unclean drain stays visible, and the exact port rebinds.
+pub(super) async fn smoke_interrupt(
+    view: WeakEntity<WorkbenchView>,
+    cx: &mut AsyncApp,
+) -> (Vec<String>, bool) {
+    let limit = Duration::from_secs(15);
+    let mut lines = Vec::new();
+    macro_rules! fail {
+        ($($arg:tt)*) => {{
+            lines.push(format!("CHECK FAILED: {}", format!($($arg)*)));
+            return (lines, false);
+        }};
+    }
+
+    if !super::browse::wait_until(&view, cx, limit, |this| {
+        this.browse
+            .as_ref()
+            .is_some_and(|b| !b.session.page_loading())
+    })
+    .await
+    {
+        fail!("history did not settle before capture");
+    }
+    let mut config = CaptureConfig::loopback(0);
+    config.drain_timeout = INTERRUPT_DRAIN;
+    let _ = view.update(cx, |this, cx| this.start_capture_with(config, cx));
+    if !super::browse::wait_until(&view, cx, limit, |this| {
+        this.core.listener_state().is_listening() || this.core.listener_error().is_some()
+    })
+    .await
+    {
+        fail!("capture listener did not start");
+    }
+    let Ok(Some(bind_addr)) = view.read_with(cx, |this, _| this.core.listener_state().bind_addr())
+    else {
+        fail!("capture listener failed to bind");
+    };
+    lines.push(format!("interrupt: listening on http://{bind_addr}"));
+
+    let (origin, origin_thread, release) = match spawn_stalled_origin() {
+        Ok(parts) => parts,
+        Err(err) => fail!("{err}"),
+    };
+    let client = match cx
+        .background_executor()
+        .spawn(async move { open_streaming_client(bind_addr, origin) })
+        .await
+    {
+        Ok(c) => c,
+        Err(err) => fail!("streaming client: {err}"),
+    };
+    if !super::browse::wait_until(&view, cx, limit, |this| {
+        this.browse.as_ref().is_some_and(|b| {
+            b.session
+                .row(0)
+                .is_some_and(|r| r.path == INTERRUPT_PATH && r.state.is_active())
+        })
+    })
+    .await
+    {
+        fail!("streaming exchange did not appear active in live history");
+    }
+    lines.push(format!(
+        "interrupt: streaming GET {INTERRUPT_PATH} active after {INTERRUPT_SENT} of {INTERRUPT_DECLARED} bytes"
+    ));
+
+    // Stop mid-stream while the project stays open.
+    let _ = view.update(cx, |this, cx| this.stop_capture(cx));
+    if !super::browse::wait_until(&view, cx, limit, |this| {
+        this.core.listener_state().is_stopped()
+    })
+    .await
+    {
+        fail!("capture listener did not stop");
+    }
+    if !super::browse::wait_until(&view, cx, limit, |this| {
+        this.browse.as_ref().is_some_and(|b| {
+            b.session
+                .row(0)
+                .is_some_and(|r| r.state == ExchangeState::Interrupted)
+        })
+    })
+    .await
+    {
+        fail!("stopped exchange did not turn interrupted in live history");
+    }
+    let _ = view.update(cx, |this, cx| this.select_row(0, cx));
+    if !super::browse::wait_until(&view, cx, limit, |this| {
+        this.browse
+            .as_ref()
+            .is_some_and(|b| matches!(b.session.detail(), DetailPane::Loaded(_)))
+    })
+    .await
+    {
+        fail!("interrupted exchange detail did not load");
+    }
+    let checked = view.read_with(cx, |this, _| {
+        let b = this.browse.as_ref()?;
+        let DetailPane::Loaded(d) = b.session.detail() else {
+            return None;
+        };
+        let s = &d.detail.summary;
+        let body = d.detail.response.as_ref()?.body.as_ref()?;
+        Some((
+            s.state,
+            s.error_category,
+            s.terminal_reason.clone().unwrap_or_default(),
+            body.committed_len,
+            this.core.listener_error().map(str::to_string),
+            this.core.project_info().is_some(),
+        ))
+    });
+    match checked {
+        Ok(Some((state, category, reason, committed, alert, open)))
+            if state == ExchangeState::Interrupted
+                && category == Some(workbench_core::ErrorCategory::Shutdown)
+                && reason.contains("capture stopped")
+                && committed == INTERRUPT_SENT as u64
+                && open
+                && alert
+                    .as_deref()
+                    .is_some_and(|a| a.contains("without a clean drain")) =>
+        {
+            lines.push(format!(
+                "interrupt: stopped mid-stream: row=0 state=interrupted category=shutdown committed={committed} reason={reason:?}"
+            ));
+            lines.push(format!("interrupt: alert: {}", alert.unwrap_or_default()));
+        }
+        other => fail!("interrupted state mismatch: {other:?}"),
+    }
+
+    match cx
+        .background_executor()
+        .spawn(async move { check_rebind(bind_addr) })
+        .await
+    {
+        Ok(took) => lines.push(format!(
+            "interrupt: check: Stop mid-stream released {bind_addr} (rebound in {:.1}ms)",
+            took.as_secs_f64() * 1e3
+        )),
+        Err(err) => fail!("{err}"),
+    }
+    let _ = release.send(());
+    let _ = origin_thread.join();
+    drop(client);
+    (lines, true)
 }

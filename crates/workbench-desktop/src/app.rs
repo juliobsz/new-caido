@@ -134,7 +134,7 @@ pub struct WorkbenchView {
     body_cursor: usize,
     body_anchor: Option<usize>,
     smoke_launch: bool,
-    smoke_capture: bool,
+    smoke_capture: CaptureSmoke,
     /// History row the smoke launch selects after paging the history.
     smoke_row: usize,
     smoke_completed: Rc<Cell<bool>>,
@@ -147,10 +147,22 @@ pub struct WorkbenchView {
     quit_requested: bool,
 }
 
+/// Capture smoke run by a `--smoke-launch` with a project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureSmoke {
+    /// Browse the stored history only.
+    #[default]
+    Off,
+    /// `--smoke-capture`: record one complete exchange (M2.1).
+    Exchange,
+    /// `--smoke-interrupt`: Stop the listener mid-stream (M2.2).
+    Interrupt,
+}
+
 impl WorkbenchView {
     pub fn new(
         smoke_launch: bool,
-        smoke_capture: bool,
+        smoke_capture: CaptureSmoke,
         smoke_row: usize,
         startup: Option<StartupProject>,
         window: &mut Window,
@@ -806,10 +818,16 @@ impl Render for WorkbenchView {
                                     .ok()
                                     .flatten();
                                 if let Some((do_capture, row)) = smoke_mode {
-                                    let (lines, ok) = if do_capture {
-                                        capture::smoke_capture(view.clone(), cx).await
-                                    } else {
-                                        browse::smoke_browse(view.clone(), row, cx).await
+                                    let (lines, ok) = match do_capture {
+                                        CaptureSmoke::Exchange => {
+                                            capture::smoke_capture(view.clone(), cx).await
+                                        }
+                                        CaptureSmoke::Interrupt => {
+                                            capture::smoke_interrupt(view.clone(), cx).await
+                                        }
+                                        CaptureSmoke::Off => {
+                                            browse::smoke_browse(view.clone(), row, cx).await
+                                        }
                                     };
                                     for line in lines {
                                         eprintln!("workbench-desktop: {line}");

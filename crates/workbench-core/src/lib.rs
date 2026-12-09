@@ -15,21 +15,23 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+#[cfg(any(test, feature = "test-faults"))]
+pub use capture::StorageFaults;
 pub use capture::{
     CaptureConfig, CaptureError, CaptureEvent, CaptureSessionInfo, CaptureStartJob,
     CaptureStartOutcome, CaptureStopJob, CaptureStopOutcome, CaptureStopReport, CaptureWake,
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_LISTEN_ADDR, DEFAULT_MAX_QUEUED_BYTES,
-    DEFAULT_MAX_QUEUED_MESSAGES,
+    DEFAULT_MAX_QUEUED_MESSAGES, DEFAULT_STORAGE_STALL_TIMEOUT, StopCause,
 };
 pub use project::{
-    BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness, BodyId, BodyMeta,
-    BodyRange, ConnectionId, ConnectionRecord, ConnectionState, DEFAULT_BODY_CHUNK_SIZE,
-    ErrorCategory, ExchangeDetail, ExchangeId, ExchangeState, ExchangeSummary, FinishExchange,
-    FinishMessage, HeaderFidelity, HeaderField, ListOrder, MAX_BODY_CHUNK_SIZE,
-    MIN_SUPPORTED_FORMAT_VERSION, MessageDirection, MessageRevision, MessageState, NewBody,
-    NewConnection, NewRequest, NewResponse, PROJECT_FORMAT_VERSION, Project, ProjectError,
-    ProjectId, ProjectInfo, ProjectReader, RECOVERY_INTERRUPTED_REASON, ReadStats, RecoveryReport,
-    RevisionId, StartedExchange, StartedResponse, TerminalOutcome,
+    ActiveRecordsFinish, BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness,
+    BodyId, BodyMeta, BodyRange, ConnectionId, ConnectionRecord, ConnectionState,
+    DEFAULT_BODY_CHUNK_SIZE, ErrorCategory, ExchangeDetail, ExchangeId, ExchangeState,
+    ExchangeSummary, FinishExchange, FinishMessage, HeaderFidelity, HeaderField, ListOrder,
+    MAX_BODY_CHUNK_SIZE, MIN_SUPPORTED_FORMAT_VERSION, MessageDirection, MessageRevision,
+    MessageState, NewBody, NewConnection, NewRequest, NewResponse, PROJECT_FORMAT_VERSION, Project,
+    ProjectError, ProjectId, ProjectInfo, ProjectReader, RECOVERY_INTERRUPTED_REASON, ReadStats,
+    RecoveryReport, RevisionId, StartedExchange, StartedResponse, TerminalOutcome,
 };
 
 use capture::ActiveCapture;
@@ -60,7 +62,7 @@ impl ProjectJob {
     pub fn run(self) -> ProjectJobOutcome {
         let (stopped_capture, previous) = match self.active_capture {
             Some(capture) => {
-                let (project, report) = capture.stop();
+                let (project, report) = capture.stop(StopCause::ProjectClosed);
                 (Some(report), Some(project))
             }
             None => (None, self.previous),
@@ -143,6 +145,13 @@ pub enum ListenerState {
         session_id: u64,
         bind_addr: SocketAddr,
     },
+    /// The session failed on its own (storage error or stall): admission is
+    /// closed and the port released, but the session still owns the project
+    /// until it is stopped and its unfinished records are finalized.
+    Failed {
+        session_id: u64,
+        bind_addr: SocketAddr,
+    },
 }
 
 impl ListenerState {
@@ -154,7 +163,15 @@ impl ListenerState {
             }
             Self::Listening { bind_addr, .. } => format!("Listening on http://{bind_addr}"),
             Self::Stopping { bind_addr, .. } => format!("Stopping listener on {bind_addr}…"),
+            Self::Failed { bind_addr, .. } => {
+                format!("Listener failed; no longer accepting on {bind_addr}")
+            }
         }
+    }
+
+    /// Whether the session failed and must still be stopped to finalize it.
+    pub const fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
     }
 
     pub const fn is_stopped(&self) -> bool {
@@ -174,6 +191,7 @@ impl ListenerState {
             Self::Listening { bind_addr, .. } | Self::Stopping { bind_addr, .. } => {
                 Some(*bind_addr)
             }
+            Self::Failed { .. } => None,
             Self::Stopped | Self::Starting { .. } => None,
         }
     }
@@ -183,7 +201,8 @@ impl ListenerState {
             Self::Stopped => None,
             Self::Starting { session_id, .. }
             | Self::Listening { session_id, .. }
-            | Self::Stopping { session_id, .. } => Some(*session_id),
+            | Self::Stopping { session_id, .. }
+            | Self::Failed { session_id, .. } => Some(*session_id),
         }
     }
 }
@@ -296,6 +315,10 @@ pub struct WorkbenchCore {
     listener_error: Option<String>,
     next_capture_session: u64,
     capture: Option<ActiveCapture>,
+    /// Session whose failure was already announced, so Stop does not repeat it.
+    failure_reported: Option<u64>,
+    /// Report of the most recently stopped capture session.
+    last_stop: Option<CaptureStopReport>,
     filter_query: String,
     exchange_count: usize,
     status_line: String,
@@ -331,6 +354,8 @@ impl WorkbenchCore {
             listener_error: None,
             next_capture_session: 0,
             capture: None,
+            failure_reported: None,
+            last_stop: None,
             filter_query: String::new(),
             exchange_count: 0,
             status_line: "Ready. No project open; listener stopped.".to_string(),
@@ -388,6 +413,11 @@ impl WorkbenchCore {
         let msg = err.to_string();
         self.listener_error = Some(msg.clone());
         self.status_line = msg;
+    }
+
+    /// Report of the most recently stopped capture session, if any.
+    pub fn last_stop_report(&self) -> Option<&CaptureStopReport> {
+        self.last_stop.as_ref()
     }
 
     /// Whether the listener is currently starting or stopping.
@@ -474,6 +504,11 @@ impl WorkbenchCore {
             ListenerState::Stopping { .. } => {
                 return Err(CaptureError::TransitionInProgress { state: "stopping" });
             }
+            ListenerState::Failed { .. } => {
+                return Err(CaptureError::TransitionInProgress {
+                    state: "failed; stop it first",
+                });
+            }
             ListenerState::Stopped => {}
         }
         if let Err(err) = config.validate() {
@@ -557,6 +592,10 @@ impl WorkbenchCore {
             ListenerState::Listening {
                 session_id,
                 bind_addr,
+            }
+            | ListenerState::Failed {
+                session_id,
+                bind_addr,
             } => {
                 let session_id = *session_id;
                 let bind_addr = *bind_addr;
@@ -564,7 +603,7 @@ impl WorkbenchCore {
                 let capture = self
                     .capture
                     .take()
-                    .expect("listening state owns ActiveCapture");
+                    .expect("listening or failed state owns ActiveCapture");
                 self.listener = ListenerState::Stopping {
                     session_id,
                     bind_addr,
@@ -583,21 +622,34 @@ impl WorkbenchCore {
         self.exchange_count = project.exchange_count().unwrap_or(self.exchange_count);
         self.project = Some(project);
         self.listener = ListenerState::Stopped;
-        if let Some(err) = &report.write_error {
-            self.listener_error = Some(err.clone());
-            self.status_line = format!("Listener stopped after storage error: {err}");
+        self.apply_stop_report(&report);
+        self.status_line = match report.notice() {
+            Some(notice) => notice,
+            None => format!("Stopped listener on http://{}.", report.bind_addr),
+        };
+        report
+    }
+
+    /// Records a finished session: keeps an unclean-stop notice visible,
+    /// announces a storage failure once, and emits `ListenerStopped`.
+    fn apply_stop_report(&mut self, report: &CaptureStopReport) {
+        if let Some(notice) = report.notice() {
+            self.listener_error = Some(notice);
+        }
+        if let Some(err) = &report.write_error
+            && self.failure_reported != Some(report.session_id)
+        {
             self.push_notification(CoreNotification::ListenerFailed {
                 session_id: report.session_id,
                 message: err.clone(),
             });
-        } else {
-            self.status_line = format!("Stopped listener on http://{}.", report.bind_addr);
         }
+        self.failure_reported = None;
         self.push_notification(CoreNotification::ListenerStopped {
             session_id: report.session_id,
             bind_addr: report.bind_addr,
         });
-        report
+        self.last_stop = Some(report.clone());
     }
 
     /// Takes the coalescing wake handle for the currently active capture
@@ -615,9 +667,22 @@ impl WorkbenchCore {
         };
         let expected_session = active.info().session_id;
         let expected_project = active.info().project_id;
+        let session_failed = active.is_failed();
         let (events, dropped) = active.drain_events();
+        if session_failed
+            && let ListenerState::Listening {
+                session_id,
+                bind_addr,
+            } = self.listener
+            && session_id == expected_session
+        {
+            self.listener = ListenerState::Failed {
+                session_id,
+                bind_addr,
+            };
+        }
         if events.is_empty() && dropped == 0 {
-            return false;
+            return session_failed && self.failure_reported != Some(expected_session);
         }
         let mut saw_recorded = false;
         for event in events {
@@ -653,10 +718,13 @@ impl WorkbenchCore {
                 } if session_id == expected_session && project_id == expected_project => {
                     self.listener_error = Some(message.clone());
                     self.status_line = message.clone();
-                    self.push_notification(CoreNotification::ListenerFailed {
-                        session_id,
-                        message,
-                    });
+                    if self.failure_reported != Some(session_id) {
+                        self.failure_reported = Some(session_id);
+                        self.push_notification(CoreNotification::ListenerFailed {
+                            session_id,
+                            message,
+                        });
+                    }
                 }
                 _ => {
                     // Late event from an earlier session or project; ignore.
@@ -773,21 +841,14 @@ impl WorkbenchCore {
             closed,
             opened,
         } = outcome;
+        // An unclean stop of the outgoing session stays visible after the
+        // project closes or switches; anything older is cleared.
+        let mut stop_notice = None;
         if let Some(report) = stopped_capture {
             self.listener = ListenerState::Stopped;
-            self.push_notification(CoreNotification::ListenerStopped {
-                session_id: report.session_id,
-                bind_addr: report.bind_addr,
-            });
-            if let Some(err) = report.write_error {
-                self.listener_error = Some(err.clone());
-                self.push_notification(CoreNotification::ListenerFailed {
-                    session_id: report.session_id,
-                    message: err,
-                });
-            } else {
-                self.listener_error = None;
-            }
+            self.listener_error = None;
+            self.apply_stop_report(&report);
+            stop_notice = report.notice();
         } else if closed.is_some() {
             self.listener_error = None;
         }
@@ -803,7 +864,10 @@ impl WorkbenchCore {
                 );
                 return Err(err);
             }
-            self.status_line = format!("Closed project {}.", info.display_name());
+            self.status_line = match &stop_notice {
+                Some(notice) => format!("Closed project {}. {notice}", info.display_name()),
+                None => format!("Closed project {}.", info.display_name()),
+            };
             closed_info = Some(info);
         }
         let verb = match action {
@@ -850,7 +914,7 @@ impl WorkbenchCore {
                 self.open_project_info = Some(info.clone());
                 self.last_recovery_report = Some(recovery);
                 self.pre_upgrade_backup = backup;
-                self.listener_error = None;
+                self.listener_error = stop_notice;
                 self.project = Some(project);
                 Ok(Some(info))
             }

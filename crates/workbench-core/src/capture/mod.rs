@@ -9,8 +9,19 @@
 //! active streams a bounded drain period, cancels any remaining tasks, flushes
 //! every queued write through the writer thread, and returns ownership of the
 //! [`Project`] handle before acknowledging.
+//!
+//! When a session ends for any reason (Stop, project close or switch, app
+//! shutdown, or a storage failure) the writer finalizes every record that is
+//! still active with one truthful terminal cause, keeping committed bytes.
+//! A storage write failure or a sustained writer stall fails the session:
+//! admission stops at once, active streams are cancelled, and the failure is
+//! held in memory so it stays visible even if the database cannot record it.
 
+#[cfg(any(test, feature = "test-faults"))]
+mod faults;
 mod http1;
+#[cfg(test)]
+mod tests;
 mod writer;
 
 use std::fmt;
@@ -26,8 +37,12 @@ use tokio::task::JoinHandle;
 
 use crate::project::{Project, ProjectId};
 
+#[cfg(any(test, feature = "test-faults"))]
+pub use faults::StorageFaults;
 pub use writer::CaptureEvent;
-use writer::{CaptureEventBus, WriterThread};
+use writer::{CaptureEventBus, SessionHealth, WriterSettings, WriterThread};
+
+use crate::project::RecoveryReport;
 
 /// Default loopback listen address offered by the desktop workbench.
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
@@ -37,6 +52,9 @@ pub const DEFAULT_MAX_QUEUED_MESSAGES: usize = 256;
 pub const DEFAULT_MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 /// Default bounded drain period on listener stop before remaining tasks are cancelled.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default period without writer progress after which capture storage counts
+/// as stalled and the session fails.
+pub const DEFAULT_STORAGE_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default capacity of the bounded session-to-core event queue.
 const EVENT_BUS_CAPACITY: usize = 256;
 
@@ -47,6 +65,12 @@ pub struct CaptureConfig {
     pub max_queued_messages: usize,
     pub max_queued_bytes: usize,
     pub drain_timeout: Duration,
+    /// Period without any writer progress after which a capture task waiting
+    /// for queue capacity fails the session as a storage stall.
+    pub storage_stall_timeout: Duration,
+    /// Injected storage faults (tests only).
+    #[cfg(any(test, feature = "test-faults"))]
+    pub faults: Option<StorageFaults>,
 }
 
 impl Default for CaptureConfig {
@@ -64,6 +88,9 @@ impl CaptureConfig {
             max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
             max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            storage_stall_timeout: DEFAULT_STORAGE_STALL_TIMEOUT,
+            #[cfg(any(test, feature = "test-faults"))]
+            faults: None,
         }
     }
 
@@ -133,13 +160,74 @@ pub struct CaptureSessionInfo {
     pub bind_addr: SocketAddr,
 }
 
+/// Why a capture session is ending; recorded on every exchange it cuts off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StopCause {
+    /// The user stopped the listener while the project stays open.
+    #[default]
+    Stop,
+    /// The project was closed or switched.
+    ProjectClosed,
+    /// The workbench shut down without an orderly stop.
+    Shutdown,
+}
+
+impl StopCause {
+    /// Terminal reason stored on records this stop cut off.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Stop => "capture stopped while the exchange was streaming",
+            Self::ProjectClosed => "project closed while the exchange was streaming",
+            Self::Shutdown => "workbench shut down while the exchange was streaming",
+        }
+    }
+}
+
 /// Summary reported after a capture listener stops and flushes persistence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureStopReport {
     pub session_id: u64,
     pub bind_addr: SocketAddr,
+    pub cause: StopCause,
+    /// Whether every stream finished within the drain period.
     pub drained_cleanly: bool,
+    /// Connections still open when the drain period expired, then cancelled.
+    pub cancelled_connections: usize,
+    pub drain_timeout: Duration,
+    /// First fatal storage error, plus any failure to record the final state
+    /// of unfinished exchanges. Held in memory: it does not depend on SQLite.
     pub write_error: Option<String>,
+    /// Records still active at the end of the session that the writer
+    /// finalized as interrupted (or failed after a storage error).
+    pub finalized: RecoveryReport,
+    /// Highest number of body bytes queued for the writer at once.
+    pub peak_queued_bytes: usize,
+}
+
+impl CaptureStopReport {
+    /// Whether the session ended without a storage error or forced cancellation.
+    pub const fn is_clean(&self) -> bool {
+        self.drained_cleanly && self.write_error.is_none()
+    }
+
+    /// User-visible explanation of an unclean stop, or `None` after a clean one.
+    pub fn notice(&self) -> Option<String> {
+        if let Some(err) = &self.write_error {
+            return Some(format!(
+                "Listener stopped after a storage failure. {err} Unfinished exchanges finalized at stop: {}.",
+                self.finalized.exchanges_interrupted
+            ));
+        }
+        if !self.drained_cleanly {
+            return Some(format!(
+                "Listener stopped without a clean drain: {} connection(s) were still streaming after {} ms and were cancelled; {} unfinished exchange(s) marked interrupted.",
+                self.cancelled_connections,
+                self.drain_timeout.as_millis(),
+                self.finalized.exchanges_interrupted
+            ));
+        }
+        None
+    }
 }
 
 /// Typed errors for capture listener lifecycle and configuration.
@@ -255,11 +343,13 @@ pub(crate) struct ActiveCapture {
     session_id: u64,
     project_id: ProjectId,
     bind_addr: SocketAddr,
+    drain_timeout: Duration,
     shutdown_tx: watch::Sender<bool>,
     events: Arc<CaptureEventBus>,
+    health: Arc<SessionHealth>,
     wake_rx: Option<watch::Receiver<u64>>,
     runtime: Option<Runtime>,
-    accept_handle: Option<JoinHandle<bool>>,
+    accept_handle: Option<JoinHandle<http1::DrainOutcome>>,
     writer_thread: Option<WriterThread>,
 }
 
@@ -290,46 +380,65 @@ impl ActiveCapture {
         self.events.drain()
     }
 
+    /// Whether the session already failed (storage error or stall) and
+    /// stopped admission on its own.
+    pub(crate) fn is_failed(&self) -> bool {
+        self.health.is_failed()
+    }
+
     /// Stops admission, drains or cancels active streams within the configured
-    /// timeout, flushes all queued SQLite writes, and returns the [`Project`].
-    pub(crate) fn stop(mut self) -> (Project, CaptureStopReport) {
-        let _ = self.shutdown_tx.send(true);
-        let drained_cleanly = match (self.runtime.as_ref(), self.accept_handle.take()) {
-            (Some(rt), Some(handle)) => rt.block_on(handle).unwrap_or(false),
-            _ => true,
+    /// timeout, flushes all queued SQLite writes, finalizes every record still
+    /// active with `cause`, and returns the [`Project`].
+    pub(crate) fn stop(mut self, cause: StopCause) -> (Project, CaptureStopReport) {
+        let (exit, drain) = self.shut_down(cause);
+        let report = CaptureStopReport {
+            session_id: self.session_id,
+            bind_addr: self.bind_addr,
+            cause,
+            drained_cleanly: drain.clean,
+            cancelled_connections: drain.cancelled_connections,
+            drain_timeout: self.drain_timeout,
+            write_error: exit.write_error,
+            finalized: exit.swept,
+            peak_queued_bytes: self.health.peak_queued_bytes(),
         };
-        // Shut down the Tokio runtime so every spawned task drops its
-        // `CaptureWriter` sender before we join the blocking writer thread.
+        (exit.project, report)
+    }
+
+    fn shut_down(&mut self, cause: StopCause) -> (writer::WriterExit, http1::DrainOutcome) {
+        self.health.set_stop_cause(cause);
+        let _ = self.shutdown_tx.send(true);
+        let drain = match (self.runtime.as_ref(), self.accept_handle.take()) {
+            (Some(rt), Some(handle)) => rt.block_on(handle).unwrap_or(http1::DrainOutcome {
+                clean: false,
+                cancelled_connections: 0,
+            }),
+            _ => http1::DrainOutcome {
+                clean: true,
+                cancelled_connections: 0,
+            },
+        };
+        // Shut down the Tokio runtime so every spawned task (including any
+        // detached body pump) drops its `CaptureWriter` sender before we join
+        // the blocking writer thread, which then finalizes what is left.
         if let Some(rt) = self.runtime.take() {
+            self.health.mark_cancelled();
             rt.shutdown_timeout(Duration::from_secs(1));
         }
-        let (project, write_error) = self
+        let exit = self
             .writer_thread
             .take()
             .expect("active capture owns its writer thread")
             .join();
-        let report = CaptureStopReport {
-            session_id: self.session_id,
-            bind_addr: self.bind_addr,
-            drained_cleanly,
-            write_error,
-        };
-        (project, report)
+        (exit, drain)
     }
 }
 
 impl Drop for ActiveCapture {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        if let (Some(rt), Some(handle)) = (self.runtime.as_ref(), self.accept_handle.take()) {
-            let _ = rt.block_on(handle);
-        }
-        if let Some(rt) = self.runtime.take() {
-            rt.shutdown_timeout(Duration::from_secs(1));
-        }
-        if let Some(writer) = self.writer_thread.take() {
-            let (project, _) = writer.join();
-            let _ = project.close();
+        if self.writer_thread.is_some() {
+            let (exit, _) = self.shut_down(StopCause::Shutdown);
+            let _ = exit.project.close();
         }
     }
 }
@@ -417,25 +526,32 @@ impl CaptureStartJob {
 
         let (events, wake_rx) = CaptureEventBus::new(EVENT_BUS_CAPACITY);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (writer, writer_thread) = match WriterThread::spawn(
+        let health = SessionHealth::new(
             session_id,
-            project,
-            config.max_queued_messages,
-            config.max_queued_bytes,
+            project_id.clone(),
             Arc::clone(&events),
             shutdown_tx.clone(),
-        ) {
-            Ok(pair) => pair,
-            Err(boxed) => {
-                let (project, source) = *boxed;
-                drop(listener);
-                drop(runtime);
-                return CaptureStartOutcome {
-                    session_id,
-                    result: Err((project, CaptureError::RuntimeInit { source })),
-                };
-            }
+        );
+        let settings = WriterSettings {
+            max_queued_messages: config.max_queued_messages,
+            max_queued_bytes: config.max_queued_bytes,
+            stall_timeout: config.storage_stall_timeout,
+            #[cfg(any(test, feature = "test-faults"))]
+            faults: config.faults.clone(),
         };
+        let (writer, writer_thread) =
+            match WriterThread::spawn(project, settings, Arc::clone(&health)) {
+                Ok(pair) => pair,
+                Err(boxed) => {
+                    let (project, source) = *boxed;
+                    drop(listener);
+                    drop(runtime);
+                    return CaptureStartOutcome {
+                        session_id,
+                        result: Err((project, CaptureError::RuntimeInit { source })),
+                    };
+                }
+            };
 
         let (drain_guard, drain_rx) = mpsc::channel::<()>(1);
         let ctx = Arc::new(http1::ServerContext {
@@ -457,8 +573,10 @@ impl CaptureStartJob {
                 session_id,
                 project_id,
                 bind_addr,
+                drain_timeout: config.drain_timeout,
                 shutdown_tx,
                 events,
+                health,
                 wake_rx: Some(wake_rx),
                 runtime: Some(runtime),
                 accept_handle: Some(accept_handle),
@@ -487,7 +605,7 @@ pub struct CaptureStopJob {
 
 impl CaptureStopJob {
     pub fn run(self) -> CaptureStopOutcome {
-        let (project, report) = self.capture.stop();
+        let (project, report) = self.capture.stop(StopCause::Stop);
         CaptureStopOutcome { project, report }
     }
 }

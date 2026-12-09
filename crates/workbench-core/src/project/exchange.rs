@@ -1037,6 +1037,44 @@ pub(crate) fn recover_orphaned_records(
     conn: &mut Connection,
     path: &Path,
 ) -> Result<RecoveryReport, ProjectError> {
+    finalize_active_records(
+        conn,
+        path,
+        &ActiveRecordsFinish {
+            outcome: TerminalOutcome::Interrupted,
+            error_category: ErrorCategory::CrashRecovery,
+            reason: RECOVERY_INTERRUPTED_REASON.to_string(),
+            ended_at_ms: None,
+        },
+    )
+}
+
+/// Terminal state applied to every record still active when a capture session
+/// ends (Stop, project close, app shutdown or storage failure).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveRecordsFinish {
+    /// `Interrupted` or `Failed`; `Complete` is never a truthful sweep result.
+    pub outcome: TerminalOutcome,
+    pub error_category: ErrorCategory,
+    pub reason: String,
+    /// End time stamped on swept exchanges and connections that lack one.
+    pub ended_at_ms: Option<i64>,
+}
+
+/// Finalizes every active connection, exchange, message revision and body in
+/// one transaction. Already-terminal records keep their own terminal cause,
+/// and committed body bytes and lengths are never touched. Performs no writes
+/// when nothing is active.
+pub(crate) fn finalize_active_records(
+    conn: &mut Connection,
+    path: &Path,
+    finish: &ActiveRecordsFinish,
+) -> Result<RecoveryReport, ProjectError> {
+    if finish.outcome == TerminalOutcome::Complete {
+        return Err(ProjectError::InvalidArgument {
+            reason: "active records cannot be swept as complete",
+        });
+    }
     let sql = |err| ProjectError::sqlite(path, err);
     let (has_conn, has_ex, has_rev, has_body): (bool, bool, bool, bool) = conn
         .query_row(
@@ -1053,50 +1091,61 @@ pub(crate) fn recover_orphaned_records(
         return Ok(RecoveryReport::default());
     }
 
+    let category = finish.error_category.as_str();
+    let reason = finish.reason.as_str();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
     let bodies_interrupted = tx
         .execute(
             "UPDATE bodies
-             SET completeness = 'interrupted',
-                 terminal_reason = COALESCE(terminal_reason, ?1)
+             SET completeness = ?1,
+                 terminal_reason = COALESCE(terminal_reason, ?2)
              WHERE completeness = 'in_progress'",
-            [RECOVERY_INTERRUPTED_REASON],
+            params![finish.outcome.body_completeness().as_str(), reason],
         )
         .map_err(sql)?;
     let revisions_interrupted = tx
         .execute(
             "UPDATE message_revisions
-             SET state = 'interrupted',
-                 error_category = COALESCE(error_category, ?1),
-                 terminal_reason = COALESCE(terminal_reason, ?2)
+             SET state = ?1,
+                 error_category = COALESCE(error_category, ?2),
+                 terminal_reason = COALESCE(terminal_reason, ?3)
              WHERE state IN ('headers_received', 'streaming')",
-            [
-                ErrorCategory::CrashRecovery.as_str(),
-                RECOVERY_INTERRUPTED_REASON,
-            ],
+            params![finish.outcome.message_state().as_str(), category, reason],
         )
         .map_err(sql)?;
     let exchanges_interrupted = tx
         .execute(
             "UPDATE exchanges
-             SET state = 'interrupted',
-                 error_category = COALESCE(error_category, ?1),
-                 terminal_reason = COALESCE(terminal_reason, ?2)
+             SET state = ?1,
+                 error_category = COALESCE(error_category, ?2),
+                 terminal_reason = COALESCE(terminal_reason, ?3),
+                 ended_at_ms = COALESCE(ended_at_ms, ?4),
+                 duration_ms = COALESCE(duration_ms, CASE
+                     WHEN ?4 IS NULL THEN NULL
+                     ELSE MAX(0, ?4 - started_at_ms)
+                 END)
              WHERE state = 'active'",
-            [
-                ErrorCategory::CrashRecovery.as_str(),
-                RECOVERY_INTERRUPTED_REASON,
+            params![
+                finish.outcome.exchange_state().as_str(),
+                category,
+                reason,
+                finish.ended_at_ms,
             ],
         )
         .map_err(sql)?;
+    let connection_state = match finish.outcome {
+        TerminalOutcome::Failed => ConnectionState::Failed,
+        _ => ConnectionState::Interrupted,
+    };
     let connections_interrupted = tx
         .execute(
             "UPDATE connections
-             SET state = 'interrupted'
+             SET state = ?1,
+                 ended_at_ms = COALESCE(ended_at_ms, ?2)
              WHERE state = 'active'",
-            [],
+            params![connection_state.as_str(), finish.ended_at_ms],
         )
         .map_err(sql)?;
     tx.commit().map_err(sql)?;
