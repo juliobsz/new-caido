@@ -12,3 +12,10 @@ path = "src/main.rs"
 [dependencies]
 gpui-kit.workspace = true
 workbench-core.workspace = true
+
+# Headless GPUI windows for the desktop view tests: real key bindings, clicks
+# and accessibility snapshots. Production builds keep the workspace features.
+# rusqlite damages and repairs a synthetic project to fail a history page.
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }

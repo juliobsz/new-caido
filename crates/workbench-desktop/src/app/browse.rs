@@ -143,16 +143,115 @@ impl WorkbenchView {
         }
     }
 
-    /// Reads failed history pages again, for the rows the table shows.
-    pub(super) fn retry_history_pages(&mut self, cx: &mut Context<Self>) {
-        let Some(browse) = self.browse.as_mut() else {
-            return;
+    /// Why the history cannot show every row, if a read failed: the history
+    /// readers could not be opened, or a page read failed. Stays until
+    /// [`retry_history`](Self::retry_history); repainting reads nothing.
+    pub(super) fn history_failure(&self) -> Option<String> {
+        let Some(browse) = self.browse.as_ref() else {
+            return self.browse_error.clone();
         };
-        if browse.session.retry_failed_pages() {
-            let rows = browse.session.viewport();
-            self.show_history_rows(rows, cx);
-            cx.notify();
+        let session = &browse.session;
+        let error = session.page_error()?;
+        Some(if session.row_count() == 0 {
+            format!("Could not read the first history page: {error}")
+        } else if session.append_error().is_some() {
+            format!(
+                "Could not read history after row {}: {error}",
+                session.row_count()
+            )
+        } else {
+            format!("Could not read some history rows again: {error}")
+        })
+    }
+
+    /// Reads the failed history again: the first page, the next page or the
+    /// evicted pages under the table, or reopens the history readers. Runs
+    /// from F5 and the Retry button. A focused Retry button goes away while
+    /// the read runs, so focus moves to the history first.
+    pub(super) fn retry_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.retry_focus.is_focused(window) {
+            window.focus(&self.history_focus, cx);
         }
+        let retried = match self.browse.as_mut() {
+            None if self.browse_error.is_some() && self.core.project_info().is_some() => {
+                self.start_browse(cx);
+                true
+            }
+            None => false,
+            Some(browse) => {
+                let any = browse.session.retry_failed_pages();
+                if any {
+                    let rows = browse.session.viewport();
+                    self.show_history_rows(rows, cx);
+                }
+                any
+            }
+        };
+        self.report(
+            if retried {
+                "Reading the failed history again…"
+            } else {
+                "No failed history read to retry."
+            }
+            .to_string(),
+            cx,
+        );
+    }
+
+    /// Failure banner above the history with a Retry button, while
+    /// [`history_failure`](Self::history_failure) holds.
+    pub(super) fn render_history_failure(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let message = self.history_failure()?;
+        let focused = self.retry_focus.is_focused(window);
+        Some(
+            div()
+                .id("history-failure")
+                .test_support()
+                .role(Role::Alert)
+                .aria_label(message.clone())
+                .flex()
+                .items_center()
+                .gap_3()
+                .mx_3()
+                .my_1()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(0x3b2030))
+                .text_color(rgb(0xf38ba8))
+                .child(div().flex_1().min_w_0().child(message))
+                .child(
+                    div()
+                        .id("history-retry")
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label("Retry reading history (F5)")
+                        .key_context("RetryButton")
+                        .track_focus(&self.retry_focus)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.retry_history(window, cx);
+                        }))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px_2()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(if focused {
+                            rgb(0xf5c2e7)
+                        } else {
+                            rgb(0xf38ba8)
+                        })
+                        .when(focused, |d| d.bg(rgb(0x45475a)))
+                        .hover(|d| d.bg(rgb(0x45475a)))
+                        .text_color(rgb(0xcdd6f4))
+                        .child("Retry (F5)"),
+                )
+                .into_any_element(),
+        )
     }
 
     fn spawn_page(&mut self, request: PageRequest, cx: &mut Context<Self>) {
@@ -438,7 +537,8 @@ impl WorkbenchView {
         let session = &browse.session;
         if session.row_count() == 0 {
             let message = match (session.page_error(), session.exhausted()) {
-                (Some(err), _) => format!("Could not read history: {err}"),
+                // The failure and its Retry button are in the banner above.
+                (Some(_), _) => "No history rows were read.".to_string(),
                 (None, true) => "No capture yet.".to_string(),
                 (None, false) => "Reading history…".to_string(),
             };
@@ -450,7 +550,14 @@ impl WorkbenchView {
             "history-rows",
             count,
             cx.processor(|this, range: Range<usize>, _window, cx| {
-                this.show_history_rows(range.clone(), cx);
+                // The list also renders row 0 alone to measure the row
+                // height. Away from the top that is not the visible range:
+                // reading for it would re-read an evicted page zero, which the
+                // next page read evicts again, on every frame.
+                let measuring = range == (0..1) && top_row(&this.list_scroll) > 0;
+                if !measuring {
+                    this.show_history_rows(range.clone(), cx);
+                }
                 range
                     .map(|row| this.render_history_row(row, cx))
                     .collect::<Vec<_>>()
@@ -461,13 +568,14 @@ impl WorkbenchView {
         .into_any_element()
     }
 
-    fn render_history_row(&self, row: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_history_row(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(browse) = self.browse.as_ref() else {
-            return div().id(("history-row", row));
+            return div().id(("history-row", row)).into_any_element();
         };
         let session = &browse.session;
         let base = div()
             .id(("history-row", row))
+            .test_support()
             .w_full()
             .overflow_hidden()
             .h(px(22.))
@@ -477,40 +585,44 @@ impl WorkbenchView {
             .gap_2()
             .font_family(MONO)
             .text_xs();
-        let failure = if row >= session.row_count() {
-            match session.append_error() {
-                Some(err) => Some(format!("Could not read more history: {err}")),
-                None => {
-                    let text = "Reading more history…".to_string();
-                    return base
-                        .role(Role::Status)
-                        .aria_label(text.clone())
-                        .text_color(rgb(0x9399b2))
-                        .child(text);
-                }
-            }
-        } else {
-            session
-                .row_error(row)
-                .map(|err| format!("Could not read row {}: {err}", row + 1))
-        };
-        if let Some(text) = failure {
-            // Stays until retried; repainting does not read the page again.
-            let text = format!("{text} (click to retry)");
+        // A failure stays until retried with F5 or the banner's Retry
+        // button; repainting does not read the page again. These rows only
+        // report it: they are not controls.
+        if row >= session.row_count() {
+            let failed = session.append_error();
+            let text = match failed {
+                Some(err) => format!("Could not read more history: {err}. Retry with F5."),
+                None => "Reading more history…".to_string(),
+            };
+            return base
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .text_color(if failed.is_some() {
+                    rgb(0xf38ba8)
+                } else {
+                    rgb(0x9399b2)
+                })
+                .child(text)
+                .into_any_element();
+        }
+        if let Some(err) = session.row_error(row) {
+            let text = format!("Row {} not read: {err}. Retry with F5.", row + 1);
             return base
                 .role(Role::ListBoxOption)
                 .aria_label(text.clone())
-                .cursor_pointer()
+                .aria_position_in_set(row + 1)
+                .aria_size_of_set(session.row_count())
                 .text_color(rgb(0xf38ba8))
-                .on_click(cx.listener(|this, _, _window, cx| this.retry_history_pages(cx)))
-                .child(text);
+                .child(text)
+                .into_any_element();
         }
         let Some(summary) = session.row(row) else {
             return base
                 .role(Role::ListBoxOption)
                 .aria_label(format!("Row {} loading", row + 1))
                 .text_color(rgb(0x6c7086))
-                .child("…");
+                .child("…")
+                .into_any_element();
         };
         let selected = session.selected() == Some(summary.id);
         let status = summary
@@ -575,6 +687,7 @@ impl WorkbenchView {
                     .text_color(state_color(summary.state))
                     .child(state),
             )
+            .into_any_element()
     }
 
     /// Request/response inspector.

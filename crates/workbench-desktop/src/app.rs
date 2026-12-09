@@ -2,6 +2,8 @@
 //! paged history table and request/response inspector.
 
 mod browse;
+#[cfg(test)]
+mod tests;
 
 use crate::StartupProject;
 use browse::{BodyView, Browse};
@@ -41,6 +43,7 @@ actions!(
         NextWindow,
         PrevWindow,
         CopyBytes,
+        RetryHistory,
     ]
 );
 
@@ -79,6 +82,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-pagedown", NextWindow, None),
         KeyBinding::new("ctrl-pageup", PrevWindow, None),
         KeyBinding::new("ctrl-c", CopyBytes, Some("Detail")),
+        // Reads failed history pages again, from anywhere in the window; the
+        // focused Retry button also takes Enter and Space.
+        KeyBinding::new("f5", RetryHistory, None),
+        KeyBinding::new("enter", RetryHistory, Some("RetryButton")),
+        KeyBinding::new("space", RetryHistory, Some("RetryButton")),
     ]);
 }
 
@@ -86,6 +94,9 @@ pub struct WorkbenchView {
     core: WorkbenchCore,
     snapshot: WorkbenchSnapshot,
     filter_focus: FocusHandle,
+    /// Retry button of the history failure banner, between the filter and
+    /// the history in the Tab order while a page read has failed.
+    retry_focus: FocusHandle,
     history_focus: FocusHandle,
     detail_focus: FocusHandle,
     /// History and detail of the open project.
@@ -124,14 +135,16 @@ impl WorkbenchView {
         let core = WorkbenchCore::new();
         let snapshot = core.snapshot();
         let filter_focus = cx.focus_handle().tab_index(0).tab_stop(true);
-        let history_focus = cx.focus_handle().tab_index(1).tab_stop(true);
-        let detail_focus = cx.focus_handle().tab_index(2).tab_stop(true);
+        let retry_focus = cx.focus_handle().tab_index(1).tab_stop(true);
+        let history_focus = cx.focus_handle().tab_index(2).tab_stop(true);
+        let detail_focus = cx.focus_handle().tab_index(3).tab_stop(true);
         window.focus(&history_focus, cx);
 
         let mut this = Self {
             core,
             snapshot,
             filter_focus,
+            retry_focus,
             history_focus,
             detail_focus,
             browse: None,
@@ -378,10 +391,16 @@ impl Render for WorkbenchView {
             self.snapshot.filter_query.clone()
         };
 
+        let retry_hint = if self.history_failure().is_some() {
+            " · F5 retry history"
+        } else {
+            ""
+        };
         let status_text = format!(
-            "{} · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle · Up/Down select",
+            "{}{retry_hint} · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle · Up/Down select",
             self.snapshot.status_line
         );
+        let history_failure = self.render_history_failure(window, cx);
         let project_open = matches!(self.snapshot.project, ProjectState::Open(_));
         let project_label = self.snapshot.project.label();
         let history = self.render_history(cx);
@@ -409,6 +428,7 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &ToggleDirection, _w, cx| this.toggle_direction(cx)))
             .on_action(cx.listener(|this, _: &NextWindow, _w, cx| this.step_window(1, cx)))
             .on_action(cx.listener(|this, _: &PrevWindow, _w, cx| this.step_window(-1, cx)))
+            .on_action(cx.listener(|this, _: &RetryHistory, w, cx| this.retry_history(w, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -536,6 +556,9 @@ impl Render for WorkbenchView {
                         .child(note),
                 )
             })
+            // Outside the history listbox, so its Retry button is not read
+            // as part of the list.
+            .children(history_failure)
             .child(
                 div()
                     .flex()
@@ -544,6 +567,7 @@ impl Render for WorkbenchView {
                     .child(
                         div()
                             .id("history")
+                            .test_support()
                             .role(Role::ListBox)
                             .aria_label("Exchange history")
                             .key_context("History")
