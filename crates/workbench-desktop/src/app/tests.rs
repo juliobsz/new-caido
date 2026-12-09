@@ -7,8 +7,8 @@ use super::{WorkbenchView, bind_keys};
 use crate::StartupProject;
 use gpui_kit::test::{TestAppContextExt, TestQueryExt, TestWindowExt};
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Bounds, Entity, Point, Role, ScrollStrategy, TestAppContext,
-    WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext, Bounds, ClipboardItem, Entity, Point, Role, ScrollStrategy,
+    TestAppContext, WindowBounds, WindowOptions, px, size,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -202,6 +202,89 @@ fn press(handle: AnyWindowHandle, cx: &mut TestAppContext, key: &str) {
     cx.update_window(handle, |_, window, cx| window.press(key, cx))
         .unwrap();
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn history_filter_keeps_last_valid_rows_and_restores_selection(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("history-filter", 20);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 20)
+    })
+    .await;
+
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    let (selected, other_method, matching_rows) = view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        let first = session.row(0).unwrap();
+        let rows = (0..20).map(|index| session.row(index).unwrap());
+        let other_method = rows
+            .clone()
+            .find(|row| row.method != first.method)
+            .unwrap()
+            .method
+            .clone();
+        let count = rows.filter(|row| row.method == other_method).count();
+        (first.id, other_method, count)
+    });
+
+    press(handle, cx, "ctrl-l");
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(format!(
+            "method = {other_method}"
+        )));
+    });
+    press(handle, cx, "ctrl-v");
+    cx.wait_for(handle, WAIT, |window, cx| {
+        let view = view.read(cx);
+        view.browse.as_ref().unwrap().session.row_count() == matching_rows
+            && window
+                .try_find_by_label("The selected exchange is hidden by the history filter.")
+                .is_some()
+    })
+    .await;
+    let filtered_session = view.read_with(cx, |this, _| {
+        let browse = this.browse.as_ref().unwrap();
+        assert_eq!(browse.selection, Some(selected));
+        assert_eq!(browse.session.selected(), None);
+        browse.session.session()
+    });
+
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(" and status =".into()));
+    });
+    press(handle, cx, "ctrl-v");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find("filter-error").is_some()
+    })
+    .await;
+    view.read_with(cx, |this, _| {
+        let column = format!("method = {other_method} and status =").len() + 1;
+        assert!(
+            this.filter_error
+                .as_ref()
+                .unwrap()
+                .starts_with(&format!("Filter error at column {column}."))
+        );
+        let browse = this.browse.as_ref().unwrap();
+        assert_eq!(browse.session.session(), filtered_session);
+        assert_eq!(browse.session.row_count(), matching_rows);
+        assert_eq!(browse.selection, Some(selected));
+    });
+
+    press(handle, cx, "escape");
+    cx.wait_for(handle, WAIT, |window, cx| {
+        let browse = view.read(cx).browse.as_ref().unwrap();
+        browse.session.row_count() == 20
+            && browse.session.selected() == Some(selected)
+            && browse.session.selected_row() == Some(0)
+            && window.try_find("filter-error").is_none()
+    })
+    .await;
 }
 
 /// Page zero fails: no row is shown, only the banner. Repainting reads
