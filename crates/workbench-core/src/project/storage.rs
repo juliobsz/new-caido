@@ -266,6 +266,8 @@ impl WriterLock {
             Ok(false) => return Err(busy()),
             Err(err) => return Err(ProjectError::io(display, "lock", err)),
         }
+        // `LockKey` is `Copy` on Unix but an owned `PathBuf` on Windows.
+        #[cfg_attr(unix, allow(clippy::clone_on_copy))]
         held.push(key.clone());
         Ok(Self {
             file: Some(file),
