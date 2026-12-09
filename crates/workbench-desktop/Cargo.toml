@@ -18,4 +18,5 @@ workbench-core.workspace = true
 # rusqlite damages and repairs a synthetic project to fail a history page.
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+workbench-core = { workspace = true, features = ["test-faults"] }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }

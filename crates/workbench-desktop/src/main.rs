@@ -23,7 +23,7 @@ pub enum StartupProject {
 enum LaunchAction {
     Run {
         smoke_launch: bool,
-        smoke_capture: bool,
+        smoke_capture: crate::app::CaptureSmoke,
         smoke_row: usize,
         project: Option<StartupProject>,
     },
@@ -36,7 +36,7 @@ where
     S: Into<OsString>,
 {
     let mut smoke_launch = false;
-    let mut smoke_capture = false;
+    let mut smoke_capture = crate::app::CaptureSmoke::Off;
     let mut smoke_row = 0;
     let mut project = None;
     let mut args = args.into_iter().map(Into::into);
@@ -46,7 +46,11 @@ where
             "--smoke-launch" => smoke_launch = true,
             "--smoke-capture" => {
                 smoke_launch = true;
-                smoke_capture = true;
+                smoke_capture = crate::app::CaptureSmoke::Exchange;
+            }
+            "--smoke-interrupt" => {
+                smoke_launch = true;
+                smoke_capture = crate::app::CaptureSmoke::Interrupt;
             }
             "--help" | "-h" => return Ok(LaunchAction::Help),
             "--smoke-row" => {
@@ -81,7 +85,7 @@ where
 }
 
 fn usage() -> &'static str {
-    "Usage: workbench-desktop [--create <path> | --open <path>] [--smoke-launch [--smoke-row <n>] [--smoke-capture]] [--help]\n\n\
+    "Usage: workbench-desktop [--create <path> | --open <path>] [--smoke-launch [--smoke-row <n>] [--smoke-capture | --smoke-interrupt]] [--help]\n\n\
      Options:\n  \
      --create <path>  Create a new project at <path> and open it.\n  \
      --open <path>    Open the existing project at <path>.\n  \
@@ -90,6 +94,9 @@ fn usage() -> &'static str {
      the whole history, selects a row, reads its detail and logs read counts.\n  \
      --smoke-capture  With --create or --open, start an explicit loopback HTTP/1.1 listener,\n                   \
      capture one local origin/client exchange live, verify Stop releases the port, and quit.\n  \
+     --smoke-interrupt With --create or --open, Stop the listener while a local exchange is\n                   \
+     streaming; verify the row turns interrupted, the unclean drain is shown and the port\n                   \
+     is released, and quit.\n  \
      --smoke-row <n>  History row (0 = newest) the smoke launch selects.\n  \
      -h, --help       Print this help message."
 }
@@ -159,7 +166,7 @@ mod tests {
             parse_args(Vec::<&str>::new()),
             Ok(LaunchAction::Run {
                 smoke_launch: false,
-                smoke_capture: false,
+                smoke_capture: crate::app::CaptureSmoke::Off,
                 smoke_row: 0,
                 project: None,
             })
@@ -172,7 +179,7 @@ mod tests {
             parse_args(["--smoke-launch"]),
             Ok(LaunchAction::Run {
                 smoke_launch: true,
-                smoke_capture: false,
+                smoke_capture: crate::app::CaptureSmoke::Off,
                 smoke_row: 0,
                 project: None,
             })
@@ -181,7 +188,7 @@ mod tests {
             parse_args(["--smoke-capture"]),
             Ok(LaunchAction::Run {
                 smoke_launch: true,
-                smoke_capture: true,
+                smoke_capture: crate::app::CaptureSmoke::Exchange,
                 smoke_row: 0,
                 project: None,
             })
@@ -196,7 +203,7 @@ mod tests {
             parse_args(["--create", "a.wbproj", "--smoke-launch"]),
             Ok(LaunchAction::Run {
                 smoke_launch: true,
-                smoke_capture: false,
+                smoke_capture: crate::app::CaptureSmoke::Off,
                 smoke_row: 0,
                 project: Some(StartupProject::Create(PathBuf::from("a.wbproj"))),
             })
@@ -205,7 +212,7 @@ mod tests {
             parse_args(["--open", "b.wbproj"]),
             Ok(LaunchAction::Run {
                 smoke_launch: false,
-                smoke_capture: false,
+                smoke_capture: crate::app::CaptureSmoke::Off,
                 smoke_row: 0,
                 project: Some(StartupProject::Open(PathBuf::from("b.wbproj"))),
             })
@@ -214,7 +221,7 @@ mod tests {
             parse_args(["--open", "c.wbproj", "--smoke-launch", "--smoke-row", "7"]),
             Ok(LaunchAction::Run {
                 smoke_launch: true,
-                smoke_capture: false,
+                smoke_capture: crate::app::CaptureSmoke::Off,
                 smoke_row: 7,
                 project: Some(StartupProject::Open(PathBuf::from("c.wbproj"))),
             })

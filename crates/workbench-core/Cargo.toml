@@ -5,6 +5,11 @@ edition.workspace = true
 publish.workspace = true
 description = "Headless core library for the HTTP inspection workbench."
 
+[features]
+# Deterministic storage fault injection for capture tests (`capture::faults`).
+# The desktop crate enables it for its own tests only; never for releases.
+test-faults = []
+
 [dependencies]
 # Bundled SQLite keeps the project format engine identical on every platform
 # (ADR 0002). Default features are off: no statement cache or wasm backend.

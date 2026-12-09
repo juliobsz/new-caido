@@ -128,7 +128,7 @@ fn open(cx: &mut TestAppContext, project: &Path) -> (AnyWindowHandle, Entity<Wor
                 cx.new(|cx| {
                     WorkbenchView::new(
                         false,
-                        false,
+                        super::CaptureSmoke::Off,
                         0,
                         Some(StartupProject::Open(project)),
                         window,
@@ -866,4 +866,231 @@ async fn desktop_bind_error_shows_actionable_alert_and_stays_visible(cx: &mut Te
     .unwrap();
 
     drop(occupied);
+}
+
+// --- M2.2 interruption: visible terminal states in the desktop ---------------
+
+/// Origin that sends a head and `sent` pattern bytes of a `declared`-byte
+/// body, then holds the connection until `release` fires or a timeout.
+fn m22_stalled_origin(
+    declared: usize,
+    sent: usize,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let handle = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if s.read(&mut byte).unwrap() == 0 {
+                return;
+            }
+            head.push(byte[0]);
+        }
+        let _ = write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+        );
+        let body: Vec<u8> = (0..sent).map(|i| (i % 251) as u8).collect();
+        let _ = s.write_all(&body);
+        let _ = s.flush();
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+    });
+    (addr, handle, release_tx)
+}
+
+/// Sends a GET through the listener and reads `want` body bytes, keeping the
+/// connection open.
+fn m22_client(
+    listener: std::net::SocketAddr,
+    origin: std::net::SocketAddr,
+    want: usize,
+) -> std::net::TcpStream {
+    use std::io::{Read, Write};
+    let mut c = std::net::TcpStream::connect(listener).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        c,
+        "GET http://{origin}/m2.2 HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_ne!(c.read(&mut byte).unwrap(), 0, "eof in response head");
+        head.push(byte[0]);
+    }
+    let mut body = vec![0u8; want];
+    c.read_exact(&mut body).unwrap();
+    c
+}
+
+async fn m22_start(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<WorkbenchView>,
+    config: workbench_core::CaptureConfig,
+) -> std::net::SocketAddr {
+    view.update(cx, |this, cx| this.start_capture_with(config, cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_listening()
+    })
+    .await;
+    view.read_with(cx, |this, _| {
+        this.core.listener_state().bind_addr().unwrap()
+    })
+}
+
+fn m22_alert(handle: AnyWindowHandle, cx: &mut TestAppContext) -> (String, String) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let alert = window.find("listener-error");
+        assert_eq!(alert.role(), Some(Role::Alert));
+        let status = window.find("listener-status");
+        (
+            alert.label().unwrap_or_default().to_string(),
+            status.label().unwrap_or_default().to_string(),
+        )
+    })
+    .unwrap()
+}
+
+/// M2.1 follow-up: Stop during a stream showed no sign of the unclean drain.
+/// The alert now explains the cancellation, and the live history row turns
+/// Interrupted without reopening the project.
+#[gpui_kit::test]
+async fn desktop_stop_mid_stream_shows_unclean_drain_and_interrupted_row(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("m22-drain", 1);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.complete())
+    })
+    .await;
+
+    let mut config = workbench_core::CaptureConfig::loopback(0);
+    config.drain_timeout = Duration::from_millis(200);
+    let listener = m22_start(cx, handle, &view, config).await;
+    let (origin, origin_thread, release) = m22_stalled_origin(1 << 20, 4096);
+    let client = m22_client(listener, origin, 4096);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            b.session
+                .row(0)
+                .is_some_and(|r| r.path == "/m2.2" && r.state.is_active())
+        })
+    })
+    .await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("listener-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            b.session.row(0).is_some_and(|r| {
+                r.path == "/m2.2" && r.state == workbench_core::ExchangeState::Interrupted
+            })
+        })
+    })
+    .await;
+    view.read_with(cx, |this, _| {
+        let row = this.browse.as_ref().unwrap().session.row(0).unwrap();
+        assert_eq!(
+            row.error_category,
+            Some(workbench_core::ErrorCategory::Shutdown)
+        );
+        assert!(this.core.project_info().is_some());
+    });
+    let (alert, status) = m22_alert(handle, cx);
+    assert!(alert.contains("without a clean drain"), "{alert}");
+    assert!(
+        alert.contains("1 unfinished exchange(s) marked interrupted"),
+        "{alert}"
+    );
+    assert_eq!(status, "Listener stopped");
+    let rebound = super::capture::check_test_rebind(listener);
+    assert!(rebound.is_ok(), "{rebound:?}");
+
+    let _ = release.send(());
+    origin_thread.join().unwrap();
+    drop(client);
+}
+
+/// M2.1 follow-up: a storage failure left the listener labelled Listening.
+/// With every later write failing (the database cannot even record the
+/// failure), the desktop finishes the failed session on its own, stops
+/// showing Listening, and keeps the in-memory failure visible.
+#[gpui_kit::test]
+async fn desktop_storage_failure_stops_listener_and_stays_visible(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("m22-storage", 1);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.complete())
+    })
+    .await;
+
+    let faults = workbench_core::StorageFaults::new();
+    faults.fail_all_writes_after_bytes(8 * 1024);
+    let mut config = workbench_core::CaptureConfig::loopback(0);
+    config.faults = Some(faults.clone());
+    let listener = m22_start(cx, handle, &view, config).await;
+    let (origin, origin_thread, release) = m22_stalled_origin(1 << 20, 64 * 1024);
+    let client = m22_client(listener, origin, 16 * 1024);
+
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        this.core.listener_state().is_stopped() && this.core.listener_error().is_some()
+    })
+    .await;
+    assert!(faults.commands_failed() > 0);
+    let (alert, status) = m22_alert(handle, cx);
+    assert!(alert.contains("storage failure"), "{alert}");
+    assert!(alert.contains("Capture persistence error"), "{alert}");
+    assert!(
+        alert.contains("Could not record the final state"),
+        "{alert}"
+    );
+    assert_eq!(status, "Listener stopped");
+    view.read_with(cx, |this, _| assert!(this.core.project_info().is_some()));
+    let rebound = super::capture::check_test_rebind(listener);
+    assert!(rebound.is_ok(), "{rebound:?}");
+
+    let _ = release.send(());
+    origin_thread.join().unwrap();
+    drop(client);
+
+    // The next open honestly marks the unrecordable exchange interrupted.
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_none() && !view.read(cx).core.project_busy()
+    })
+    .await;
+    let mut reopened = workbench_core::WorkbenchCore::new();
+    reopened.open_project(&fixture.path).unwrap();
+    assert_eq!(
+        reopened
+            .last_recovery_report()
+            .unwrap()
+            .exchanges_interrupted,
+        1
+    );
 }

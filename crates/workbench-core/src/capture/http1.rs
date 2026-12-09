@@ -11,6 +11,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,6 +57,10 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
 struct CaptureBody {
     rx: Option<mpsc::Receiver<Result<Frame<Bytes>, io::Error>>>,
     remaining_exact: Option<u64>,
+    /// Set once hyper has taken every byte of a fixed-length body. Hyper drops
+    /// such a body as soon as its length is satisfied, so the producer must not
+    /// read that drop as the peer going away.
+    delivered: Option<Arc<AtomicBool>>,
 }
 
 impl CaptureBody {
@@ -63,6 +68,7 @@ impl CaptureBody {
         Self {
             rx: None,
             remaining_exact: Some(0),
+            delivered: None,
         }
     }
 
@@ -74,6 +80,7 @@ impl CaptureBody {
         Self {
             rx: Some(rx),
             remaining_exact: Some(len),
+            delivered: None,
         }
     }
 
@@ -84,6 +91,25 @@ impl CaptureBody {
         Self {
             rx: Some(rx),
             remaining_exact: exact_len,
+            delivered: None,
+        }
+    }
+
+    /// Like [`Self::streaming`], and `delivered` reports when a fixed-length
+    /// body has been fully taken. A zero-length body is delivered up front
+    /// because hyper never polls it.
+    fn streaming_tracked(
+        rx: mpsc::Receiver<Result<Frame<Bytes>, io::Error>>,
+        exact_len: Option<u64>,
+        delivered: Arc<AtomicBool>,
+    ) -> Self {
+        if exact_len == Some(0) {
+            delivered.store(true, Ordering::Release);
+        }
+        Self {
+            rx: Some(rx),
+            remaining_exact: exact_len,
+            delivered: Some(delivered),
         }
     }
 }
@@ -104,6 +130,11 @@ impl Body for CaptureBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if let (Some(rem), Some(data)) = (self.remaining_exact.as_mut(), frame.data_ref()) {
                     *rem = rem.saturating_sub(data.len() as u64);
+                    if *rem == 0
+                        && let Some(delivered) = &self.delivered
+                    {
+                        delivered.store(true, Ordering::Release);
+                    }
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -135,6 +166,15 @@ impl Body for CaptureBody {
     }
 }
 
+/// How the accept loop's drain ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DrainOutcome {
+    /// Every stream finished within the drain period.
+    pub(crate) clean: bool,
+    /// Connections still open when the drain ended, then cancelled.
+    pub(crate) cancelled_connections: usize,
+}
+
 pub(crate) struct ServerContext {
     pub(crate) listener_addr: SocketAddr,
     pub(crate) writer: CaptureWriter,
@@ -143,14 +183,16 @@ pub(crate) struct ServerContext {
 }
 
 /// Runs the TCP accept loop until `shutdown_rx` signals `true`. Drops the
-/// `TcpListener` immediately on exit so the port stops admitting connections
-/// and is released once active streams drain or are cancelled.
+/// `TcpListener` immediately on exit so the port stops admitting connections.
+/// On an orderly stop, active streams get `drain_timeout` to finish; after a
+/// storage failure they are cancelled at once because nothing more of them
+/// can be stored. Cancelled records are finalized by the writer's sweep.
 pub(crate) async fn run_accept_loop(
     listener: TcpListener,
     ctx: Arc<ServerContext>,
     drain_timeout: Duration,
     mut drain_rx: mpsc::Receiver<()>,
-) -> bool {
+) -> DrainOutcome {
     let mut shutdown_rx = ctx.shutdown_rx.clone();
     let mut conn_tasks = JoinSet::new();
 
@@ -195,23 +237,37 @@ pub(crate) async fn run_accept_loop(
 
     // Stop accepting immediately and release the listening socket before draining.
     drop(listener);
+    let health = Arc::clone(ctx.writer.health());
     // Drop our own copy of ServerContext (and its drain_guard) so drain_rx ends
     // as soon as every spawned connection and body pump finishes.
     drop(ctx);
 
-    let drained = tokio::time::timeout(drain_timeout, async {
+    let wait = if health.is_failed() {
+        Duration::ZERO
+    } else {
+        drain_timeout
+    };
+    let drained = tokio::time::timeout(wait, async {
         while conn_tasks.join_next().await.is_some() {}
         while drain_rx.recv().await.is_some() {}
     })
     .await
     .is_ok();
 
+    let mut cancelled_connections = 0;
     if !drained {
+        // Mark cancellation before aborting so a pump that sees its client
+        // body drop does not record the stop as a client cancellation.
+        health.mark_cancelled();
+        cancelled_connections = conn_tasks.len();
         conn_tasks.abort_all();
         while conn_tasks.join_next().await.is_some() {}
     }
 
-    drained
+    DrainOutcome {
+        clean: drained && !health.is_failed(),
+        cancelled_connections,
+    }
 }
 
 async fn handle_client_connection(
@@ -581,12 +637,20 @@ async fn handle_request(
         Err(err) => {
             let req_outcome =
                 finish_req_pump(req_pump_handle, &ctx.writer, started.request_revision_id).await;
+            if matches!(req_outcome, PumpResult::Cancelled) || ctx.writer.health().is_cancelled() {
+                return plain_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Capture listener stopped before the upstream responded.\n",
+                );
+            }
             let (outcome, category) = match req_outcome {
                 PumpResult::ClientCancelled => {
                     (TerminalOutcome::Interrupted, ErrorCategory::ClientCancelled)
                 }
                 PumpResult::StorageFailed => (TerminalOutcome::Failed, ErrorCategory::StorageError),
-                _ => (TerminalOutcome::Failed, ErrorCategory::UpstreamDisconnected),
+                PumpResult::Complete | PumpResult::UpstreamError(_) | PumpResult::Cancelled => {
+                    (TerminalOutcome::Failed, ErrorCategory::UpstreamDisconnected)
+                }
             };
             let _ = ctx
                 .writer
@@ -670,6 +734,8 @@ async fn handle_request(
         let exchange_id = started.exchange_id;
         let req_rev_id = started.request_revision_id;
         let _drain_guard = ctx.drain_guard.clone();
+        let delivered = Arc::new(AtomicBool::new(false));
+        let pump_delivered = Arc::clone(&delivered);
         tokio::spawn(async move {
             let _guard = _drain_guard;
             pump_response_body(
@@ -682,16 +748,23 @@ async fn handle_request(
                 started_instant,
                 pump_ctx,
                 tx,
+                pump_delivered,
             )
             .await;
         });
-        CaptureBody::streaming(rx, resp_content_length)
+        CaptureBody::streaming_tracked(rx, resp_content_length, delivered)
     } else {
         // No response body (HEAD, 204, 304, 1xx): wait for request body pump,
         // finalize response and exchange, and await SQLite commit before
         // returning the response to the client.
         let req_result =
             finish_req_pump(req_pump_handle, &ctx.writer, started.request_revision_id).await;
+        if matches!(req_result, PumpResult::Cancelled) {
+            return plain_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Capture listener stopped before the exchange finished.\n",
+            );
+        }
         ctx.writer
             .finish_message(started_resp.revision_id, FinishMessage::complete())
             .await;
@@ -720,6 +793,7 @@ async fn handle_request(
                 error_category: Some(ErrorCategory::UpstreamDisconnected),
                 reason: Some(reason),
             },
+            PumpResult::Cancelled => unreachable!("returned above"),
         };
         let _ = ctx
             .writer
@@ -744,6 +818,9 @@ enum PumpResult {
     ClientCancelled,
     StorageFailed,
     UpstreamError(String),
+    /// The session cancelled the stream (drain expired or storage failed);
+    /// the writer's final sweep records its terminal state.
+    Cancelled,
 }
 
 async fn pump_request_body(
@@ -754,6 +831,9 @@ async fn pump_request_body(
     tx: mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
 ) -> PumpResult {
     while let Some(frame_res) = incoming.frame().await {
+        if writer.health().is_cancelled() {
+            return PumpResult::Cancelled;
+        }
         match frame_res {
             Ok(frame) => {
                 if let Some(data) = frame.data_ref()
@@ -778,6 +858,9 @@ async fn pump_request_body(
                     return PumpResult::StorageFailed;
                 }
                 if tx.send(Ok(frame)).await.is_err() {
+                    if writer.health().is_cancelled() {
+                        return PumpResult::Cancelled;
+                    }
                     writer
                         .finish_message(
                             revision_id,
@@ -796,6 +879,9 @@ async fn pump_request_body(
                 }
             }
             Err(err) => {
+                if writer.health().is_cancelled() {
+                    return PumpResult::Cancelled;
+                }
                 let reason = format!("client disconnected during request body: {err}");
                 writer
                     .finish_message(
@@ -829,6 +915,7 @@ async fn finish_req_pump(
     };
     match handle.await {
         Ok(res) => res,
+        Err(_) if writer.health().is_cancelled() => PumpResult::Cancelled,
         Err(_) => {
             writer
                 .finish_message(
@@ -856,12 +943,44 @@ async fn pump_response_body(
     started_instant: Instant,
     ctx: Arc<ServerContext>,
     tx: mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
+    delivered: Arc<AtomicBool>,
 ) {
     let mut resp_outcome = TerminalOutcome::Complete;
     let mut resp_category: Option<ErrorCategory> = None;
     let mut resp_reason: Option<String> = None;
+    // Hyper drops a fixed-length body once it has taken every byte, which can
+    // close `tx` before the origin's end-of-stream reaches this pump.
+    let client_has_all = || delivered.load(Ordering::Acquire);
+    let mut client_done = false;
 
-    while let Some(frame_res) = incoming.frame().await {
+    loop {
+        let frame_res = if client_done {
+            match incoming.frame().await {
+                Some(frame) => frame,
+                None => break,
+            }
+        } else {
+            // Notice a client that went away even while the origin is idle.
+            tokio::select! {
+                biased;
+                () = tx.closed() => {
+                    if client_has_all() {
+                        // Keep reading so the origin's end-of-stream decides
+                        // the recorded outcome.
+                        client_done = true;
+                        continue;
+                    }
+                    resp_outcome = TerminalOutcome::Interrupted;
+                    resp_category = Some(ErrorCategory::ClientCancelled);
+                    resp_reason = Some("client disconnected during response body".to_string());
+                    break;
+                }
+                frame = incoming.frame() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            }
+        };
         match frame_res {
             Ok(frame) => {
                 if let Some(data) = frame.data_ref()
@@ -876,7 +995,14 @@ async fn pump_response_body(
                         .await;
                     break;
                 }
+                if client_done {
+                    continue;
+                }
                 if tx.send(Ok(frame)).await.is_err() {
+                    if client_has_all() {
+                        client_done = true;
+                        continue;
+                    }
                     resp_outcome = TerminalOutcome::Interrupted;
                     resp_category = Some(ErrorCategory::ClientCancelled);
                     resp_reason = Some("client disconnected during response body".to_string());
@@ -894,6 +1020,12 @@ async fn pump_response_body(
     }
 
     let req_result = finish_req_pump(req_pump_handle, &ctx.writer, req_rev_id).await;
+
+    // A stream the session cancelled (drain expired or storage failed) is
+    // finalized by the writer's sweep with the session's own cause.
+    if ctx.writer.health().is_cancelled() || matches!(req_result, PumpResult::Cancelled) {
+        return;
+    }
 
     ctx.writer
         .finish_message(
@@ -927,6 +1059,7 @@ async fn pump_response_body(
                 Some(ErrorCategory::UpstreamDisconnected),
                 Some(reason),
             ),
+            PumpResult::Cancelled => unreachable!("returned above"),
         }
     };
 

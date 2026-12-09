@@ -43,13 +43,13 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 
 pub use exchange::{
-    BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness, BodyId, BodyMeta,
-    BodyRange, ConnectionId, ConnectionRecord, ConnectionState, DEFAULT_BODY_CHUNK_SIZE,
-    ErrorCategory, ExchangeDetail, ExchangeId, ExchangeState, ExchangeSummary, FinishExchange,
-    FinishMessage, HeaderFidelity, HeaderField, ListOrder, MAX_BODY_CHUNK_SIZE, MessageDirection,
-    MessageRevision, MessageState, NewBody, NewConnection, NewRequest, NewResponse,
-    RECOVERY_INTERRUPTED_REASON, ReadStats, RecoveryReport, RevisionId, StartedExchange,
-    StartedResponse, TerminalOutcome,
+    ActiveRecordsFinish, BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness,
+    BodyId, BodyMeta, BodyRange, ConnectionId, ConnectionRecord, ConnectionState,
+    DEFAULT_BODY_CHUNK_SIZE, ErrorCategory, ExchangeDetail, ExchangeId, ExchangeState,
+    ExchangeSummary, FinishExchange, FinishMessage, HeaderFidelity, HeaderField, ListOrder,
+    MAX_BODY_CHUNK_SIZE, MessageDirection, MessageRevision, MessageState, NewBody, NewConnection,
+    NewRequest, NewResponse, RECOVERY_INTERRUPTED_REASON, ReadStats, RecoveryReport, RevisionId,
+    StartedExchange, StartedResponse, TerminalOutcome,
 };
 pub use storage::{LOCK_SUFFIX, is_user_private};
 
@@ -640,6 +640,38 @@ impl Project {
         finish: &FinishExchange,
     ) -> Result<(), ProjectError> {
         exchange::finish_exchange(&mut self.conn, &self.info.path, exchange_id, finish)
+    }
+
+    /// Finalizes every connection, exchange, message and body that is still
+    /// active with one truthful terminal cause, in one transaction. Committed
+    /// body bytes and records that already reached a terminal state are left
+    /// untouched. A capture session calls this when it ends so a stream cut
+    /// off by Stop, project close, shutdown or storage failure is not left
+    /// active until the next open.
+    pub fn finalize_active_records(
+        &mut self,
+        finish: &ActiveRecordsFinish,
+    ) -> Result<RecoveryReport, ProjectError> {
+        exchange::finalize_active_records(&mut self.conn, &self.info.path, finish)
+    }
+
+    /// Caps the writer connection's database size relative to its current
+    /// page count, so a later write that needs `headroom_pages` more pages
+    /// fails with a real `SQLITE_FULL`. Test-only bounded storage exhaustion.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub(crate) fn cap_pages_for_test(&mut self, headroom_pages: u64) -> i64 {
+        let current: i64 = self
+            .conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .expect("page_count");
+        let cap = current + i64::try_from(headroom_pages).expect("headroom fits i64");
+        let applied: i64 = self
+            .conn
+            .query_row(&format!("PRAGMA max_page_count = {cap}"), [], |row| {
+                row.get(0)
+            })
+            .expect("max_page_count");
+        applied
     }
 
     /// Returns the total number of stored exchanges.
