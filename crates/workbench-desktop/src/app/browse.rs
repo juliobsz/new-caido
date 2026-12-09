@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use workbench_core::browse::{
     self, BodyPane, BodyWindow, BodyWindowRequest, BrowseSession, DEFAULT_PAGE_SIZE, DetailPane,
-    DetailRequest, LoadedDetail, PageRequest,
+    DetailRequest, HistoryFilter, LoadedDetail, PageRequest,
 };
 use workbench_core::{
-    BodyCompleteness, ExchangeState, ExchangeSummary, HeaderFidelity, MessageDirection,
+    BodyCompleteness, ExchangeId, ExchangeState, ExchangeSummary, HeaderFidelity, MessageDirection,
     MessageRevision, ProjectReader, ReadStats,
 };
 
@@ -57,6 +57,10 @@ pub(super) struct Browse {
     detail_reader: SharedReader,
     detail_task: Option<Task<()>>,
     window_task: Option<Task<()>>,
+    /// Kept even when the current filter excludes this exchange.
+    pub(super) selection: Option<ExchangeId>,
+    selection_check: Option<Task<()>>,
+    selection_note: Option<String>,
     /// Read activity of the history connection, as of the last page read.
     pub(super) history_stats: ReadStats,
     /// Read activity of the detail connection, as of the last detail read.
@@ -118,11 +122,19 @@ impl WorkbenchView {
         };
         self.next_session += 1;
         self.browse = Some(Browse {
-            session: BrowseSession::new(self.next_session, info.id, DEFAULT_PAGE_SIZE),
+            session: BrowseSession::with_filter(
+                self.next_session,
+                info.id,
+                DEFAULT_PAGE_SIZE,
+                self.history_filter.clone(),
+            ),
             history_reader: Arc::new(Mutex::new(Some(history))),
             detail_reader: Arc::new(Mutex::new(Some(detail))),
             detail_task: None,
             window_task: None,
+            selection: None,
+            selection_check: None,
+            selection_note: None,
             history_stats: ReadStats::default(),
             detail_stats: ReadStats::default(),
             pending_row: None,
@@ -142,6 +154,101 @@ impl WorkbenchView {
         if let Some(request) = first {
             self.spawn_page(request, cx);
         }
+    }
+
+    pub(super) fn reload_filtered_history(&mut self, reset_scroll: bool, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        self.next_session += 1;
+        browse.session = BrowseSession::with_filter(
+            self.next_session,
+            browse.session.project_id().clone(),
+            DEFAULT_PAGE_SIZE,
+            self.history_filter.clone(),
+        );
+        browse.pending_row = None;
+        browse.retry_pages.clear();
+        browse.retry_failures.clear();
+        browse.detail_task = None;
+        browse.window_task = None;
+        browse.selection_check = None;
+        browse.selection_note = None;
+        browse.selected_at = None;
+        browse.headers_ms = None;
+        browse.window_ms = None;
+        if reset_scroll {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.reset_body_cursor();
+        // An old refresh may already have consumed capture notifications.
+        self.live_refresh_needed = true;
+        if let Some(request) = self
+            .browse
+            .as_mut()
+            .and_then(|b| b.session.next_page_request())
+        {
+            self.spawn_page(request, cx);
+        }
+        self.check_filtered_selection(cx);
+    }
+
+    pub(super) fn check_filtered_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        let Some(id) = browse.selection else {
+            return;
+        };
+        if self.history_filter == HistoryFilter::default() {
+            let request = browse.session.select(Some(id));
+            if let Some(request) = request {
+                self.load_selection(request, cx);
+            }
+            return;
+        }
+        let reader = browse.history_reader.clone();
+        let filter = self.history_filter.clone();
+        let session = browse.session.session();
+        let executor = cx.background_executor().clone();
+        browse.selection_check = Some(cx.spawn(async move |view, cx| {
+            let Some((result, _)) = run_read(executor, reader, move |reader| {
+                reader.history_selection_matches(id, &filter)
+            })
+            .await
+            else {
+                return;
+            };
+            view.update(cx, |this, cx| {
+                let Some(browse) = this.browse.as_mut() else {
+                    return;
+                };
+                if browse.session.session() != session || browse.selection != Some(id) {
+                    return;
+                }
+                browse.selection_note = match result {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        Some("The selected exchange is hidden by the history filter.".into())
+                    }
+                    Err(error) => Some(format!(
+                        "Could not check the selected exchange against the history filter. {error}"
+                    )),
+                };
+                if browse.selection_note.is_some() {
+                    browse.session.select(None);
+                    browse.detail_task = None;
+                    browse.window_task = None;
+                    this.reset_body_cursor();
+                } else if let Some(request) = browse.session.select(Some(id)) {
+                    this.load_selection(request, cx);
+                } else if let Some(request) = browse.session.refresh_selected_detail() {
+                    this.spawn_detail(request, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Reports the rows the table shows; reads the pages they need. The
@@ -385,7 +492,18 @@ impl WorkbenchView {
             return;
         }
         browse.pending_row = None;
+        browse.selection = browse.session.row(row).map(|summary| summary.id);
+        browse.selection_note = None;
+        browse.selection_check = None;
         let Some(request) = browse.session.select_row(row) else {
+            return;
+        };
+        self.load_selection(request, cx);
+        cx.notify();
+    }
+
+    fn load_selection(&mut self, request: DetailRequest, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
             return;
         };
         browse.selected_at = Some(Instant::now());
@@ -396,7 +514,6 @@ impl WorkbenchView {
         browse.window_task = None;
         self.reset_body_cursor();
         self.spawn_detail(request, cx);
-        cx.notify();
     }
 
     pub(super) fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -615,6 +732,9 @@ impl WorkbenchView {
             let message = match (session.page_error(), session.exhausted()) {
                 // The failure and its Retry button are in the banner above.
                 (Some(_), _) => "No history rows were read.".to_string(),
+                (None, true) if self.history_filter != HistoryFilter::default() => {
+                    "No exchanges match the history filter.".to_string()
+                }
                 (None, true) => "No capture yet.".to_string(),
                 (None, false) => "Reading history…".to_string(),
             };
@@ -780,7 +900,20 @@ impl WorkbenchView {
             };
             return status_note("detail-empty", message.to_string());
         };
+        if let Some(note) = &browse.selection_note {
+            return status_note("detail-empty", note.clone());
+        }
         let message = match browse.session.detail() {
+            DetailPane::Empty if browse.selection.is_some() => {
+                "Checking the selected exchange against the history filter…".to_string()
+            }
+            DetailPane::Empty
+                if self.history_filter != HistoryFilter::default()
+                    && browse.session.row_count() == 0
+                    && browse.session.exhausted() =>
+            {
+                "No exchanges match the history filter.".to_string()
+            }
             DetailPane::Empty if browse.session.row_count() == 0 && browse.session.exhausted() => {
                 "No capture yet. Recorded exchanges will appear here.".to_string()
             }
@@ -975,6 +1108,7 @@ impl WorkbenchView {
 fn status_note(id: &'static str, message: String) -> AnyElement {
     div()
         .id(id)
+        .test_support()
         .role(Role::Status)
         .aria_label(message.clone())
         .p_4()
