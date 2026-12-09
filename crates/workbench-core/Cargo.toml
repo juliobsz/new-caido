@@ -8,7 +8,7 @@ description = "Headless core library for the HTTP inspection workbench."
 [dependencies]
 # Bundled SQLite keeps the project format engine identical on every platform
 # (ADR 0002). Default features are off: no statement cache or wasm backend.
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup"] }
 
 # Process-owned record locks and `statfs` mount flags (see `project::storage`).
 [target.'cfg(unix)'.dependencies]
