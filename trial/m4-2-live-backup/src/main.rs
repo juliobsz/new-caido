@@ -1836,8 +1836,22 @@ fn naive_publish_hazard(dir: &Path, backup: &Path, foreign_wal: &Path, expected_
     out
 }
 
+#[cfg(feature = "product-api")]
+mod product;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "product-api")]
+    match args.first().map(String::as_str) {
+        Some("product") => std::process::exit(product::run_product(&args[1..])),
+        Some("product-child-backup") => {
+            product::child_backup_loop(Path::new(&args[1]), Path::new(&args[2]))
+        }
+        Some("product-child-restore") => {
+            product::child_restore_loop(Path::new(&args[1]), Path::new(&args[2]))
+        }
+        _ => {}
+    }
     if args.first().map(String::as_str) == Some("child-backup") {
         child_backup(Path::new(&args[1]), Path::new(&args[2]), &args[3]);
     }

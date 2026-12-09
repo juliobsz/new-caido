@@ -56,6 +56,35 @@ A restore runs the same steps with the published backup as an immutable source, 
 4. The fixture's temp file inherits the folder ACL (`temp_user_private=false`). The product must create it user-private (`storage::create_private_file`).
 5. A restored project duplicates the source project ID and `credential_ref`. Decide whether restore assigns a new ID. The CA key is not in the backup, so a restore on another machine needs a rebind (`MissingPrivateKey`). Keep the "backups preserve capture contents (plaintext secrets)" warning. The fixture stores a synthetic `Authorization` header in the backup.
 
+## Product API mode: draft #14 @ `16f364c`
+
+`--features product-api` adds `src/product.rs`. It runs the same writer, seed stream and oracle against `ProjectReader::backup_to(&Path)` and `workbench_core::restore_backup(source, dest)`. Build it only in a checkout that contains those functions:
+
+```sh
+git worktree add --detach ../m42-pr14-test 16f364c63ca369e1626eb6d3544d9297218847b1
+cp -r trial/m4-2-live-backup ../m42-pr14-test/trial/   # fixture not on that branch
+cd ../m42-pr14-test/trial/m4-2-live-backup
+cargo build --release --features product-api
+./target/release/m42-live-backup product --json evidence/<platform>-product-pr14-<sha>.json
+```
+
+Check names are tagged `[api]` when the observation comes from the public product API only, and `[fault]` when it involves fixture-only fault injection (a killed child process or a racing file creator). The kill scenarios run the writer and `backup_to` in a child process, because only the writer-lock holder can open a `ProjectReader`. Evidence: `evidence/windows-product-pr14-16f364c.{json,log}`. 50/50 checks pass, and the oracle accepts all 8 artifacts (6 backups, 1 restore, the final source).
+
+| # | Source | Observed on #14 |
+|---|---|---|
+| P1 | api | Six `backup_to` calls during writer commits each took 76–135 ms for 9.5–17 MB. Every snapshot is `in_progress` at exactly one acknowledged commit boundary, at or after the floor. 18–41 writer commits landed during each backup, and the longest writer gap was ≤ 11 ms, so the pinned read transaction neither restarts nor blocks the writer. The published files are user-private, and no stage directory is left. |
+| P3 | api | `backup_to` and `restore_backup` both refuse every case: an existing project, a foreign file, a stale `-wal` only or a stale `.lock` only (all `AlreadyExists`), the live source path (`AlreadyExists`), a sidecar-like name (`InvalidArgument`) and a missing folder (`NotFound`). The destination folder listing and file hashes are unchanged, and the existing project still opens. |
+| P4 | api | `restore_backup` from the live project path, or from a backup with a `-shm` beside it, is refused with `InvalidArgument` ("requires a standalone backup file"). |
+| P2 | api | `restore_backup` to a fresh path takes about 76 ms. The backup file is byte-identical afterwards, with no sidecar or lock created, and the restored file is user-private. On first `Project::open`, recovery marks 1/1/1/1 records interrupted, and the exact prefix of 270,390 bytes is kept (oracle-verified). A fresh exchange gets seq 163. Restoring again onto the same path is refused with `AlreadyExists`. The restore keeps the same project ID and `credential_ref`, and an empty store reports `MissingPrivateKey`. |
+| P5 | fault | A file created at the destination +5, +30 or +80 ms into a `backup_to` call (about 180–210 ms long) is refused with `AlreadyExists` by the no-replace publish. The racer's bytes are preserved and no stage directory is left. |
+| P6 | fault | The app process (writer plus `backup_to` loop) was killed 0, 15, 40, 90 and 160 ms into backup #1. Every published `bN.wbproj` is complete and valid, and an unfinished backup never appears under its name. After restart, the source recovers and a retry to the interrupted name succeeds; when backup #1 had already finished, the retry is correctly `AlreadyExists`. **A stale `.wb-snapshot-<pid>-<n>.tmp/` remains in 4 of 5 kills**, holding `snapshot` and sometimes `snapshot-wal` and `snapshot-shm`. |
+| P7 | fault | `restore_backup` of a 17 MB backup was killed 0–20 ms in. Only complete restores are published, the source backup is unchanged, and retries to a fresh name and to the interrupted name succeed. **The stale stage directory keeps a partial plaintext copy** (287 KB – 9 MB) in 4 of 5 kills. |
+| P8 | api | 85 files scanned, including stage leftovers: no private-key material found. |
+
+**Product findings on #14:**
+1. A crash or kill leaves `.wb-snapshot-<pid>-<n>.tmp/` next to the destination, holding a partial or complete plaintext copy of the captures, and nothing removes it later. The directory is owner-only and never published, but it is never cleaned up either, and on Windows the dot prefix does not hide it. Suggested fix: sweep stage directories whose PID is not alive (or that are older than N) on the next `backup_to` or `restore_backup` into that folder, and document the name.
+2. A restore keeps the source project ID and `credential_ref`, as on main. Decide whether that is intended, and keep the user-facing rebind guidance.
+
 ## Limitations
 
 - Only Windows 11 x86_64 on NTFS (local temp) was run. macOS and Linux have not been run.

@@ -12,6 +12,11 @@ publish = false
 name = "m42-live-backup"
 path = "src/main.rs"
 
+[features]
+# Drives the draft #14 product contract (ProjectReader::backup_to,
+# workbench_core::restore_backup). Build only against a checkout that has it.
+product-api = []
+
 [dependencies]
 workbench-core = { path = "../../crates/workbench-core" }
 # Same rusqlite/bundled SQLite build as workbench-core (Cargo.lock copied from main@a8b67ed).
