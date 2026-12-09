@@ -27,7 +27,7 @@
 //!   then is one bounded body window of at most [`BODY_WINDOW_LEN`] bytes read.
 //!   The session holds a single window at a time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::ops::Range;
 
@@ -64,6 +64,55 @@ impl PageRequest {
     /// Reads the page. Touches summary rows only, never body chunks.
     pub fn run(&self, reader: &ProjectReader) -> Result<Vec<ExchangeSummary>, ProjectError> {
         reader.list_exchanges(ListOrder::Descending, Some(self.limit), self.before_seq)
+    }
+}
+
+/// Live history refresh: fetches newly committed exchanges above `after_seq`
+/// (ascending) and refreshes mutable summaries for `refresh_ids` without
+/// touching headers or body chunks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveRefreshRequest {
+    pub session: u64,
+    pub after_seq: Option<i64>,
+    pub limit: usize,
+    pub refresh_ids: Vec<ExchangeId>,
+}
+
+/// Summaries returned by [`LiveRefreshRequest::run`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveRefreshResult {
+    /// New exchanges with `seq > after_seq`, ordered ascending by `seq`.
+    pub arrivals: Vec<ExchangeSummary>,
+    /// True when the query filled `limit` and more arrivals may follow.
+    pub has_more: bool,
+    /// Refreshed summaries for `refresh_ids`.
+    pub updated: Vec<ExchangeSummary>,
+}
+
+/// Summary of changes applied by [`BrowseSession::accept_live_refresh`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveRefreshOutcome {
+    /// New rows prepended above the previous top of history.
+    pub prepended: usize,
+    /// Whether the currently selected exchange's summary changed.
+    pub updated_selected: bool,
+    /// Whether another refresh batch should be requested immediately.
+    pub has_more: bool,
+}
+
+impl LiveRefreshRequest {
+    /// Runs the live refresh. Touches `exchanges` summary rows only, never
+    /// headers or body chunks.
+    pub fn run(&self, reader: &ProjectReader) -> Result<LiveRefreshResult, ProjectError> {
+        let arrivals =
+            reader.list_exchanges(ListOrder::Ascending, Some(self.limit), self.after_seq)?;
+        let has_more = arrivals.len() >= self.limit;
+        let updated = reader.read_exchange_summaries(&self.refresh_ids)?;
+        Ok(LiveRefreshResult {
+            arrivals,
+            has_more,
+            updated,
+        })
     }
 }
 
@@ -259,10 +308,17 @@ pub struct BrowseSession {
     project_id: ProjectId,
     page_size: usize,
     max_resident_pages: usize,
+    /// Live arrivals above the paged `high_water`, newest first (strictly descending `seq`).
+    live: VecDeque<ExchangeSummary>,
+    /// Sequence number of each live arrival, for O(log n) lookup in `live`.
+    live_seq: HashMap<ExchangeId, i64>,
+    /// Highest sequence seen across `live` and `pages`.
+    live_high_water: Option<i64>,
+    live_in_flight: Option<LiveRefreshRequest>,
     pages: Vec<PageSlot>,
-    row_count: usize,
-    /// Row index of every resident exchange.
-    index: HashMap<ExchangeId, usize>,
+    paged_row_count: usize,
+    /// 0-based row index within `pages` of every resident paged exchange.
+    paged_index: HashMap<ExchangeId, usize>,
     high_water: Option<i64>,
     exhausted: bool,
     appending: Option<PageRequest>,
@@ -275,6 +331,7 @@ pub struct BrowseSession {
     selected_row: Option<usize>,
     generation: u64,
     detail: DetailPane,
+    detail_in_flight: Option<DetailRequest>,
     window_in_flight: Option<BodyWindowRequest>,
     stale_discarded: u64,
 }
@@ -300,9 +357,13 @@ impl BrowseSession {
             project_id,
             page_size: page_size.max(1),
             max_resident_pages: max_resident_pages.max(2),
+            live: VecDeque::new(),
+            live_seq: HashMap::new(),
+            live_high_water: None,
+            live_in_flight: None,
             pages: Vec::new(),
-            row_count: 0,
-            index: HashMap::new(),
+            paged_row_count: 0,
+            paged_index: HashMap::new(),
             high_water: None,
             exhausted: false,
             appending: None,
@@ -313,6 +374,7 @@ impl BrowseSession {
             selected_row: None,
             generation: 0,
             detail: DetailPane::Empty,
+            detail_in_flight: None,
             window_in_flight: None,
             stale_discarded: 0,
         }
@@ -358,9 +420,12 @@ impl BrowseSession {
     pub fn show_rows(&mut self, rows: Range<usize>) -> Vec<PageRequest> {
         self.viewport = rows.clone();
         let mut requests = Vec::new();
-        if !self.pages.is_empty() {
-            let first = (rows.start / self.page_size).saturating_sub(1);
-            let last = (rows.end / self.page_size + 1).min(self.pages.len() - 1);
+        let live_len = self.live.len();
+        let paged_start = rows.start.saturating_sub(live_len);
+        let paged_end = rows.end.saturating_sub(live_len);
+        if !self.pages.is_empty() && paged_end > paged_start {
+            let first = (paged_start / self.page_size).saturating_sub(1);
+            let last = (paged_end / self.page_size + 1).min(self.pages.len() - 1);
             for page in first..=last {
                 let slot = &self.pages[page];
                 if slot.rows.is_none()
@@ -378,7 +443,7 @@ impl BrowseSession {
                 }
             }
         }
-        if rows.end + self.page_size / 2 >= self.row_count
+        if rows.end + self.page_size / 2 >= self.row_count()
             && let Some(request) = self.next_page_request()
         {
             requests.push(request);
@@ -473,6 +538,9 @@ impl BrowseSession {
         if appended {
             if request.page == 0 {
                 self.high_water = page.first().map(|r| r.seq);
+                if let Some(hw) = self.high_water {
+                    self.live_high_water = Some(self.live_high_water.map_or(hw, |cur| cur.max(hw)));
+                }
             }
             self.exhausted = page.len() < request.limit;
             let Some(last) = page.last() else {
@@ -483,8 +551,8 @@ impl BrowseSession {
             } else {
                 request.before_seq
             };
-            let start = self.row_count;
-            self.row_count += page.len();
+            let start = self.paged_row_count;
+            self.paged_row_count += page.len();
             self.pages.push(PageSlot {
                 before_seq,
                 len: page.len(),
@@ -516,14 +584,141 @@ impl BrowseSession {
         Accepted::Applied
     }
 
-    fn fill(&mut self, page: usize, start: usize, rows: Vec<ExchangeSummary>) {
-        for (offset, row) in rows.iter().enumerate() {
-            self.index.insert(row.id, start + offset);
+    /// Requests newly committed exchanges above the session's current high
+    /// water plus updated summaries for `updated_ids` and any resident active
+    /// rows. Returns `None` while page 0 is still loading or a live refresh is
+    /// already in flight.
+    pub fn live_refresh_request(
+        &mut self,
+        updated_ids: &[ExchangeId],
+    ) -> Option<LiveRefreshRequest> {
+        if self.live_in_flight.is_some() || (self.pages.is_empty() && !self.exhausted) {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        let mut refresh_ids = Vec::new();
+        for &id in updated_ids {
+            if (self.live_seq.contains_key(&id) || self.paged_index.contains_key(&id))
+                && seen.insert(id)
+            {
+                refresh_ids.push(id);
+            }
+        }
+        for row in &self.live {
+            if row.state.is_active() && seen.insert(row.id) {
+                refresh_ids.push(row.id);
+            }
         }
         if let Some(selected) = self.selected
-            && let Some(&row) = self.index.get(&selected)
+            && seen.insert(selected)
+            && self
+                .row_of(selected)
+                .and_then(|r| self.row(r))
+                .is_some_and(|s| s.state.is_active())
         {
-            self.selected_row = Some(row);
+            refresh_ids.push(selected);
+        }
+        refresh_ids.truncate(self.page_size);
+        let request = LiveRefreshRequest {
+            session: self.session,
+            after_seq: self.live_high_water,
+            limit: self.page_size,
+            refresh_ids,
+        };
+        self.live_in_flight = Some(request.clone());
+        Some(request)
+    }
+
+    /// Applies a [`LiveRefreshRequest`] result: prepends newly committed
+    /// exchanges above the high water (shifting `selected_row` so the selected
+    /// [`ExchangeId`] is preserved) and updates resident summaries in place.
+    pub fn accept_live_refresh(
+        &mut self,
+        request: LiveRefreshRequest,
+        result: Result<LiveRefreshResult, ProjectError>,
+    ) -> (Accepted, LiveRefreshOutcome) {
+        if request.session != self.session || self.live_in_flight.as_ref() != Some(&request) {
+            self.stale_discarded += 1;
+            return (Accepted::Stale, LiveRefreshOutcome::default());
+        }
+        self.live_in_flight = None;
+        let Ok(res) = result else {
+            return (Accepted::Applied, LiveRefreshOutcome::default());
+        };
+        let mut prepended = 0usize;
+        for row in res.arrivals {
+            if self.live_high_water.is_some_and(|hw| row.seq <= hw)
+                || self.live_seq.contains_key(&row.id)
+                || self.paged_index.contains_key(&row.id)
+            {
+                continue;
+            }
+            self.live_high_water = Some(row.seq);
+            self.live_seq.insert(row.id, row.seq);
+            self.live.push_front(row);
+            prepended += 1;
+        }
+        if prepended > 0 {
+            if let Some(row) = &mut self.selected_row {
+                *row += prepended;
+            } else if let Some(selected) = self.selected {
+                self.selected_row = self.row_of(selected);
+            }
+        }
+        let mut updated_selected = false;
+        for summary in res.updated {
+            let changed = self.replace_resident_summary(summary.clone());
+            if changed && self.selected == Some(summary.id) {
+                updated_selected = true;
+            }
+        }
+        (
+            Accepted::Applied,
+            LiveRefreshOutcome {
+                prepended,
+                updated_selected,
+                has_more: res.has_more,
+            },
+        )
+    }
+
+    fn live_index_of(&self, id: ExchangeId) -> Option<usize> {
+        let seq = *self.live_seq.get(&id)?;
+        // `self.live` is strictly descending by `seq`.
+        self.live
+            .binary_search_by(|row| seq.cmp(&row.seq))
+            .ok()
+            .filter(|&idx| self.live.get(idx).is_some_and(|r| r.id == id))
+    }
+
+    fn replace_resident_summary(&mut self, summary: ExchangeSummary) -> bool {
+        if let Some(idx) = self.live_index_of(summary.id) {
+            let changed = self.live[idx] != summary;
+            self.live[idx] = summary;
+            return changed;
+        }
+        if let Some(&paged_row) = self.paged_index.get(&summary.id)
+            && let Some(rows) = self
+                .pages
+                .get_mut(paged_row / self.page_size)
+                .and_then(|slot| slot.rows.as_mut())
+            && let Some(slot_row) = rows.get_mut(paged_row % self.page_size)
+        {
+            let changed = *slot_row != summary;
+            *slot_row = summary;
+            return changed;
+        }
+        false
+    }
+
+    fn fill(&mut self, page: usize, start: usize, rows: Vec<ExchangeSummary>) {
+        for (offset, row) in rows.iter().enumerate() {
+            self.paged_index.insert(row.id, start + offset);
+        }
+        if let Some(selected) = self.selected
+            && let Some(&paged_row) = self.paged_index.get(&selected)
+        {
+            self.selected_row = Some(self.live.len() + paged_row);
         }
         self.pages[page].rows = Some(rows);
     }
@@ -531,8 +726,11 @@ impl BrowseSession {
     /// Drops the resident pages farthest from the viewport beyond the
     /// residency bound. Pages under the viewport stay.
     fn evict(&mut self) {
-        let center = (self.viewport.start + self.viewport.end) / 2 / self.page_size;
-        let keep = self.viewport.start / self.page_size..=self.viewport.end / self.page_size;
+        let live_len = self.live.len();
+        let paged_start = self.viewport.start.saturating_sub(live_len);
+        let paged_end = self.viewport.end.saturating_sub(live_len);
+        let center = (paged_start + paged_end) / 2 / self.page_size;
+        let keep = paged_start / self.page_size..=paged_end / self.page_size;
         loop {
             let resident: Vec<usize> = (0..self.pages.len())
                 .filter(|&p| self.pages[p].rows.is_some())
@@ -549,17 +747,22 @@ impl BrowseSession {
             };
             if let Some(rows) = self.pages[victim].rows.take() {
                 for row in rows {
-                    self.index.remove(&row.id);
+                    self.paged_index.remove(&row.id);
                 }
             }
         }
     }
 
-    /// Highest sequence covered by this history, fixed by the first page.
+    /// Highest sequence covered by the paged history, fixed by the first page.
     /// Exchanges stored later have a larger sequence; they are not part of
     /// this session's pages, including refetches of page 0.
     pub const fn high_water(&self) -> Option<i64> {
         self.high_water
+    }
+
+    /// Highest sequence seen across paged history and live arrivals.
+    pub const fn live_high_water(&self) -> Option<i64> {
+        self.live_high_water
     }
 
     pub const fn exhausted(&self) -> bool {
@@ -568,6 +771,11 @@ impl BrowseSession {
 
     pub fn page_loading(&self) -> bool {
         self.appending.is_some() || !self.refilling.is_empty()
+    }
+
+    /// Whether a live history refresh read is currently in flight.
+    pub fn live_loading(&self) -> bool {
+        self.live_in_flight.is_some()
     }
 
     /// Pages appended so far.
@@ -580,9 +788,9 @@ impl BrowseSession {
         self.pages.iter().filter(|p| p.rows.is_some()).count()
     }
 
-    /// Summary rows currently held.
+    /// Summary rows currently held (live arrivals plus resident paged rows).
     pub fn resident_rows(&self) -> usize {
-        self.index.len()
+        self.live.len() + self.paged_index.len()
     }
 
     /// Why the last append failed: no further page is read below the
@@ -593,7 +801,8 @@ impl BrowseSession {
 
     /// Why the evicted page holding row `index` could not be read again.
     pub fn row_error(&self, index: usize) -> Option<&str> {
-        self.pages.get(index / self.page_size)?.error.as_deref()
+        let paged_idx = index.checked_sub(self.live.len())?;
+        self.pages.get(paged_idx / self.page_size)?.error.as_deref()
     }
 
     /// First paging failure, if any: the append failure, else the failure of
@@ -610,23 +819,30 @@ impl BrowseSession {
         self.exhausted && self.page_error().is_none()
     }
 
-    /// Rows paged so far, resident or not.
-    pub const fn row_count(&self) -> usize {
-        self.row_count
+    /// Total rows in the history (live arrivals plus paged rows, resident or not).
+    pub fn row_count(&self) -> usize {
+        self.live.len() + self.paged_row_count
     }
 
-    /// Summary at `index`, if its page is resident.
+    /// Summary at `index`, if live or its page is resident.
     pub fn row(&self, index: usize) -> Option<&ExchangeSummary> {
+        if let Some(live_row) = self.live.get(index) {
+            return Some(live_row);
+        }
+        let paged_idx = index - self.live.len();
         self.pages
-            .get(index / self.page_size)?
+            .get(paged_idx / self.page_size)?
             .rows
             .as_ref()?
-            .get(index % self.page_size)
+            .get(paged_idx % self.page_size)
     }
 
-    /// Row index of a resident exchange.
+    /// Row index of a resident exchange (live or paged).
     pub fn row_of(&self, id: ExchangeId) -> Option<usize> {
-        self.index.get(&id).copied()
+        if let Some(idx) = self.live_index_of(id) {
+            return Some(idx);
+        }
+        self.paged_index.get(&id).map(|&p| self.live.len() + p)
     }
 
     /// Results discarded because they arrived for an outdated request.
@@ -640,8 +856,8 @@ impl BrowseSession {
         self.selected
     }
 
-    /// Row of the selection. Rows never move within a session, so this stays
-    /// valid while the selected row's page is evicted.
+    /// Row of the selection. Stays pinned to the selected exchange ID when
+    /// live traffic arrives above it or while its page is evicted.
     pub const fn selected_row(&self) -> Option<usize> {
         self.selected_row
     }
@@ -666,33 +882,54 @@ impl BrowseSession {
         self.selected = id;
         self.selected_row = id.and_then(|id| self.row_of(id));
         self.generation += 1;
+        self.detail_in_flight = None;
         self.window_in_flight = None;
         let Some(exchange_id) = id else {
             self.detail = DetailPane::Empty;
             return None;
         };
         self.detail = DetailPane::Loading { exchange_id };
-        Some(DetailRequest {
+        let req = DetailRequest {
             session: self.session,
             generation: self.generation,
             exchange_id,
-        })
+        };
+        self.detail_in_flight = Some(req);
+        Some(req)
     }
 
-    /// Applies a detail read. On success, returns the first body window to
-    /// read for the default direction: the response body when one was
-    /// recorded, else the request body.
+    /// Re-reads detail metadata for the currently selected exchange without
+    /// discarding what is already shown (for example when a live exchange
+    /// receives its response or finishes streaming).
+    pub fn refresh_selected_detail(&mut self) -> Option<DetailRequest> {
+        let exchange_id = self.selected?;
+        if self.detail_in_flight.is_some() {
+            return None;
+        }
+        let req = DetailRequest {
+            session: self.session,
+            generation: self.generation,
+            exchange_id,
+        };
+        self.detail_in_flight = Some(req);
+        Some(req)
+    }
+
+    /// Applies a detail read. On success, returns the body window to read
+    /// (first window on initial selection, or updated window when refreshing
+    /// an already-loaded exchange whose shown body changed).
     pub fn accept_detail(
         &mut self,
         request: DetailRequest,
         result: Result<ExchangeDetail, ProjectError>,
     ) -> (Accepted, Option<BodyWindowRequest>) {
         if !self.is_current(request.session, request.generation, request.exchange_id)
-            || !matches!(self.detail, DetailPane::Loading { exchange_id } if exchange_id == request.exchange_id)
+            || self.detail_in_flight != Some(request)
         {
             self.stale_discarded += 1;
             return (Accepted::Stale, None);
         }
+        self.detail_in_flight = None;
         let detail = match result {
             Ok(detail) if detail.summary.id == request.exchange_id => detail,
             Ok(detail) => {
@@ -713,7 +950,7 @@ impl BrowseSession {
                 return (Accepted::Applied, None);
             }
         };
-        let direction = if detail
+        let default_direction = if detail
             .response
             .as_ref()
             .is_some_and(|r| r.body.as_ref().is_some_and(|b| b.committed_len > 0))
@@ -728,9 +965,41 @@ impl BrowseSession {
         } else {
             MessageDirection::Request
         };
+        if let DetailPane::Loaded(prev) = &mut self.detail
+            && prev.detail.summary.id == request.exchange_id
+        {
+            let had_response = prev.detail.response.is_some();
+            let prev_offset = match &prev.body {
+                BodyPane::Ready(w) => w.offset,
+                BodyPane::Loading { offset } => *offset,
+                _ => 0,
+            };
+            let prev_meta = prev.body_meta().cloned();
+            let prev_ready = matches!(prev.body, BodyPane::Ready(_));
+            if prev.direction == MessageDirection::Request
+                && !had_response
+                && detail.response.is_some()
+                && detail
+                    .request
+                    .body
+                    .as_ref()
+                    .is_none_or(|b| b.committed_len == 0)
+            {
+                prev.direction = MessageDirection::Response;
+            }
+            prev.detail = detail;
+            let next_meta = prev.body_meta().cloned();
+            let body_changed = prev_meta != next_meta || (!prev_ready && next_meta.is_some());
+            let window = if body_changed {
+                self.request_window(prev_offset)
+            } else {
+                None
+            };
+            return (Accepted::Applied, window);
+        }
         self.detail = DetailPane::Loaded(Box::new(LoadedDetail {
             detail,
-            direction,
+            direction: default_direction,
             body: BodyPane::Empty,
         }));
         let window = self.request_window(0);

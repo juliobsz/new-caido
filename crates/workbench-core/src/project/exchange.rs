@@ -1858,6 +1858,54 @@ pub(crate) fn list_exchanges(
     Ok(summaries)
 }
 
+/// Reads exchange summary rows for specific exchange IDs without touching
+/// headers or body chunks. Used to refresh live mutable summaries (for example
+/// status code and terminal state) while keeping body reads zero.
+pub(crate) fn read_exchange_summaries(
+    conn: &Connection,
+    path: &Path,
+    ids: &[ExchangeId],
+    counters: &ReadCounters,
+) -> Result<Vec<ExchangeSummary>, ProjectError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = |err| ProjectError::sqlite(path, err);
+    bump(&counters.summary_queries, 1);
+    let snapshot = ReadSnapshot::begin(conn, path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                 e.id, e.seq, e.connection_id, e.stream_id, e.method, e.authority, e.path,
+                 e.status_code, e.started_at_ms, e.ended_at_ms, e.duration_ms,
+                 e.state, e.error_category, e.terminal_reason,
+                 EXISTS (
+                     SELECT 1 FROM message_revisions r
+                     WHERE r.exchange_id = e.id AND r.direction = 'response' AND r.source_revision_id IS NULL
+                 ) AS has_response
+             FROM exchanges e
+             WHERE e.id = ?1",
+        )
+        .map_err(sql)?;
+    let mut summaries = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(summary) = stmt
+            .query_row([id.as_i64()], |row| {
+                Ok(parse_exchange_summary_row(row, path))
+            })
+            .optional()
+            .map_err(sql)?
+            .transpose()?
+        {
+            summaries.push(summary);
+        }
+    }
+    drop(stmt);
+    snapshot.finish(path)?;
+    bump(&counters.summary_rows, summaries.len() as u64);
+    Ok(summaries)
+}
+
 fn read_body_meta_inner(
     conn: &Connection,
     path: &Path,

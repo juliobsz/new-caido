@@ -816,3 +816,118 @@ fn failed_refill_stays_visible_at_its_rows_and_is_not_reissued_on_repaint() {
     }
     assert_eq!(session.row(0).map(|r| r.seq), Some(200));
 }
+
+#[test]
+fn live_refresh_prepends_arrivals_preserves_selection_and_reads_no_body_chunks() {
+    let dir = TempDir::new("live-refresh");
+    let mut project = Project::create(dir.0.join("live.wbproj")).unwrap();
+    let e1 = store_exchange(&mut project, "/one", Some(b"resp-1"), None);
+    let e2 = store_exchange(&mut project, "/two", Some(b"resp-2"), None);
+
+    let mut reader = project.open_reader().unwrap();
+    let probe = ReadProbe::attach(&mut reader);
+    probe.deny_body_chunks(true);
+
+    let mut session = BrowseSession::new(9, project.info().id.clone(), 20);
+    let page = session.next_page_request().unwrap();
+    let page_res = page.run(&reader);
+    assert_eq!(session.accept_page(page, page_res), Accepted::Applied);
+    assert_eq!(session.row_count(), 2);
+    assert_eq!(session.row(0).unwrap().id, e2.exchange_id);
+    assert_eq!(session.row(1).unwrap().id, e1.exchange_id);
+
+    // Select e2 (row 0) before live traffic arrives.
+    let detail_req = session.select_row(0).unwrap();
+    let detail_res = detail_req.run(&reader);
+    assert_eq!(
+        session.accept_detail(detail_req, detail_res).0,
+        Accepted::Applied
+    );
+    assert_eq!(session.selected(), Some(e2.exchange_id));
+    assert_eq!(session.selected_row(), Some(0));
+
+    // Record an active live exchange (no response yet), then refresh live history.
+    let active = project
+        .begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "POST".to_string(),
+            authority: "127.0.0.1:9999".to_string(),
+            path: "/live".to_string(),
+            protocol_version: "HTTP/1.1".to_string(),
+            headers: vec![HeaderField::text("Host", "127.0.0.1:9999")],
+            fidelity: HeaderFidelity::ParsedFields,
+            started_at_ms: 100,
+            body: None,
+        })
+        .unwrap();
+    project
+        .finish_message(active.request_revision_id, &FinishMessage::complete())
+        .unwrap();
+
+    let refresh1 = session.live_refresh_request(&[]).unwrap();
+    let res1 = refresh1.run(&reader);
+    let (acc1, out1) = session.accept_live_refresh(refresh1, res1);
+    assert_eq!(acc1, Accepted::Applied);
+    assert_eq!(out1.prepended, 1);
+    assert!(!out1.updated_selected);
+    assert_eq!(session.row_count(), 3);
+    assert_eq!(session.row(0).unwrap().id, active.exchange_id);
+    assert_eq!(session.row(0).unwrap().state, ExchangeState::Active);
+    assert_eq!(session.row(0).unwrap().status_code, None);
+    // Selection stays pinned to e2, now shifted to row 1!
+    assert_eq!(session.selected(), Some(e2.exchange_id));
+    assert_eq!(session.selected_row(), Some(1));
+    assert_eq!(session.row_of(e2.exchange_id), Some(1));
+    assert_eq!(session.row_of(e1.exchange_id), Some(2));
+
+    // Complete the live exchange with a 201 response and body, then refresh again.
+    let resp = project
+        .begin_response(
+            active.exchange_id,
+            &NewResponse {
+                status_code: 201,
+                reason_phrase: Some("Created".to_string()),
+                protocol_version: "HTTP/1.1".to_string(),
+                headers: vec![HeaderField::text(
+                    "Content-Type",
+                    "application/octet-stream",
+                )],
+                fidelity: HeaderFidelity::ParsedFields,
+                recorded_at_ms: 105,
+                body: Some(NewBody::new(BodyCaptureLayer::PostTransferPreContentDecode)),
+            },
+        )
+        .unwrap();
+    project
+        .append_body_bytes(resp.body_id.unwrap(), b"live-bytes")
+        .unwrap();
+    project
+        .finish_message(resp.revision_id, &FinishMessage::complete())
+        .unwrap();
+    project
+        .finish_exchange(
+            active.exchange_id,
+            &FinishExchange::complete(Some(110), Some(10)),
+        )
+        .unwrap();
+
+    let refresh2 = session.live_refresh_request(&[active.exchange_id]).unwrap();
+    let res2 = refresh2.run(&reader);
+    let (acc2, out2) = session.accept_live_refresh(refresh2, res2);
+    assert_eq!(acc2, Accepted::Applied);
+    assert_eq!(out2.prepended, 0);
+    assert_eq!(session.row(0).unwrap().status_code, Some(201));
+    assert_eq!(session.row(0).unwrap().state, ExchangeState::Complete);
+    assert_eq!(session.selected(), Some(e2.exchange_id));
+    assert_eq!(session.selected_row(), Some(1));
+
+    // Live history refresh must never touch body_chunks.
+    assert_eq!(
+        probe.counts().2,
+        0,
+        "live refresh prepared no body_chunks statement"
+    );
+    assert_eq!(reader.read_stats().body_chunk_rows, 0);
+    assert_eq!(reader.read_stats().body_range_reads, 0);
+}

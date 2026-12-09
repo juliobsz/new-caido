@@ -126,7 +126,14 @@ fn open(cx: &mut TestAppContext, project: &Path) -> (AnyWindowHandle, Entity<Wor
             cx,
             |window, cx| {
                 cx.new(|cx| {
-                    WorkbenchView::new(false, 0, Some(StartupProject::Open(project)), window, cx)
+                    WorkbenchView::new(
+                        false,
+                        false,
+                        0,
+                        Some(StartupProject::Open(project)),
+                        window,
+                        cx,
+                    )
                 })
             },
         )
@@ -636,4 +643,227 @@ async fn top_row_counts_rows_for_keyboard_selection(cx: &mut TestAppContext) {
             Some(50)
         );
     });
+}
+
+/// Starting the explicit loopback HTTP/1.1 listener from the desktop UI,
+/// capturing a binary POST/201 exchange from an owned local origin, verifying
+/// live history updates preserve the existing selection without reading body
+/// chunks, calling Stop while the project stays open and verifying immediate
+/// exact-port rebind, then closing and reopening the project to confirm
+/// durable storage.
+#[gpui_kit::test]
+async fn desktop_capture_preserves_selection_stop_rebinds_and_reopens(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("live-capture", 3);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.complete() && b.session.row_count() == 3)
+    })
+    .await;
+
+    // Select row 0 (pre-existing exchange) before capture starts.
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            matches!(
+                b.session.detail(),
+                workbench_core::browse::DetailPane::Loaded(_)
+            )
+        })
+    })
+    .await;
+    let initial_selected = view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        assert_eq!(session.selected_row(), Some(0));
+        session.selected().expect("pre-existing row selected")
+    });
+
+    // Configure an ephemeral loopback bind address and click "Start capture".
+    view.update(cx, |this, cx| {
+        this.listener_addr_input = "127.0.0.1:0".to_string();
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("listener-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_listening()
+    })
+    .await;
+    let bind_addr = view.read_with(cx, |this, _| {
+        this.core
+            .listener_state()
+            .bind_addr()
+            .expect("listening bind address")
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let status = window.find("listener-status");
+        assert_eq!(status.role(), Some(Role::Status));
+        assert_eq!(
+            status.label(),
+            Some(format!("Listening on http://{bind_addr}").as_str())
+        );
+    })
+    .unwrap();
+
+    // Run a real HTTP/1.1 binary POST -> 201 (256 bytes 0x00..=0xFF) exchange
+    // via an owned loopback origin and explicit client (strict origin-form check).
+    let exchange_thread =
+        std::thread::spawn(move || super::capture::run_test_binary_exchange(bind_addr));
+    let origin_addr = exchange_thread
+        .join()
+        .expect("exchange thread")
+        .expect("owned loopback exchange via desktop listener");
+
+    // Wait for the committed exchange to appear live at row 0 as Complete.
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            b.session.row_count() == 4
+                && b.session.row(0).is_some_and(|r| {
+                    r.status_code == Some(201) && r.state == workbench_core::ExchangeState::Complete
+                })
+        })
+    })
+    .await;
+
+    // Selection must stay pinned to the pre-existing exchange (shifted from row 0 to row 1),
+    // and live history refresh must have read zero body chunks.
+    let captured_id = view.read_with(cx, |this, _| {
+        let browse = this.browse.as_ref().unwrap();
+        assert_eq!(browse.history_stats.body_chunk_rows, 0);
+        assert_eq!(browse.history_stats.body_range_reads, 0);
+        assert_eq!(browse.session.selected(), Some(initial_selected));
+        assert_eq!(browse.session.selected_row(), Some(1));
+        let top = browse.session.row(0).unwrap();
+        assert_eq!(top.method, "POST");
+        assert_eq!(top.authority, origin_addr.to_string());
+        assert_eq!(top.path, "/m2.1/echo?case=binary");
+        assert_eq!(top.status_code, Some(201));
+        top.id
+    });
+
+    // Focus history via Ctrl+1, select row 0 (the newly captured exchange) via Home,
+    // and confirm its 256-byte body loads.
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            matches!(
+                b.session.detail(),
+                workbench_core::browse::DetailPane::Loaded(d)
+                    if d.detail.summary.id == captured_id
+                        && matches!(d.body, workbench_core::browse::BodyPane::Ready(_))
+            )
+        })
+    })
+    .await;
+    view.read_with(cx, |this, _| {
+        let workbench_core::browse::DetailPane::Loaded(d) =
+            this.browse.as_ref().unwrap().session.detail()
+        else {
+            unreachable!()
+        };
+        let workbench_core::browse::BodyPane::Ready(w) = &d.body else {
+            unreachable!()
+        };
+        let expected: Vec<u8> = (0..=255u8).collect();
+        assert_eq!(w.bytes, expected);
+    });
+
+    // Click "Stop capture" WHILE THE PROJECT IS STILL OPEN and verify exact port rebind.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("listener-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+    view.read_with(cx, |this, _| {
+        assert!(
+            this.core.project_info().is_some(),
+            "project must remain open after Stop"
+        );
+    });
+    let rebound = super::capture::check_test_rebind(bind_addr);
+    assert!(rebound.is_ok(), "port not released after Stop: {rebound:?}");
+
+    // Close the project through the desktop view, reopen via core, and verify durability.
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_none() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    let mut reopened = workbench_core::WorkbenchCore::new();
+    reopened.open_project(&fixture.path).unwrap();
+    assert!(!reopened.last_recovery_report().unwrap().recovered_any());
+    let detail = reopened.read_exchange(captured_id).unwrap();
+    assert_eq!(detail.summary.method, "POST");
+    assert_eq!(detail.summary.authority, origin_addr.to_string());
+    assert_eq!(detail.summary.path, "/m2.1/echo?case=binary");
+    assert_eq!(detail.summary.status_code, Some(201));
+    assert_eq!(
+        detail.summary.state,
+        workbench_core::ExchangeState::Complete
+    );
+    assert!(detail.summary.duration_ms.is_some());
+    let resp_body = detail.response.unwrap().body.unwrap();
+    let range = reopened.read_body_range(resp_body.id, 0, 1024).unwrap();
+    let expected: Vec<u8> = (0..=255u8).collect();
+    assert_eq!(range.bytes, expected);
+}
+
+/// An occupied port surfaces an actionable bind error alert while returning
+/// the listener to Stopped and keeping the project usable.
+#[gpui_kit::test]
+async fn desktop_bind_error_shows_actionable_alert_and_stays_visible(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("bind-err", 1);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.complete())
+    })
+    .await;
+
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+
+    view.update(cx, |this, cx| {
+        this.listener_addr_input = occupied_addr.to_string();
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("listener-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_error().is_some()
+            && view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let alert = window.find("listener-error");
+        assert_eq!(alert.role(), Some(Role::Alert));
+        assert!(
+            alert.label().is_some_and(|l| l.contains("already in use")),
+            "{:?}",
+            alert.label()
+        );
+        let status = window.find("listener-status");
+        assert_eq!(status.label(), Some("Listener stopped"));
+    })
+    .unwrap();
+
+    drop(occupied);
 }

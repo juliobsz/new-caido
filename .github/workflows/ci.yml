@@ -178,3 +178,30 @@ jobs:
           grep -q "history paged: pages=1 rows=200 .* error=.*unknown exchange state 'corrupt'" "$dir/corrupt.log"
           grep -q 'CHECK FAILED: paging did not read the whole history' "$dir/corrupt.log"
           echo "corrupt second page exited $status as required"
+
+      - name: Smoke desktop HTTP/1.1 capture and reopen
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          exe=./target/debug/workbench-desktop
+          launch() {
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              xvfb-run -a -s "-screen 0 1920x1080x24" "$exe" "$@"
+            else
+              "$exe" "$@"
+            fi
+          }
+          dir="$RUNNER_TEMP/m21-smoke"
+          mkdir -p "$dir"
+          project="$dir/capture.wbproj"
+          launch --smoke-launch --create "$project" --smoke-capture 2>&1 | tee "$dir/capture.log"
+          grep -q 'capture: listening on http://127.0.0.1:' "$dir/capture.log"
+          grep -q 'capture: live history row=0 seq=1 .* POST .*/m2.1/echo?case=binary status=201 .* bytes=256 history_body_chunks=0' "$dir/capture.log"
+          grep -q 'capture: check: Stop while project open released 127.0.0.1:' "$dir/capture.log"
+
+          # Reopen in a fresh desktop process and confirm the captured exchange survives.
+          launch --smoke-launch --open "$project" --smoke-row 0 2>&1 | tee "$dir/reopen.log"
+          grep -q 'history paged: pages=1 rows=1 ' "$dir/reopen.log"
+          grep -q 'selected row=0 seq=1 .* POST .*/m2.1/echo?case=binary status=201 state=complete' "$dir/reopen.log"
+          grep -q 'body window: offset=0x0 len=256 ' "$dir/reopen.log"
+          grep -q '^workbench-desktop: check: paging read 0 body chunks' "$dir/reopen.log"

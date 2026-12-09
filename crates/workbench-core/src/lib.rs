@@ -1,18 +1,26 @@
 //! Headless core library for the HTTP inspection workbench.
 //!
-//! This crate owns UI-independent domain state, notifications and the
-//! deterministic synthetic release fixture ([`fixture`]), and must stay
-//! runnable in test and future CLI processes with no windowing or display
-//! server. Local projects live in [`project`]; HTTP/HTTPS capture is added in
-//! later slices.
+//! This crate owns UI-independent domain state, notifications, local project
+//! storage ([`project`]), paged history browsing ([`browse`]), explicit
+//! loopback HTTP/1.1 capture ([`capture`]) and the deterministic synthetic
+//! release fixture ([`fixture`]), and must stay runnable in test and future
+//! CLI processes with no windowing or display server.
 
 pub mod browse;
+pub mod capture;
 pub mod fixture;
 pub mod project;
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+pub use capture::{
+    CaptureConfig, CaptureError, CaptureEvent, CaptureSessionInfo, CaptureStartJob,
+    CaptureStartOutcome, CaptureStopJob, CaptureStopOutcome, CaptureStopReport, CaptureWake,
+    DEFAULT_DRAIN_TIMEOUT, DEFAULT_LISTEN_ADDR, DEFAULT_MAX_QUEUED_BYTES,
+    DEFAULT_MAX_QUEUED_MESSAGES,
+};
 pub use project::{
     BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness, BodyId, BodyMeta,
     BodyRange, ConnectionId, ConnectionRecord, ConnectionState, DEFAULT_BODY_CHUNK_SIZE,
@@ -24,6 +32,8 @@ pub use project::{
     RevisionId, StartedExchange, StartedResponse, TerminalOutcome,
 };
 
+use capture::ActiveCapture;
+
 /// A project lifecycle step that blocks on disk I/O.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectAction {
@@ -34,20 +44,28 @@ pub enum ProjectAction {
 
 /// Blocking work of one project action, detached from [`WorkbenchCore`] by
 /// [`WorkbenchCore::begin_project_job`] so it can run off the UI thread.
-/// Closing checkpoints the WAL into the database and opening may replay a
-/// large WAL, so either can take seconds.
+/// If a capture listener is active on the outgoing project, it is stopped,
+/// drained and flushed before the project's WAL is checkpointed and closed.
 #[derive(Debug)]
 #[must_use = "run the job and pass its outcome to `finish_project_job`"]
 pub struct ProjectJob {
     previous: Option<Project>,
+    active_capture: Option<ActiveCapture>,
     action: ProjectAction,
 }
 
 impl ProjectJob {
-    /// Closes the previously open project, if any, then creates or opens the
-    /// requested one unless that close failed.
+    /// Stops any active capture listener, closes the previously open project,
+    /// then creates or opens the requested one unless that close failed.
     pub fn run(self) -> ProjectJobOutcome {
-        let closed = self.previous.map(|project| {
+        let (stopped_capture, previous) = match self.active_capture {
+            Some(capture) => {
+                let (project, report) = capture.stop();
+                (Some(report), Some(project))
+            }
+            None => (None, self.previous),
+        };
+        let closed = previous.map(|project| {
             let info = project.info().clone();
             (info, project.close())
         });
@@ -60,6 +78,7 @@ impl ProjectJob {
         };
         ProjectJobOutcome {
             action: self.action,
+            stopped_capture,
             closed,
             opened,
         }
@@ -71,6 +90,7 @@ impl ProjectJob {
 #[derive(Debug)]
 pub struct ProjectJobOutcome {
     action: ProjectAction,
+    stopped_capture: Option<CaptureStopReport>,
     closed: Option<(ProjectInfo, Result<(), ProjectError>)>,
     opened: Option<Result<Project, ProjectError>>,
 }
@@ -108,15 +128,62 @@ impl ProjectState {
 }
 
 /// Lifecycle state of the local capture listener.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ListenerState {
     Stopped,
+    Starting {
+        session_id: u64,
+        requested_addr: SocketAddr,
+    },
+    Listening {
+        session_id: u64,
+        bind_addr: SocketAddr,
+    },
+    Stopping {
+        session_id: u64,
+        bind_addr: SocketAddr,
+    },
 }
 
 impl ListenerState {
-    pub const fn label(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            Self::Stopped => "Listener stopped",
+            Self::Stopped => "Listener stopped".to_string(),
+            Self::Starting { requested_addr, .. } => {
+                format!("Starting listener on {requested_addr}…")
+            }
+            Self::Listening { bind_addr, .. } => format!("Listening on http://{bind_addr}"),
+            Self::Stopping { bind_addr, .. } => format!("Stopping listener on {bind_addr}…"),
+        }
+    }
+
+    pub const fn is_stopped(&self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+
+    pub const fn is_listening(&self) -> bool {
+        matches!(self, Self::Listening { .. })
+    }
+
+    pub const fn is_transitioning(&self) -> bool {
+        matches!(self, Self::Starting { .. } | Self::Stopping { .. })
+    }
+
+    pub const fn bind_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Listening { bind_addr, .. } | Self::Stopping { bind_addr, .. } => {
+                Some(*bind_addr)
+            }
+            Self::Stopped | Self::Starting { .. } => None,
+        }
+    }
+
+    pub const fn session_id(&self) -> Option<u64> {
+        match self {
+            Self::Stopped => None,
+            Self::Starting { session_id, .. }
+            | Self::Listening { session_id, .. }
+            | Self::Stopping { session_id, .. } => Some(*session_id),
         }
     }
 }
@@ -178,6 +245,18 @@ pub enum CoreNotification {
         project_id: ProjectId,
         exchange_id: ExchangeId,
     },
+    ListenerStarted {
+        session_id: u64,
+        bind_addr: SocketAddr,
+    },
+    ListenerStopped {
+        session_id: u64,
+        bind_addr: SocketAddr,
+    },
+    ListenerFailed {
+        session_id: u64,
+        message: String,
+    },
 }
 
 /// Result of draining queued notifications from the core.
@@ -193,6 +272,7 @@ pub struct WorkbenchSnapshot {
     pub window_title: &'static str,
     pub project: ProjectState,
     pub listener: ListenerState,
+    pub listener_error: Option<String>,
     pub filter_query: String,
     pub exchange_count: usize,
     pub empty_history: EmptyHistoryReason,
@@ -204,9 +284,18 @@ pub struct WorkbenchSnapshot {
 #[derive(Debug)]
 pub struct WorkbenchCore {
     project: Option<Project>,
+    /// Identity of the open project, retained while `project` is loaned to an
+    /// active capture session or start/stop transition.
+    open_project_info: Option<ProjectInfo>,
+    last_recovery_report: Option<RecoveryReport>,
+    pre_upgrade_backup: Option<PathBuf>,
     /// Activity of the project job in flight, if any.
     project_job: Option<String>,
     listener: ListenerState,
+    /// Latest capture listener bind or runtime failure, kept visible after stop.
+    listener_error: Option<String>,
+    next_capture_session: u64,
+    capture: Option<ActiveCapture>,
     filter_query: String,
     exchange_count: usize,
     status_line: String,
@@ -234,8 +323,14 @@ impl WorkbenchCore {
         let notification_capacity = capacity.max(1);
         Self {
             project: None,
+            open_project_info: None,
+            last_recovery_report: None,
+            pre_upgrade_backup: None,
             project_job: None,
             listener: ListenerState::Stopped,
+            listener_error: None,
+            next_capture_session: 0,
+            capture: None,
             filter_query: String::new(),
             exchange_count: 0,
             status_line: "Ready. No project open; listener stopped.".to_string(),
@@ -260,7 +355,8 @@ impl WorkbenchCore {
         WorkbenchSnapshot {
             window_title: APP_TITLE,
             project: self.project_state(),
-            listener: self.listener,
+            listener: self.listener.clone(),
+            listener_error: self.listener_error.clone(),
             filter_query: self.filter_query.clone(),
             exchange_count: self.exchange_count,
             empty_history,
@@ -271,18 +367,43 @@ impl WorkbenchCore {
 
     /// Returns the open project's identity, if any.
     pub fn project_info(&self) -> Option<&ProjectInfo> {
-        self.project.as_ref().map(Project::info)
+        self.open_project_info.as_ref()
+    }
+
+    /// Returns the current capture listener state.
+    pub fn listener_state(&self) -> &ListenerState {
+        &self.listener
+    }
+
+    /// Returns the latest listener bind or runtime failure, if any. Stays
+    /// visible after the listener stops until cleared by a successful start or
+    /// project close.
+    pub fn listener_error(&self) -> Option<&str> {
+        self.listener_error.as_deref()
+    }
+
+    /// Records a listener configuration or bind error so it stays visible in
+    /// the snapshot and status line.
+    pub fn record_listener_error(&mut self, err: &CaptureError) {
+        let msg = err.to_string();
+        self.listener_error = Some(msg.clone());
+        self.status_line = msg;
+    }
+
+    /// Whether the listener is currently starting or stopping.
+    pub const fn listener_busy(&self) -> bool {
+        self.listener.is_transitioning()
     }
 
     /// Returns the startup recovery report of the currently open project, if any.
     pub fn last_recovery_report(&self) -> Option<RecoveryReport> {
-        self.project.as_ref().map(Project::recovery_report)
+        self.last_recovery_report
     }
 
     /// Returns the pre-upgrade recoverable backup path if opening the current
     /// project upgraded it from an earlier format version.
     pub fn pre_upgrade_backup(&self) -> Option<&Path> {
-        self.project.as_ref().and_then(Project::pre_upgrade_backup)
+        self.pre_upgrade_backup.as_deref()
     }
 
     fn project_state(&self) -> ProjectState {
@@ -300,6 +421,255 @@ impl WorkbenchCore {
     /// [`begin_project_job`]: Self::begin_project_job
     pub fn project_busy(&self) -> bool {
         self.project_job.is_some()
+    }
+
+    /// Starts one explicit loopback HTTP/1.1 capture listener for the open
+    /// project. Blocks on socket bind and runtime init; a UI runs the same
+    /// steps through [`begin_start_capture`](Self::begin_start_capture).
+    pub fn start_capture(
+        &mut self,
+        config: CaptureConfig,
+    ) -> Result<CaptureSessionInfo, CaptureError> {
+        let job = self.begin_start_capture(config)?;
+        self.finish_start_capture(job.run())
+    }
+
+    /// Stops the active capture listener, drains/cancels active streams,
+    /// flushes committed writes, and releases the bound port while keeping the
+    /// project open. Returns `None` if the listener was already stopped.
+    pub fn stop_capture(&mut self) -> Result<Option<CaptureStopReport>, CaptureError> {
+        let Some(job) = self.begin_stop_capture()? else {
+            return Ok(None);
+        };
+        Ok(Some(self.finish_stop_capture(job.run())))
+    }
+
+    /// Begins starting an explicit loopback HTTP/1.1 listener off the UI
+    /// thread. Run the returned job in the background and apply its outcome
+    /// with [`finish_start_capture`](Self::finish_start_capture).
+    pub fn begin_start_capture(
+        &mut self,
+        config: CaptureConfig,
+    ) -> Result<CaptureStartJob, CaptureError> {
+        if let Some(running) = &self.project_job {
+            return Err(CaptureError::ProjectActionInProgress {
+                running: running.clone(),
+            });
+        }
+        if self.open_project_info.is_none() {
+            let err = CaptureError::NoOpenProject;
+            self.listener_error = Some(err.to_string());
+            self.status_line = err.to_string();
+            return Err(err);
+        }
+        match &self.listener {
+            ListenerState::Listening { bind_addr, .. } => {
+                return Err(CaptureError::AlreadyRunning {
+                    bind_addr: *bind_addr,
+                });
+            }
+            ListenerState::Starting { .. } => {
+                return Err(CaptureError::TransitionInProgress { state: "starting" });
+            }
+            ListenerState::Stopping { .. } => {
+                return Err(CaptureError::TransitionInProgress { state: "stopping" });
+            }
+            ListenerState::Stopped => {}
+        }
+        if let Err(err) = config.validate() {
+            let msg = err.to_string();
+            self.listener_error = Some(msg.clone());
+            self.status_line = msg;
+            return Err(err);
+        }
+        let project = self.project.take().ok_or(CaptureError::NoOpenProject)?;
+        self.next_capture_session = self.next_capture_session.saturating_add(1);
+        let session_id = self.next_capture_session;
+        self.listener = ListenerState::Starting {
+            session_id,
+            requested_addr: config.bind_addr,
+        };
+        self.status_line = format!("Starting HTTP/1.1 listener on {}…", config.bind_addr);
+        Ok(CaptureStartJob {
+            session_id,
+            config,
+            project,
+        })
+    }
+
+    /// Applies the outcome of a [`CaptureStartJob`]. On bind failure, restores
+    /// project ownership, returns the listener to [`ListenerState::Stopped`],
+    /// and retains the actionable error in [`listener_error`](Self::listener_error).
+    pub fn finish_start_capture(
+        &mut self,
+        outcome: CaptureStartOutcome,
+    ) -> Result<CaptureSessionInfo, CaptureError> {
+        match outcome.result {
+            Ok(active) => {
+                let info = active.info();
+                self.listener = ListenerState::Listening {
+                    session_id: info.session_id,
+                    bind_addr: info.bind_addr,
+                };
+                self.listener_error = None;
+                self.capture = Some(active);
+                self.status_line = format!(
+                    "Listening on http://{} (HTTP/1.1 loopback proxy).",
+                    info.bind_addr
+                );
+                self.push_notification(CoreNotification::ListenerStarted {
+                    session_id: info.session_id,
+                    bind_addr: info.bind_addr,
+                });
+                Ok(info)
+            }
+            Err((project, err)) => {
+                self.project = Some(project);
+                self.listener = ListenerState::Stopped;
+                let msg = err.to_string();
+                self.listener_error = Some(msg.clone());
+                self.status_line = msg.clone();
+                self.push_notification(CoreNotification::ListenerFailed {
+                    session_id: outcome.session_id,
+                    message: msg,
+                });
+                Err(err)
+            }
+        }
+    }
+
+    /// Begins stopping the active capture listener off the UI thread. Returns
+    /// `Ok(None)` if the listener is already stopped.
+    pub fn begin_stop_capture(&mut self) -> Result<Option<CaptureStopJob>, CaptureError> {
+        if let Some(running) = &self.project_job {
+            return Err(CaptureError::ProjectActionInProgress {
+                running: running.clone(),
+            });
+        }
+        match &self.listener {
+            ListenerState::Stopped => Ok(None),
+            ListenerState::Starting { .. } => {
+                Err(CaptureError::TransitionInProgress { state: "starting" })
+            }
+            ListenerState::Stopping { .. } => {
+                Err(CaptureError::TransitionInProgress { state: "stopping" })
+            }
+            ListenerState::Listening {
+                session_id,
+                bind_addr,
+            } => {
+                let session_id = *session_id;
+                let bind_addr = *bind_addr;
+                let _ = self.poll_capture_events();
+                let capture = self
+                    .capture
+                    .take()
+                    .expect("listening state owns ActiveCapture");
+                self.listener = ListenerState::Stopping {
+                    session_id,
+                    bind_addr,
+                };
+                self.status_line = format!("Stopping HTTP/1.1 listener on {bind_addr}…");
+                Ok(Some(CaptureStopJob { capture }))
+            }
+        }
+    }
+
+    /// Applies the outcome of a [`CaptureStopJob`], restoring direct project
+    /// ownership, refreshing the exchange count, and keeping any write error
+    /// visible.
+    pub fn finish_stop_capture(&mut self, outcome: CaptureStopOutcome) -> CaptureStopReport {
+        let CaptureStopOutcome { project, report } = outcome;
+        self.exchange_count = project.exchange_count().unwrap_or(self.exchange_count);
+        self.project = Some(project);
+        self.listener = ListenerState::Stopped;
+        if let Some(err) = &report.write_error {
+            self.listener_error = Some(err.clone());
+            self.status_line = format!("Listener stopped after storage error: {err}");
+            self.push_notification(CoreNotification::ListenerFailed {
+                session_id: report.session_id,
+                message: err.clone(),
+            });
+        } else {
+            self.status_line = format!("Stopped listener on http://{}.", report.bind_addr);
+        }
+        self.push_notification(CoreNotification::ListenerStopped {
+            session_id: report.session_id,
+            bind_addr: report.bind_addr,
+        });
+        report
+    }
+
+    /// Takes the coalescing wake handle for the currently active capture
+    /// session so a UI can wait for committed updates without polling.
+    pub fn take_capture_wake(&mut self) -> Option<CaptureWake> {
+        self.capture.as_mut().and_then(ActiveCapture::take_wake)
+    }
+
+    /// Drains committed capture events from the active session into core
+    /// notifications, ignoring any late event from a previous session or
+    /// project. Returns whether any events arrived.
+    pub fn poll_capture_events(&mut self) -> bool {
+        let Some(active) = self.capture.as_ref() else {
+            return false;
+        };
+        let expected_session = active.info().session_id;
+        let expected_project = active.info().project_id;
+        let (events, dropped) = active.drain_events();
+        if events.is_empty() && dropped == 0 {
+            return false;
+        }
+        let mut saw_recorded = false;
+        for event in events {
+            match event {
+                CaptureEvent::ExchangeRecorded {
+                    session_id,
+                    project_id,
+                    exchange_id,
+                    seq,
+                } if session_id == expected_session && project_id == expected_project => {
+                    saw_recorded = true;
+                    self.exchange_count = self.exchange_count.saturating_add(1);
+                    self.push_notification(CoreNotification::ExchangeRecorded {
+                        project_id,
+                        exchange_id,
+                        seq,
+                    });
+                }
+                CaptureEvent::ExchangeUpdated {
+                    session_id,
+                    project_id,
+                    exchange_id,
+                } if session_id == expected_session && project_id == expected_project => {
+                    self.push_notification(CoreNotification::ExchangeUpdated {
+                        project_id,
+                        exchange_id,
+                    });
+                }
+                CaptureEvent::SessionFailed {
+                    session_id,
+                    project_id,
+                    message,
+                } if session_id == expected_session && project_id == expected_project => {
+                    self.listener_error = Some(message.clone());
+                    self.status_line = message.clone();
+                    self.push_notification(CoreNotification::ListenerFailed {
+                        session_id,
+                        message,
+                    });
+                }
+                _ => {
+                    // Late event from an earlier session or project; ignore.
+                }
+            }
+        }
+        if dropped > 0 {
+            self.dropped_notifications = self.dropped_notifications.saturating_add(dropped);
+            if !saw_recorded && let Ok(count) = self.exchange_count() {
+                self.exchange_count = count;
+            }
+        }
+        true
     }
 
     /// Creates a schema v1 project at `path` and makes it the open project.
@@ -333,7 +703,8 @@ impl WorkbenchCore {
     }
 
     /// Starts a project action without blocking. The returned job owns the
-    /// open project, if any; run it on a background thread and pass its
+    /// open project (and any active capture listener, which it stops and
+    /// flushes before closing); run it on a background thread and pass its
     /// outcome to [`finish_project_job`](Self::finish_project_job). Until
     /// then the snapshot reports [`ProjectState::Busy`] and further project
     /// actions are refused with [`ProjectError::ActionInProgress`].
@@ -341,6 +712,13 @@ impl WorkbenchCore {
         if let Some(running) = &self.project_job {
             let err = ProjectError::ActionInProgress {
                 running: running.clone(),
+            };
+            self.status_line = err.to_string();
+            return Err(err);
+        }
+        if self.listener.is_transitioning() {
+            let err = ProjectError::ActionInProgress {
+                running: self.listener.label(),
             };
             self.status_line = err.to_string();
             return Err(err);
@@ -354,13 +732,27 @@ impl WorkbenchCore {
                 None => "Closing…".to_string(),
             },
         };
-        if self.project.is_some() || !matches!(action, ProjectAction::Close) {
+        if self.open_project_info.is_some() || !matches!(action, ProjectAction::Close) {
             self.status_line = activity.clone();
         }
+        let active_capture = if let Some(capture) = self.capture.take() {
+            let info = capture.info();
+            self.listener = ListenerState::Stopping {
+                session_id: info.session_id,
+                bind_addr: info.bind_addr,
+            };
+            Some(capture)
+        } else {
+            None
+        };
         self.project_job = Some(activity);
+        self.open_project_info = None;
+        self.last_recovery_report = None;
+        self.pre_upgrade_backup = None;
         self.exchange_count = 0;
         Ok(ProjectJob {
             previous: self.project.take(),
+            active_capture,
             action,
         })
     }
@@ -377,9 +769,28 @@ impl WorkbenchCore {
         self.project_job = None;
         let ProjectJobOutcome {
             action,
+            stopped_capture,
             closed,
             opened,
         } = outcome;
+        if let Some(report) = stopped_capture {
+            self.listener = ListenerState::Stopped;
+            self.push_notification(CoreNotification::ListenerStopped {
+                session_id: report.session_id,
+                bind_addr: report.bind_addr,
+            });
+            if let Some(err) = report.write_error {
+                self.listener_error = Some(err.clone());
+                self.push_notification(CoreNotification::ListenerFailed {
+                    session_id: report.session_id,
+                    message: err,
+                });
+            } else {
+                self.listener_error = None;
+            }
+        } else if closed.is_some() {
+            self.listener_error = None;
+        }
         let mut closed_info = None;
         if let Some((info, result)) = closed {
             self.push_notification(CoreNotification::ProjectClosed {
@@ -405,6 +816,7 @@ impl WorkbenchCore {
                 let info = project.info().clone();
                 let count = project.exchange_count().unwrap_or(0);
                 let recovery = project.recovery_report();
+                let backup = project.pre_upgrade_backup().map(Path::to_path_buf);
                 self.status_line = if recovery.recovered_any() {
                     format!(
                         "{} project {} · ID {} · format v{} · recovered {} interrupted exchange(s)",
@@ -435,6 +847,10 @@ impl WorkbenchCore {
                     id: info.id.clone(),
                 });
                 self.exchange_count = count;
+                self.open_project_info = Some(info.clone());
+                self.last_recovery_report = Some(recovery);
+                self.pre_upgrade_backup = backup;
+                self.listener_error = None;
                 self.project = Some(project);
                 Ok(Some(info))
             }
@@ -447,9 +863,19 @@ impl WorkbenchCore {
     }
 
     /// Opens a separate read-only WAL connection to the active project for
-    /// concurrent snapshot reads (ADR 0002).
+    /// concurrent snapshot reads (ADR 0002). Works even while capture owns the
+    /// project writer.
     pub fn open_reader(&self) -> Result<ProjectReader, ProjectError> {
-        self.project_ref()?.open_reader()
+        if let Some(running) = &self.project_job {
+            return Err(ProjectError::ActionInProgress {
+                running: running.clone(),
+            });
+        }
+        let info = self
+            .open_project_info
+            .as_ref()
+            .ok_or(ProjectError::NoOpenProject)?;
+        Project::open_reader_for_info(info)
     }
 
     /// Starts a new active connection record in the open project.
@@ -554,12 +980,18 @@ impl WorkbenchCore {
 
     /// Returns the number of exchanges stored in the open project.
     pub fn exchange_count(&self) -> Result<usize, ProjectError> {
-        self.project_ref()?.exchange_count()
+        match &self.project {
+            Some(project) if self.project_job.is_none() => project.exchange_count(),
+            _ => self.open_reader()?.exchange_count(),
+        }
     }
 
     /// Reads one connection record from the open project.
     pub fn read_connection(&self, id: ConnectionId) -> Result<ConnectionRecord, ProjectError> {
-        self.project_ref()?.read_connection(id)
+        match &self.project {
+            Some(project) if self.project_job.is_none() => project.read_connection(id),
+            _ => self.open_reader()?.read_connection(id),
+        }
     }
 
     /// Lists exchange summaries ordered by monotonic insertion sequence.
@@ -569,23 +1001,37 @@ impl WorkbenchCore {
         limit: Option<usize>,
         cursor_seq: Option<i64>,
     ) -> Result<Vec<ExchangeSummary>, ProjectError> {
-        self.project_ref()?.list_exchanges(order, limit, cursor_seq)
+        match &self.project {
+            Some(project) if self.project_job.is_none() => {
+                project.list_exchanges(order, limit, cursor_seq)
+            }
+            _ => self.open_reader()?.list_exchanges(order, limit, cursor_seq),
+        }
     }
 
     /// Reads exchange metadata, request revision and optional response revision
     /// without loading body chunk bytes.
     pub fn read_exchange(&self, exchange_id: ExchangeId) -> Result<ExchangeDetail, ProjectError> {
-        self.project_ref()?.read_exchange(exchange_id)
+        match &self.project {
+            Some(project) if self.project_job.is_none() => project.read_exchange(exchange_id),
+            _ => self.open_reader()?.read_exchange(exchange_id),
+        }
     }
 
     /// Reads body metadata independently of its chunk bytes.
     pub fn read_body_meta(&self, body_id: BodyId) -> Result<BodyMeta, ProjectError> {
-        self.project_ref()?.read_body_meta(body_id)
+        match &self.project {
+            Some(project) if self.project_job.is_none() => project.read_body_meta(body_id),
+            _ => self.open_reader()?.read_body_meta(body_id),
+        }
     }
 
     /// Lists chunk offsets and lengths for a body without reading chunk bytes.
     pub fn list_body_chunks(&self, body_id: BodyId) -> Result<Vec<BodyChunkMeta>, ProjectError> {
-        self.project_ref()?.list_body_chunks(body_id)
+        match &self.project {
+            Some(project) if self.project_job.is_none() => project.list_body_chunks(body_id),
+            _ => self.open_reader()?.list_body_chunks(body_id),
+        }
     }
 
     /// Reads an ordered byte range `[offset, offset + len)` clamped to the
@@ -596,22 +1042,23 @@ impl WorkbenchCore {
         offset: u64,
         len: usize,
     ) -> Result<BodyRange, ProjectError> {
-        self.project_ref()?.read_body_range(body_id, offset, len)
-    }
-
-    fn project_ref(&self) -> Result<&Project, ProjectError> {
-        if let Some(running) = &self.project_job {
-            return Err(ProjectError::ActionInProgress {
-                running: running.clone(),
-            });
+        match &self.project {
+            Some(project) if self.project_job.is_none() => {
+                project.read_body_range(body_id, offset, len)
+            }
+            _ => self.open_reader()?.read_body_range(body_id, offset, len),
         }
-        self.project.as_ref().ok_or(ProjectError::NoOpenProject)
     }
 
     fn project_mut(&mut self) -> Result<&mut Project, ProjectError> {
         if let Some(running) = &self.project_job {
             return Err(ProjectError::ActionInProgress {
                 running: running.clone(),
+            });
+        }
+        if self.listener != ListenerState::Stopped {
+            return Err(ProjectError::ActionInProgress {
+                running: self.listener.label(),
             });
         }
         self.project.as_mut().ok_or(ProjectError::NoOpenProject)
