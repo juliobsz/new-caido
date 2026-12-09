@@ -377,6 +377,7 @@ fn stale_results_are_discarded_and_empty_bodies_stay_distinct() {
         before_seq: None,
         limit: 10,
         filter: HistoryFilter::default(),
+        response_watermark: None,
     };
     let result = foreign.run(&reader);
     assert_eq!(session.accept_page(foreign, result), Accepted::Stale);
@@ -782,7 +783,7 @@ fn failed_refill_stays_visible_at_its_rows_and_is_not_reissued_on_repaint() {
         "retry already in flight"
     );
     let mut changed = requests[0].run(&reader).unwrap();
-    changed.pop();
+    changed.rows.pop();
     session.accept_page(requests[0].clone(), Ok(changed));
     assert!(
         session
@@ -975,44 +976,148 @@ fn filtered_history_queries_seek_field_indexes() {
     let dir = TempDir::new("filter-plans");
     let project = Project::create(dir.0.join("history.wbproj")).unwrap();
     let mut reader = project.open_reader().unwrap();
-    for (text, expected, term) in [
+    for (text, expected, terms) in [
         (
             "method=POST",
-            "idx_exchanges_method_seq",
-            Value::Text("POST".into()),
+            Some("idx_exchanges_method_seq"),
+            vec![Value::Text("POST".into())],
         ),
         (
             "host=probe.test",
-            "idx_exchanges_host_seq",
-            Value::Text("probe.test".into()),
+            Some("idx_exchanges_host_seq"),
+            vec![Value::Text("probe.test".into())],
         ),
         (
             "status=200",
-            "idx_exchanges_status_seq",
-            Value::Integer(200),
+            Some("idx_exchanges_status_seq"),
+            vec![Value::Integer(200), Value::Integer(80)],
+        ),
+        (
+            "method=POST and host=probe.test and status=200",
+            None,
+            vec![
+                Value::Text("POST".into()),
+                Value::Text("probe.test".into()),
+                Value::Integer(200),
+                Value::Integer(80),
+            ],
         ),
     ] {
         let filter = HistoryFilter::parse(text).unwrap();
-        let sql = format!(
-            "EXPLAIN QUERY PLAN {}",
-            history_query(ListOrder::Descending, true, &filter)
-        );
-        let mut stmt = reader.connection_mut().prepare(&sql).unwrap();
-        let plan: Vec<String> = stmt
-            .query_map(rusqlite::params![25, 1000, term], |row| row.get(3))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert!(
-            plan.iter()
-                .any(|step| step.starts_with("SEARCH e USING INDEX")
-                    && step.contains(expected)
-                    && step.contains("seq<?")),
-            "{plan:?}"
-        );
-        assert!(
-            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
-            "{plan:?}"
-        );
+        for cursor in [false, true] {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                history_query(
+                    ListOrder::Descending,
+                    cursor,
+                    &filter,
+                    filter.status.is_some()
+                )
+            );
+            let mut stmt = reader.connection_mut().prepare(&sql).unwrap();
+            let mut values = vec![Value::Integer(25)];
+            if cursor {
+                values.push(Value::Integer(1000));
+            }
+            values.extend(terms.iter().cloned());
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(values), |row| row.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                plan.iter().any(
+                    |step| step.starts_with("SEARCH e USING INDEX idx_exchanges_")
+                        && expected.is_none_or(|index| step.contains(index))
+                        && (!cursor || step.contains("seq<?"))
+                ),
+                "{plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+        }
     }
+}
+
+#[test]
+fn status_membership_stays_pinned_until_live_requery() {
+    let dir = TempDir::new("late-status");
+    let mut project = Project::create(dir.0.join("history.wbproj")).unwrap();
+    let oldest = store_exchange(&mut project, "/oldest", Some(b"old"), None);
+    let pending = project
+        .begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "POST".into(),
+            authority: "Probe.TEST:8443".into(),
+            path: "/pending".into(),
+            protocol_version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            fidelity: HeaderFidelity::ParsedFields,
+            started_at_ms: 1,
+            body: None,
+        })
+        .unwrap();
+    let newest = store_exchange(&mut project, "/newest", Some(b"new"), None);
+    let mut reader = project.open_reader().unwrap();
+    let probe = ReadProbe::attach(&mut reader);
+    probe.deny_body_chunks(true);
+    let filter = HistoryFilter::parse("host=probe.test and status=200").unwrap();
+    let mut browse = BrowseSession::with_filter(1, project.info().id.clone(), 1, filter.clone());
+    let first_page = browse.next_page_request().unwrap();
+    let rows = first_page.run(&reader);
+    browse.accept_page(first_page, rows);
+    assert_eq!(browse.row(0).unwrap().id, newest.exchange_id);
+
+    project
+        .begin_response(
+            pending.exchange_id,
+            &NewResponse {
+                status_code: 200,
+                reason_phrase: None,
+                protocol_version: "HTTP/1.1".into(),
+                headers: Vec::new(),
+                fidelity: HeaderFidelity::ParsedFields,
+                recorded_at_ms: 2,
+                body: None,
+            },
+        )
+        .unwrap();
+
+    page_all(&mut browse, &reader, |_| {});
+    assert_eq!(browse.row_count(), 2);
+    assert_eq!(browse.row(1).unwrap().id, oldest.exchange_id);
+    let refresh = browse.live_refresh_request(&[]).unwrap();
+    let changes = refresh.run(&reader);
+    assert!(browse.accept_live_refresh(refresh, changes).1.requery);
+
+    let mut fresh = BrowseSession::with_filter(2, project.info().id.clone(), 1, filter);
+    page_all(&mut fresh, &reader, |_| {});
+    assert_eq!(fresh.row_count(), 3);
+    assert_eq!(fresh.row(1).unwrap().id, pending.exchange_id);
+    assert_eq!(probe.counts().2, 0);
+}
+
+#[test]
+fn opening_existing_project_installs_host_index_without_format_change() {
+    let dir = TempDir::new("existing-host-index");
+    let path = dir.0.join("history.wbproj");
+    let mut project = Project::create(&path).unwrap();
+    let existing = store_exchange(&mut project, "/stored", None, None);
+    let format = project.info().format_version;
+    project.close().unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("DROP INDEX idx_exchanges_host_seq")
+        .unwrap();
+    drop(raw);
+
+    let project = Project::open(&path).unwrap();
+    assert_eq!(project.info().format_version, format);
+    let reader = project.open_reader().unwrap();
+    let filter = HistoryFilter::parse("host=PROBE.TEST").unwrap();
+    let mut browse = BrowseSession::with_filter(1, project.info().id.clone(), 25, filter);
+    page_all(&mut browse, &reader, |_| {});
+    assert_eq!(browse.row(0).unwrap().id, existing.exchange_id);
 }

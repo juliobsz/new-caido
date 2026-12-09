@@ -56,7 +56,7 @@ pub use exchange::{
 };
 pub use storage::{LOCK_SUFFIX, is_user_private};
 
-use exchange::{REQUIRED_V2_TABLES, ReadCounters, SCHEMA_V2_EXTENSIONS};
+use exchange::{HistoryBounds, REQUIRED_V2_TABLES, ReadCounters, SCHEMA_V2_EXTENSIONS};
 use inspect::{Verdict, sidecar};
 use storage::WriterLock;
 
@@ -389,7 +389,10 @@ impl ProjectReader {
             &self.info.path,
             order,
             limit,
-            cursor_seq,
+            HistoryBounds {
+                seq: cursor_seq,
+                response: None,
+            },
             &HistoryFilter::default(),
             &self.counters,
         )
@@ -399,7 +402,8 @@ impl ProjectReader {
         &self,
         order: ListOrder,
         limit: usize,
-        cursor: Option<i64>,
+        seq: Option<i64>,
+        response: Option<i64>,
         filter: &HistoryFilter,
     ) -> Result<Vec<ExchangeSummary>, ProjectError> {
         exchange::list_exchanges(
@@ -407,9 +411,30 @@ impl ProjectReader {
             &self.info.path,
             order,
             Some(limit),
-            cursor,
+            HistoryBounds { seq, response },
             filter,
             &self.counters,
+        )
+    }
+
+    pub(crate) fn response_watermark(&self) -> Result<i64, ProjectError> {
+        exchange::response_watermark(&self.conn, &self.info.path)
+    }
+
+    pub(crate) fn has_late_status_match(
+        &self,
+        filter: &HistoryFilter,
+        after_revision: i64,
+        through_revision: i64,
+        through_seq: i64,
+    ) -> Result<bool, ProjectError> {
+        exchange::has_late_status_match(
+            &self.conn,
+            &self.info.path,
+            filter,
+            after_revision,
+            through_revision,
+            through_seq,
         )
     }
 
@@ -763,7 +788,10 @@ impl Project {
             &self.info.path,
             order,
             limit,
-            cursor_seq,
+            HistoryBounds {
+                seq: cursor_seq,
+                response: None,
+            },
             &HistoryFilter::default(),
             &self.counters,
         )

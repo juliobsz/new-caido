@@ -1870,10 +1870,15 @@ pub(crate) fn ensure_history_host_index(
 
 #[cfg(test)]
 pub(crate) fn list_exchanges_query(order: ListOrder, with_cursor: bool) -> String {
-    history_query(order, with_cursor, &HistoryFilter::default())
+    history_query(order, with_cursor, &HistoryFilter::default(), false)
 }
 
-pub(crate) fn history_query(order: ListOrder, with_cursor: bool, filter: &HistoryFilter) -> String {
+pub(crate) fn history_query(
+    order: ListOrder,
+    with_cursor: bool,
+    filter: &HistoryFilter,
+    bounded_status: bool,
+) -> String {
     const COLUMNS: &str = "SELECT
              e.id, e.seq, e.connection_id, e.stream_id, e.method, e.authority, e.path,
              e.status_code, e.started_at_ms, e.ended_at_ms, e.duration_ms,
@@ -1904,6 +1909,14 @@ pub(crate) fn history_query(order: ListOrder, with_cursor: bool, filter: &Histor
     if filter.status.is_some() {
         bind("e.status_code =");
     }
+    if bounded_status {
+        bind(
+            "EXISTS (SELECT 1 FROM message_revisions original
+            WHERE original.exchange_id = e.id AND original.direction = 'response'
+                AND original.source_revision_id IS NULL AND original.id <=",
+        );
+        predicates.last_mut().unwrap().push(')');
+    }
     if filter.impossible {
         predicates.push("0".into());
     }
@@ -1915,12 +1928,18 @@ pub(crate) fn history_query(order: ListOrder, with_cursor: bool, filter: &Histor
     format!("{COLUMNS}{condition} ORDER BY e.seq {direction} LIMIT ?1")
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HistoryBounds {
+    pub seq: Option<i64>,
+    pub response: Option<i64>,
+}
+
 pub(crate) fn list_exchanges(
     conn: &Connection,
     path: &Path,
     order: ListOrder,
     limit: Option<usize>,
-    cursor_seq: Option<i64>,
+    bounds: HistoryBounds,
     filter: &HistoryFilter,
     counters: &ReadCounters,
 ) -> Result<Vec<ExchangeSummary>, ProjectError> {
@@ -1933,7 +1952,7 @@ pub(crate) fn list_exchanges(
     };
     use rusqlite::ToSql;
     let mut values: Vec<&dyn ToSql> = vec![&limit_sql];
-    if let Some(ref cursor) = cursor_seq {
+    if let Some(ref cursor) = bounds.seq {
         values.push(cursor);
     }
     if let Some(ref method) = filter.method {
@@ -1945,7 +1964,15 @@ pub(crate) fn list_exchanges(
     if let Some(ref status) = filter.status {
         values.push(status);
     }
-    let query = history_query(order, cursor_seq.is_some(), filter);
+    if let Some(ref response) = bounds.response {
+        values.push(response);
+    }
+    let query = history_query(
+        order,
+        bounds.seq.is_some(),
+        filter,
+        bounds.response.is_some(),
+    );
     let mut stmt = conn.prepare(&query).map_err(sql)?;
     let mut rows = stmt
         .query(rusqlite::params_from_iter(values))
@@ -1959,6 +1986,53 @@ pub(crate) fn list_exchanges(
     snapshot.finish(path)?;
     bump(&counters.summary_rows, summaries.len() as u64);
     Ok(summaries)
+}
+
+/// Revision IDs are assigned in the same write transaction as response status.
+pub(crate) fn response_watermark(conn: &Connection, path: &Path) -> Result<i64, ProjectError> {
+    conn.query_row(
+        "SELECT coalesce(max(id), 0) FROM message_revisions",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|err| ProjectError::sqlite(path, err))
+}
+
+/// Finds a newly eligible status match older than the part of history already
+/// presented. The revision range bounds the scan to changes since the last poll.
+pub(crate) fn has_late_status_match(
+    conn: &Connection,
+    path: &Path,
+    filter: &HistoryFilter,
+    after_revision: i64,
+    through_revision: i64,
+    through_seq: i64,
+) -> Result<bool, ProjectError> {
+    if filter.impossible || after_revision >= through_revision {
+        return Ok(false);
+    }
+    let query = format!(
+        "SELECT EXISTS (
+            SELECT 1 FROM message_revisions r CROSS JOIN exchanges e ON e.id = r.exchange_id
+            WHERE r.id > ?1 AND r.id <= ?2 AND r.direction = 'response'
+              AND r.source_revision_id IS NULL AND e.seq <= ?3
+              AND r.status_code = ?4 AND (?5 IS NULL OR e.method = ?5)
+              AND (?6 IS NULL OR ({HISTORY_HOST}) = ?6)
+         )"
+    );
+    conn.query_row(
+        &query,
+        params![
+            after_revision,
+            through_revision,
+            through_seq,
+            filter.status,
+            filter.method,
+            filter.host
+        ],
+        |row| row.get(0),
+    )
+    .map_err(|err| ProjectError::sqlite(path, err))
 }
 
 /// Reads exchange summary rows for specific exchange IDs without touching

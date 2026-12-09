@@ -61,17 +61,33 @@ pub struct PageRequest {
     pub before_seq: Option<i64>,
     pub limit: usize,
     pub filter: HistoryFilter,
+    response_watermark: Option<i64>,
+}
+
+/// A page and the response revision bound used to determine its membership.
+pub struct HistoryPage {
+    pub rows: Vec<ExchangeSummary>,
+    response_watermark: Option<i64>,
 }
 
 impl PageRequest {
-    /// Reads the page. Touches summary rows only, never body chunks.
-    pub fn run(&self, reader: &ProjectReader) -> Result<Vec<ExchangeSummary>, ProjectError> {
-        reader.list_filtered_history(
+    /// Reads the page. Touches summary and response index rows, never body chunks.
+    pub fn run(&self, reader: &ProjectReader) -> Result<HistoryPage, ProjectError> {
+        let response_watermark = match (self.filter.status, self.response_watermark) {
+            (Some(_), None) => Some(reader.response_watermark()?),
+            (_, watermark) => watermark,
+        };
+        let rows = reader.list_filtered_history(
             ListOrder::Descending,
             self.limit,
             self.before_seq,
+            response_watermark,
             &self.filter,
-        )
+        )?;
+        Ok(HistoryPage {
+            rows,
+            response_watermark,
+        })
     }
 }
 
@@ -85,6 +101,7 @@ pub struct LiveRefreshRequest {
     pub limit: usize,
     pub refresh_ids: Vec<ExchangeId>,
     pub filter: HistoryFilter,
+    checked_response: Option<i64>,
 }
 
 /// Summaries returned by [`LiveRefreshRequest::run`].
@@ -96,6 +113,8 @@ pub struct LiveRefreshResult {
     pub has_more: bool,
     /// Refreshed summaries for `refresh_ids`.
     pub updated: Vec<ExchangeSummary>,
+    checked_response: Option<i64>,
+    requery: bool,
 }
 
 /// Summary of changes applied by [`BrowseSession::accept_live_refresh`].
@@ -107,16 +126,29 @@ pub struct LiveRefreshOutcome {
     pub updated_selected: bool,
     /// Whether another refresh batch should be requested immediately.
     pub has_more: bool,
+    /// A response made an exchange behind the live cursor match the query.
+    pub requery: bool,
 }
 
 impl LiveRefreshRequest {
     /// Runs the live refresh. Touches `exchanges` summary rows only, never
     /// headers or body chunks.
     pub fn run(&self, reader: &ProjectReader) -> Result<LiveRefreshResult, ProjectError> {
+        let checked_response = self
+            .checked_response
+            .map(|_| reader.response_watermark())
+            .transpose()?;
+        let requery = match (self.checked_response, checked_response, self.after_seq) {
+            (Some(previous), Some(current), Some(seq)) => {
+                reader.has_late_status_match(&self.filter, previous, current, seq)?
+            }
+            _ => false,
+        };
         let arrivals = reader.list_filtered_history(
             ListOrder::Ascending,
             self.limit,
             self.after_seq,
+            checked_response,
             &self.filter,
         )?;
         let has_more = arrivals.len() >= self.limit;
@@ -125,6 +157,8 @@ impl LiveRefreshRequest {
             arrivals,
             has_more,
             updated,
+            checked_response,
+            requery,
         })
     }
 }
@@ -334,6 +368,8 @@ pub struct BrowseSession {
     /// 0-based row index within `pages` of every resident paged exchange.
     paged_index: HashMap<ExchangeId, usize>,
     high_water: Option<i64>,
+    response_watermark: Option<i64>,
+    checked_response: Option<i64>,
     exhausted: bool,
     appending: Option<PageRequest>,
     refilling: Vec<PageRequest>,
@@ -391,6 +427,8 @@ impl BrowseSession {
             paged_row_count: 0,
             paged_index: HashMap::new(),
             high_water: None,
+            response_watermark: None,
+            checked_response: None,
             exhausted: false,
             appending: None,
             refilling: Vec::new(),
@@ -433,6 +471,7 @@ impl BrowseSession {
             before_seq: self.pages.last().map(|p| p.last_seq),
             limit: self.page_size,
             filter: self.filter.clone(),
+            response_watermark: self.response_watermark,
         };
         self.appending = Some(request.clone());
         Some(request)
@@ -465,6 +504,7 @@ impl BrowseSession {
                         before_seq: slot.before_seq,
                         limit: self.page_size,
                         filter: self.filter.clone(),
+                        response_watermark: self.response_watermark,
                     };
                     self.refilling.push(request.clone());
                     requests.push(request);
@@ -506,6 +546,7 @@ impl BrowseSession {
                 before_seq: slot.before_seq,
                 limit: self.page_size,
                 filter: self.filter.clone(),
+                response_watermark: self.response_watermark,
             };
             self.refilling.push(request.clone());
             requests.push(request);
@@ -530,7 +571,7 @@ impl BrowseSession {
     pub fn accept_page(
         &mut self,
         request: PageRequest,
-        result: Result<Vec<ExchangeSummary>, ProjectError>,
+        result: Result<HistoryPage, ProjectError>,
     ) -> Accepted {
         let appended = self.appending.as_ref() == Some(&request);
         let refill = self.refilling.iter().position(|r| r == &request);
@@ -544,7 +585,10 @@ impl BrowseSession {
         if let Some(position) = refill {
             self.refilling.swap_remove(position);
         }
-        let page = match result {
+        let HistoryPage {
+            rows: page,
+            response_watermark,
+        } = match result {
             Ok(page) => page,
             Err(err) => {
                 self.fail_page(request, appended, err.to_string());
@@ -566,6 +610,8 @@ impl BrowseSession {
         }
         if appended {
             if request.page == 0 {
+                self.response_watermark = response_watermark;
+                self.checked_response = response_watermark;
                 self.high_water = page.first().map(|r| r.seq);
                 if let Some(hw) = self.high_water {
                     self.live_high_water = Some(self.live_high_water.map_or(hw, |cur| cur.max(hw)));
@@ -654,6 +700,7 @@ impl BrowseSession {
             limit: self.page_size,
             filter: self.filter.clone(),
             refresh_ids,
+            checked_response: self.checked_response,
         };
         self.live_in_flight = Some(request.clone());
         Some(request)
@@ -675,6 +722,16 @@ impl BrowseSession {
         let Ok(res) = result else {
             return (Accepted::Applied, LiveRefreshOutcome::default());
         };
+        self.checked_response = res.checked_response;
+        if res.requery {
+            return (
+                Accepted::Applied,
+                LiveRefreshOutcome {
+                    requery: true,
+                    ..LiveRefreshOutcome::default()
+                },
+            );
+        }
         let mut prepended = 0usize;
         for row in res.arrivals {
             if self.live_high_water.is_some_and(|hw| row.seq <= hw)
@@ -708,6 +765,7 @@ impl BrowseSession {
                 prepended,
                 updated_selected,
                 has_more: res.has_more,
+                requery: false,
             },
         )
     }
