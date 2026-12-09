@@ -1,0 +1,8 @@
+sqlite 3.53.4
+  plan: SCAN CONSTANT ROW
+  plan: SCALAR SUBQUERY 2
+  plan: SCAN c
+  plan: CORRELATED SCALAR SUBQUERY 1
+  plan: SEARCH p USING PRIMARY KEY (body_id=? AND offset<?)
+N=  1000 chunks: 16f364c      0.9 ms   2011450       0.5 ms
+N= 16000 chunks: 16f364c     17.2 ms   2011450       7.3 ms

@@ -1,61 +1,61 @@
-work dir: C:\Users\Julio\AppData\Local\Temp\m42-product-13632
-[PASS] [api] P1.0 backup_to under live writer: valid snapshot at an acknowledged boundary: 82 ms, writer commits during=23, max writer gap=5 ms, Ok((Some(270390), 162))
-[PASS] [api] P1.1 backup_to under live writer: valid snapshot at an acknowledged boundary: 76 ms, writer commits during=18, max writer gap=11 ms, Ok((Some(1536311), 162))
-[PASS] [api] P1.2 backup_to under live writer: valid snapshot at an acknowledged boundary: 118 ms, writer commits during=32, max writer gap=8 ms, Ok((Some(2806324), 162))
-[PASS] [api] P1.3 backup_to under live writer: valid snapshot at an acknowledged boundary: 93 ms, writer commits during=28, max writer gap=5 ms, Ok((Some(4236110), 162))
-[PASS] [api] P1.4 backup_to under live writer: valid snapshot at an acknowledged boundary: 107 ms, writer commits during=32, max writer gap=4 ms, Ok((Some(5588068), 162))
-[PASS] [api] P1.5 backup_to under live writer: valid snapshot at an acknowledged boundary: 135 ms, writer commits during=41, max writer gap=4 ms, Ok((Some(7030140), 162))
+work dir: C:\Users\Julio\AppData\Local\Temp\m42-product-4012
+[PASS] [api] P1.0 backup_to under live writer: valid snapshot at an acknowledged boundary: 115 ms, writer commits during=25, max writer gap=8 ms, Ok((Some(270090), 162))
+[PASS] [api] P1.1 backup_to under live writer: valid snapshot at an acknowledged boundary: 80 ms, writer commits during=17, max writer gap=6 ms, Ok((Some(1286114), 162))
+[PASS] [api] P1.2 backup_to under live writer: valid snapshot at an acknowledged boundary: 81 ms, writer commits during=18, max writer gap=6 ms, Ok((Some(2277544), 162))
+[PASS] [api] P1.3 backup_to under live writer: valid snapshot at an acknowledged boundary: 79 ms, writer commits during=18, max writer gap=6 ms, Ok((Some(3268974), 162))
+[PASS] [api] P1.4 backup_to under live writer: valid snapshot at an acknowledged boundary: 126 ms, writer commits during=27, max writer gap=8 ms, Ok((Some(4330341), 162))
+[PASS] [api] P1.5 backup_to under live writer: valid snapshot at an acknowledged boundary: 107 ms, writer commits during=23, max writer gap=6 ms, Ok((Some(5415997), 162))
 [PASS] [api] P1 published backups are user-private: ["p1-0.wbproj", "p1-1.wbproj", "p1-2.wbproj", "p1-3.wbproj", "p1-4.wbproj", "p1-5.wbproj"]
 [PASS] [api] P1 leaves no stage directories behind: []
-[PASS] [api] P3 backup_to → existing project: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\collide\existing.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=true
-[PASS] [api] P3 restore_backup → existing project: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\collide\existing.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=true
-[PASS] [api] P3 backup_to → foreign file: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\collide\notes.txt already exists. Choose a new file name, or use Open for an existing project.; preserved=true
-[PASS] [api] P3 restore_backup → foreign file: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\collide\notes.txt already exists. Choose a new file name, or use Open for an existing project.; preserved=true
-[PASS] [api] P3 backup_to → stale -wal only: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\collide\stale-wal.wbproj-wal already exists. Choose a new file name, or use Open for an existing project.; preserved=true
-[PASS] [api] P3 restore_backup → stale -wal only: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\collide\stale-wal.wbproj-wal already exists. Choose a new file name, or use Open for an existing project.; preserved=true
-[PASS] [api] P3 backup_to → stale .lock only: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\collide\stale-lock.wbproj.lock already exists. Choose a new file name, or use Open for an existing project.; preserved=true
-[PASS] [api] P3 restore_backup → stale .lock only: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\collide\stale-lock.wbproj.lock already exists. Choose a new file name, or use Open for an existing project.; preserved=true
-[PASS] [api] P3 backup_to → live source path: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\src\live.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=false
-[PASS] [api] P3 restore_backup → live source path: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\src\live.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=false
+[PASS] [api] P3 backup_to → existing project: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\collide\existing.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=true
+[PASS] [api] P3 restore_backup → existing project: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\collide\existing.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=true
+[PASS] [api] P3 backup_to → foreign file: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\collide\notes.txt already exists. Choose a new file name, or use Open for an existing project.; preserved=true
+[PASS] [api] P3 restore_backup → foreign file: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\collide\notes.txt already exists. Choose a new file name, or use Open for an existing project.; preserved=true
+[PASS] [api] P3 backup_to → stale -wal only: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\collide\stale-wal.wbproj-wal already exists. Choose a new file name, or use Open for an existing project.; preserved=true
+[PASS] [api] P3 restore_backup → stale -wal only: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\collide\stale-wal.wbproj-wal already exists. Choose a new file name, or use Open for an existing project.; preserved=true
+[PASS] [api] P3 backup_to → stale .lock only: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\collide\stale-lock.wbproj.lock already exists. Choose a new file name, or use Open for an existing project.; preserved=true
+[PASS] [api] P3 restore_backup → stale .lock only: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\collide\stale-lock.wbproj.lock already exists. Choose a new file name, or use Open for an existing project.; preserved=true
+[PASS] [api] P3 backup_to → live source path: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\src\live.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=false
+[PASS] [api] P3 restore_backup → live source path: refused, destination folder unchanged: AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\src\live.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=false
 [PASS] [api] P3 backup_to → sidecar-like name: refused, destination folder unchanged: InvalidArgument: Invalid argument: choose a file name that is not a project sidecar.; preserved=true
 [PASS] [api] P3 restore_backup → sidecar-like name: refused, destination folder unchanged: InvalidArgument: Invalid argument: choose a file name that is not a project sidecar.; preserved=true
-[PASS] [api] P3 backup_to → missing folder: refused, destination folder unchanged: NotFound: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\collide\missing does not exist.; preserved=true
-[PASS] [api] P3 restore_backup → missing folder: refused, destination folder unchanged: NotFound: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\collide\missing does not exist.; preserved=true
+[PASS] [api] P3 backup_to → missing folder: refused, destination folder unchanged: NotFound: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\collide\missing does not exist.; preserved=true
+[PASS] [api] P3 restore_backup → missing folder: refused, destination folder unchanged: NotFound: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\collide\missing does not exist.; preserved=true
 [PASS] [api] P3 existing project still opens with its exchange: Ok(1)
 [PASS] [api] P4 restore_backup from the live project path refused: InvalidArgument: Invalid argument: restore requires a standalone backup file; use Back up on an open project.
 [PASS] [api] P4 restore_backup from a backup with a sidecar beside it refused: InvalidArgument: Invalid argument: restore requires a standalone backup file; use Back up on an open project.
-[PASS] [fault] P5.0 racing creator at +5 ms during backup_to: racer_won=true at 24 ms, backup took 177 ms, result=AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\race\race-0.wbproj already exists. Choose a new file name, or use Open for an existing project.
-[PASS] [fault] P5.1 racing creator at +30 ms during backup_to: racer_won=true at 42 ms, backup took 195 ms, result=AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\race\race-1.wbproj already exists. Choose a new file name, or use Open for an existing project.
-[PASS] [fault] P5.2 racing creator at +80 ms during backup_to: racer_won=true at 81 ms, backup took 208 ms, result=AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-13632\race\race-2.wbproj already exists. Choose a new file name, or use Open for an existing project.
-[PASS] [api] P2 restore_backup to fresh destination: 76 ms Ok(())
+[PASS] [fault] P5.0 racing creator at +5 ms during backup_to: racer_won=true at 6 ms, backup took 123 ms, result=AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\race\race-0.wbproj already exists. Choose a new file name, or use Open for an existing project.
+[PASS] [fault] P5.1 racing creator at +30 ms during backup_to: racer_won=true at 31 ms, backup took 205 ms, result=AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\race\race-1.wbproj already exists. Choose a new file name, or use Open for an existing project.
+[PASS] [fault] P5.2 racing creator at +80 ms during backup_to: racer_won=true at 81 ms, backup took 947 ms, result=AlreadyExists: C:\Users\Julio\AppData\Local\Temp\m42-product-4012\race\race-2.wbproj already exists. Choose a new file name, or use Open for an existing project.
+[PASS] [api] P2 restore_backup to fresh destination: 372 ms Ok(())
 [PASS] [api] P2 backup file unchanged by restore (no sidecars, no lock created): ["db"]
 [PASS] [api] P2 restored file user-private: 
 [PASS] [api] P2 first open of restored project: recovery marks 1/1/1/1 interrupted: RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 }
-[PASS] [api] P2 restored body keeps exact committed prefix, interrupted: len=270390 sha256=9583aad0b751833b07e842385b7b03a705135258be5e9ba4f7e630a252af039d
+[PASS] [api] P2 restored body keeps exact committed prefix, interrupted: len=270090 sha256=a696c7e73822ad999cc34ef9df8855107cfd6afa0d94b6124582a6ffce64aabb
 [PASS] [api] P2 restored exchange states: Interrupted/Complete/Complete
-[PASS] [api] P2 restored project: same ID + credential_ref; MissingPrivateKey without key: id=2e50867cc4912d4d7f038486ab8f543d CA: rebind needed
+[PASS] [api] P2 restored project: same ID + credential_ref; MissingPrivateKey without key: id=75afccd863139cee8e8ea1af41bf2336 CA: rebind needed
 [PASS] [api] P2 fresh exchange after restore takes next sequence: seq=163
 [PASS] [api] P2 restoring again onto the restored project refused: AlreadyExists
-[PASS] [api] source preserved after all backups: clean reopen, full body: len=11356381 commits=1009
+[PASS] [api] source preserved after all backups: clean reopen, full body: len=7841010 commits=695
 [PASS] [fault] P6.0 kill +0 ms into backup_to #1: only complete backups published; retry ok: backup#1 finished=false, published=["b0.wbproj:valid"], stale stage=[], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })
-[PASS] [fault] P6.1 kill +15 ms into backup_to #1: only complete backups published; retry ok: backup#1 finished=false, published=["b0.wbproj:valid"], stale stage=[".wb-snapshot-4904-1.tmp/snapshot"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })
-[PASS] [fault] P6.2 kill +40 ms into backup_to #1: only complete backups published; retry ok: backup#1 finished=false, published=["b0.wbproj:valid"], stale stage=[".wb-snapshot-13928-1.tmp/snapshot"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })
-[PASS] [fault] P6.3 kill +90 ms into backup_to #1: only complete backups published; retry ok: backup#1 finished=false, published=["b0.wbproj:valid"], stale stage=[".wb-snapshot-20036-1.tmp/snapshot", ".wb-snapshot-20036-1.tmp/snapshot-shm", ".wb-snapshot-20036-1.tmp/snapshot-wal"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })
-[PASS] [fault] P6.4 kill +160 ms into backup_to #1: only complete backups published; retry ok: backup#1 finished=true, published=["b0.wbproj:valid", "b1.wbproj:valid", "b2.wbproj:valid"], stale stage=[".wb-snapshot-17680-3.tmp/snapshot"], retry=Err("AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\kill-b\\t4\\out\\b1.wbproj already exists. Choose a new file name, or use Open for an existing project.")
+[PASS] [fault] P6.1 kill +15 ms into backup_to #1: only complete backups published; retry ok: backup#1 finished=false, published=["b0.wbproj:valid"], stale stage=[".wb-snapshot-16092-1.tmp/snapshot"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })
+[PASS] [fault] P6.2 kill +40 ms into backup_to #1: only complete backups published; retry ok: backup#1 finished=false, published=["b0.wbproj:valid"], stale stage=[".wb-snapshot-6476-1.tmp/snapshot"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })
+[PASS] [fault] P6.3 kill +90 ms into backup_to #1: only complete backups published; retry ok: backup#1 finished=false, published=["b0.wbproj:valid"], stale stage=[".wb-snapshot-21040-1.tmp/snapshot"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })
+[PASS] [fault] P6.4 kill +160 ms into backup_to #1: only complete backups published; retry ok: backup#1 finished=false, published=["b0.wbproj:valid"], stale stage=[".wb-snapshot-7700-1.tmp/snapshot"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })
 [PASS] [fault] P7.0 kill +0 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok: published=["r0.wbproj:valid"], stale stage=[], retry_same_name=Some(Ok(()))
-[PASS] [fault] P7.1 kill +2 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok: published=["r0.wbproj:valid"], stale stage=[".wb-snapshot-17504-1.tmp/snapshot (286720 B)"], retry_same_name=Some(Ok(()))
-[PASS] [fault] P7.2 kill +5 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok: published=["r0.wbproj:valid"], stale stage=[".wb-snapshot-16688-1.tmp/snapshot (2080768 B)"], retry_same_name=Some(Ok(()))
-[PASS] [fault] P7.3 kill +10 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok: published=["r0.wbproj:valid"], stale stage=[".wb-snapshot-16436-1.tmp/snapshot (5775360 B)"], retry_same_name=Some(Ok(()))
-[PASS] [fault] P7.4 kill +20 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok: published=["r0.wbproj:valid"], stale stage=[".wb-snapshot-1384-1.tmp/snapshot (8986624 B)"], retry_same_name=Some(Ok(()))
-[PASS] [api] P8 no private-key material in source, backups, stages or restores: scanned 85 files (child projects have their own keys, not scanned for); hits=[]
-[oracle PASS] api-backup_to-round0: len=270390 in_progress []
-[oracle PASS] api-backup_to-round1: len=1536311 in_progress []
-[oracle PASS] api-backup_to-round2: len=2806324 in_progress []
-[oracle PASS] api-backup_to-round3: len=4236110 in_progress []
-[oracle PASS] api-backup_to-round4: len=5588068 in_progress []
-[oracle PASS] api-backup_to-round5: len=7030140 in_progress []
-[oracle PASS] api-restore_backup-after-recovery: len=270390 interrupted []
-[oracle PASS] source-final: len=11356381 complete []
+[PASS] [fault] P7.1 kill +2 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok: published=["r0.wbproj:valid"], stale stage=[".wb-snapshot-15088-1.tmp/snapshot (0 B)"], retry_same_name=Some(Ok(()))
+[PASS] [fault] P7.2 kill +5 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok: published=["r0.wbproj:valid"], stale stage=[".wb-snapshot-15768-1.tmp/snapshot (2826240 B)"], retry_same_name=Some(Ok(()))
+[PASS] [fault] P7.3 kill +10 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok: published=["r0.wbproj:valid"], stale stage=[".wb-snapshot-2280-1.tmp/snapshot (4988928 B)"], retry_same_name=Some(Ok(()))
+[PASS] [fault] P7.4 kill +20 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok: published=["r0.wbproj:valid"], stale stage=[".wb-snapshot-19008-1.tmp/snapshot (4931584 B)"], retry_same_name=Some(Ok(()))
+[PASS] [api] P8 no private-key material in source, backups, stages or restores: scanned 82 files (child projects have their own keys, not scanned for); hits=[]
+[oracle PASS] api-backup_to-round0: len=270090 in_progress []
+[oracle PASS] api-backup_to-round1: len=1286114 in_progress []
+[oracle PASS] api-backup_to-round2: len=2277544 in_progress []
+[oracle PASS] api-backup_to-round3: len=3268974 in_progress []
+[oracle PASS] api-backup_to-round4: len=4330341 in_progress []
+[oracle PASS] api-backup_to-round5: len=5415997 in_progress []
+[oracle PASS] api-restore_backup-after-recovery: len=270090 interrupted []
+[oracle PASS] source-final: len=7841010 complete []
 [PASS] [api] independent Python oracle accepts every product artifact: Ok(ExitStatus(ExitStatus(0)))
 wrote evidence/windows-product-pr14-16f364c.json
 

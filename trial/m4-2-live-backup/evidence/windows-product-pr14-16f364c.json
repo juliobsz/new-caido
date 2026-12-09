@@ -10,61 +10,61 @@
     "p1_backup_to_live": [
       {
         "round": 0,
-        "elapsed_ms": 82.304,
-        "writer_commits_during": 23,
-        "max_writer_gap_ms": 4.584,
+        "elapsed_ms": 115.171,
+        "writer_commits_during": 25,
+        "max_writer_gap_ms": 7.866,
         "bytes": 9482240,
-        "target_committed_len": 270390,
+        "target_committed_len": 270090,
         "user_private": true,
         "result": "ok"
       },
       {
         "round": 1,
-        "elapsed_ms": 76.048,
-        "writer_commits_during": 18,
-        "max_writer_gap_ms": 11.236,
-        "bytes": 10924032,
-        "target_committed_len": 1536311,
+        "elapsed_ms": 79.576,
+        "writer_commits_during": 17,
+        "max_writer_gap_ms": 5.969,
+        "bytes": 10633216,
+        "target_committed_len": 1286114,
         "user_private": true,
         "result": "ok"
       },
       {
         "round": 2,
-        "elapsed_ms": 117.731,
-        "writer_commits_during": 32,
-        "max_writer_gap_ms": 8.174,
-        "bytes": 12357632,
-        "target_committed_len": 2806324,
+        "elapsed_ms": 81.375,
+        "writer_commits_during": 18,
+        "max_writer_gap_ms": 5.884,
+        "bytes": 11759616,
+        "target_committed_len": 2277544,
         "user_private": true,
         "result": "ok"
       },
       {
         "round": 3,
-        "elapsed_ms": 93.296,
-        "writer_commits_during": 28,
-        "max_writer_gap_ms": 4.645,
-        "bytes": 13979648,
-        "target_committed_len": 4236110,
+        "elapsed_ms": 79.001,
+        "writer_commits_during": 18,
+        "max_writer_gap_ms": 5.530,
+        "bytes": 12886016,
+        "target_committed_len": 3268974,
         "user_private": true,
         "result": "ok"
       },
       {
         "round": 4,
-        "elapsed_ms": 107.189,
-        "writer_commits_during": 32,
-        "max_writer_gap_ms": 4.086,
-        "bytes": 15511552,
-        "target_committed_len": 5588068,
+        "elapsed_ms": 126.207,
+        "writer_commits_during": 27,
+        "max_writer_gap_ms": 8.271,
+        "bytes": 14090240,
+        "target_committed_len": 4330341,
         "user_private": true,
         "result": "ok"
       },
       {
         "round": 5,
-        "elapsed_ms": 135.108,
-        "writer_commits_during": 41,
-        "max_writer_gap_ms": 4.398,
-        "bytes": 17149952,
-        "target_committed_len": 7030140,
+        "elapsed_ms": 106.570,
+        "writer_commits_during": 23,
+        "max_writer_gap_ms": 6.315,
+        "bytes": 15323136,
+        "target_committed_len": 5415997,
         "user_private": true,
         "result": "ok"
       }
@@ -160,21 +160,21 @@
         "delay_ms": 5,
         "racer_won": true,
         "racer_landed_before_finish": true,
-        "backup_ms": 176.692,
+        "backup_ms": 123.194,
         "result": "AlreadyExists"
       },
       {
         "delay_ms": 30,
         "racer_won": true,
         "racer_landed_before_finish": true,
-        "backup_ms": 194.780,
+        "backup_ms": 204.800,
         "result": "AlreadyExists"
       },
       {
         "delay_ms": 80,
         "racer_won": true,
         "racer_landed_before_finish": true,
-        "backup_ms": 208.448,
+        "backup_ms": 946.922,
         "result": "AlreadyExists"
       }
     ],
@@ -182,6 +182,7 @@
       {
         "delay_ms": 0,
         "backup1_finished_before_kill": false,
+        "backup1_published": false,
         "published": [
           "b0.wbproj:valid"
         ],
@@ -191,54 +192,54 @@
       {
         "delay_ms": 15,
         "backup1_finished_before_kill": false,
+        "backup1_published": false,
         "published": [
           "b0.wbproj:valid"
         ],
         "stale_stage_entries": [
-          ".wb-snapshot-4904-1.tmp/snapshot"
+          ".wb-snapshot-16092-1.tmp/snapshot"
         ],
         "retry": "ok; source recovery RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 }"
       },
       {
         "delay_ms": 40,
         "backup1_finished_before_kill": false,
+        "backup1_published": false,
         "published": [
           "b0.wbproj:valid"
         ],
         "stale_stage_entries": [
-          ".wb-snapshot-13928-1.tmp/snapshot"
+          ".wb-snapshot-6476-1.tmp/snapshot"
         ],
         "retry": "ok; source recovery RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 }"
       },
       {
         "delay_ms": 90,
         "backup1_finished_before_kill": false,
+        "backup1_published": false,
         "published": [
           "b0.wbproj:valid"
         ],
         "stale_stage_entries": [
-          ".wb-snapshot-20036-1.tmp/snapshot",
-          ".wb-snapshot-20036-1.tmp/snapshot-shm",
-          ".wb-snapshot-20036-1.tmp/snapshot-wal"
+          ".wb-snapshot-21040-1.tmp/snapshot"
         ],
         "retry": "ok; source recovery RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 }"
       },
       {
         "delay_ms": 160,
-        "backup1_finished_before_kill": true,
+        "backup1_finished_before_kill": false,
+        "backup1_published": false,
         "published": [
-          "b0.wbproj:valid",
-          "b1.wbproj:valid",
-          "b2.wbproj:valid"
+          "b0.wbproj:valid"
         ],
         "stale_stage_entries": [
-          ".wb-snapshot-17680-3.tmp/snapshot"
+          ".wb-snapshot-7700-1.tmp/snapshot"
         ],
-        "retry": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\kill-b\\t4\\out\\b1.wbproj already exists. Choose a new file name, or use Open for an existing project."
+        "retry": "ok; source recovery RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 }"
       }
     ],
     "p7_kill_during_restore_backup": {
-      "backup_bytes": 17149952,
+      "backup_bytes": 15323136,
       "trials": [
         {
           "delay_ms": 0,
@@ -254,7 +255,7 @@
             "r0.wbproj:valid"
           ],
           "stale_stage_entries": [
-            ".wb-snapshot-17504-1.tmp/snapshot (286720 B)"
+            ".wb-snapshot-15088-1.tmp/snapshot (0 B)"
           ],
           "retry_fresh_ok": true
         },
@@ -264,7 +265,7 @@
             "r0.wbproj:valid"
           ],
           "stale_stage_entries": [
-            ".wb-snapshot-16688-1.tmp/snapshot (2080768 B)"
+            ".wb-snapshot-15768-1.tmp/snapshot (2826240 B)"
           ],
           "retry_fresh_ok": true
         },
@@ -274,7 +275,7 @@
             "r0.wbproj:valid"
           ],
           "stale_stage_entries": [
-            ".wb-snapshot-16436-1.tmp/snapshot (5775360 B)"
+            ".wb-snapshot-2280-1.tmp/snapshot (4988928 B)"
           ],
           "retry_fresh_ok": true
         },
@@ -284,7 +285,7 @@
             "r0.wbproj:valid"
           ],
           "stale_stage_entries": [
-            ".wb-snapshot-1384-1.tmp/snapshot (8986624 B)"
+            ".wb-snapshot-19008-1.tmp/snapshot (4931584 B)"
           ],
           "retry_fresh_ok": true
         }
@@ -295,32 +296,32 @@
     {
       "name": "[api] P1.0 backup_to under live writer: valid snapshot at an acknowledged boundary",
       "pass": true,
-      "detail": "82 ms, writer commits during=23, max writer gap=5 ms, Ok((Some(270390), 162))"
+      "detail": "115 ms, writer commits during=25, max writer gap=8 ms, Ok((Some(270090), 162))"
     },
     {
       "name": "[api] P1.1 backup_to under live writer: valid snapshot at an acknowledged boundary",
       "pass": true,
-      "detail": "76 ms, writer commits during=18, max writer gap=11 ms, Ok((Some(1536311), 162))"
+      "detail": "80 ms, writer commits during=17, max writer gap=6 ms, Ok((Some(1286114), 162))"
     },
     {
       "name": "[api] P1.2 backup_to under live writer: valid snapshot at an acknowledged boundary",
       "pass": true,
-      "detail": "118 ms, writer commits during=32, max writer gap=8 ms, Ok((Some(2806324), 162))"
+      "detail": "81 ms, writer commits during=18, max writer gap=6 ms, Ok((Some(2277544), 162))"
     },
     {
       "name": "[api] P1.3 backup_to under live writer: valid snapshot at an acknowledged boundary",
       "pass": true,
-      "detail": "93 ms, writer commits during=28, max writer gap=5 ms, Ok((Some(4236110), 162))"
+      "detail": "79 ms, writer commits during=18, max writer gap=6 ms, Ok((Some(3268974), 162))"
     },
     {
       "name": "[api] P1.4 backup_to under live writer: valid snapshot at an acknowledged boundary",
       "pass": true,
-      "detail": "107 ms, writer commits during=32, max writer gap=4 ms, Ok((Some(5588068), 162))"
+      "detail": "126 ms, writer commits during=27, max writer gap=8 ms, Ok((Some(4330341), 162))"
     },
     {
       "name": "[api] P1.5 backup_to under live writer: valid snapshot at an acknowledged boundary",
       "pass": true,
-      "detail": "135 ms, writer commits during=41, max writer gap=4 ms, Ok((Some(7030140), 162))"
+      "detail": "107 ms, writer commits during=23, max writer gap=6 ms, Ok((Some(5415997), 162))"
     },
     {
       "name": "[api] P1 published backups are user-private",
@@ -335,52 +336,52 @@
     {
       "name": "[api] P3 backup_to → existing project: refused, destination folder unchanged",
       "pass": true,
-      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\collide\\existing.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
+      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\collide\\existing.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
     },
     {
       "name": "[api] P3 restore_backup → existing project: refused, destination folder unchanged",
       "pass": true,
-      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\collide\\existing.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
+      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\collide\\existing.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
     },
     {
       "name": "[api] P3 backup_to → foreign file: refused, destination folder unchanged",
       "pass": true,
-      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\collide\\notes.txt already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
+      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\collide\\notes.txt already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
     },
     {
       "name": "[api] P3 restore_backup → foreign file: refused, destination folder unchanged",
       "pass": true,
-      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\collide\\notes.txt already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
+      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\collide\\notes.txt already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
     },
     {
       "name": "[api] P3 backup_to → stale -wal only: refused, destination folder unchanged",
       "pass": true,
-      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\collide\\stale-wal.wbproj-wal already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
+      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\collide\\stale-wal.wbproj-wal already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
     },
     {
       "name": "[api] P3 restore_backup → stale -wal only: refused, destination folder unchanged",
       "pass": true,
-      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\collide\\stale-wal.wbproj-wal already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
+      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\collide\\stale-wal.wbproj-wal already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
     },
     {
       "name": "[api] P3 backup_to → stale .lock only: refused, destination folder unchanged",
       "pass": true,
-      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\collide\\stale-lock.wbproj.lock already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
+      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\collide\\stale-lock.wbproj.lock already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
     },
     {
       "name": "[api] P3 restore_backup → stale .lock only: refused, destination folder unchanged",
       "pass": true,
-      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\collide\\stale-lock.wbproj.lock already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
+      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\collide\\stale-lock.wbproj.lock already exists. Choose a new file name, or use Open for an existing project.; preserved=true"
     },
     {
       "name": "[api] P3 backup_to → live source path: refused, destination folder unchanged",
       "pass": true,
-      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\src\\live.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=false"
+      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\src\\live.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=false"
     },
     {
       "name": "[api] P3 restore_backup → live source path: refused, destination folder unchanged",
       "pass": true,
-      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\src\\live.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=false"
+      "detail": "AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\src\\live.wbproj already exists. Choose a new file name, or use Open for an existing project.; preserved=false"
     },
     {
       "name": "[api] P3 backup_to → sidecar-like name: refused, destination folder unchanged",
@@ -395,12 +396,12 @@
     {
       "name": "[api] P3 backup_to → missing folder: refused, destination folder unchanged",
       "pass": true,
-      "detail": "NotFound: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\collide\\missing does not exist.; preserved=true"
+      "detail": "NotFound: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\collide\\missing does not exist.; preserved=true"
     },
     {
       "name": "[api] P3 restore_backup → missing folder: refused, destination folder unchanged",
       "pass": true,
-      "detail": "NotFound: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\collide\\missing does not exist.; preserved=true"
+      "detail": "NotFound: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\collide\\missing does not exist.; preserved=true"
     },
     {
       "name": "[api] P3 existing project still opens with its exchange",
@@ -420,22 +421,22 @@
     {
       "name": "[fault] P5.0 racing creator at +5 ms during backup_to",
       "pass": true,
-      "detail": "racer_won=true at 24 ms, backup took 177 ms, result=AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\race\\race-0.wbproj already exists. Choose a new file name, or use Open for an existing project."
+      "detail": "racer_won=true at 6 ms, backup took 123 ms, result=AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\race\\race-0.wbproj already exists. Choose a new file name, or use Open for an existing project."
     },
     {
       "name": "[fault] P5.1 racing creator at +30 ms during backup_to",
       "pass": true,
-      "detail": "racer_won=true at 42 ms, backup took 195 ms, result=AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\race\\race-1.wbproj already exists. Choose a new file name, or use Open for an existing project."
+      "detail": "racer_won=true at 31 ms, backup took 205 ms, result=AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\race\\race-1.wbproj already exists. Choose a new file name, or use Open for an existing project."
     },
     {
       "name": "[fault] P5.2 racing creator at +80 ms during backup_to",
       "pass": true,
-      "detail": "racer_won=true at 81 ms, backup took 208 ms, result=AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-13632\\race\\race-2.wbproj already exists. Choose a new file name, or use Open for an existing project."
+      "detail": "racer_won=true at 81 ms, backup took 947 ms, result=AlreadyExists: C:\\Users\\Julio\\AppData\\Local\\Temp\\m42-product-4012\\race\\race-2.wbproj already exists. Choose a new file name, or use Open for an existing project."
     },
     {
       "name": "[api] P2 restore_backup to fresh destination",
       "pass": true,
-      "detail": "76 ms Ok(())"
+      "detail": "372 ms Ok(())"
     },
     {
       "name": "[api] P2 backup file unchanged by restore (no sidecars, no lock created)",
@@ -455,7 +456,7 @@
     {
       "name": "[api] P2 restored body keeps exact committed prefix, interrupted",
       "pass": true,
-      "detail": "len=270390 sha256=9583aad0b751833b07e842385b7b03a705135258be5e9ba4f7e630a252af039d"
+      "detail": "len=270090 sha256=a696c7e73822ad999cc34ef9df8855107cfd6afa0d94b6124582a6ffce64aabb"
     },
     {
       "name": "[api] P2 restored exchange states",
@@ -465,7 +466,7 @@
     {
       "name": "[api] P2 restored project: same ID + credential_ref; MissingPrivateKey without key",
       "pass": true,
-      "detail": "id=2e50867cc4912d4d7f038486ab8f543d CA: rebind needed"
+      "detail": "id=75afccd863139cee8e8ea1af41bf2336 CA: rebind needed"
     },
     {
       "name": "[api] P2 fresh exchange after restore takes next sequence",
@@ -480,7 +481,7 @@
     {
       "name": "[api] source preserved after all backups: clean reopen, full body",
       "pass": true,
-      "detail": "len=11356381 commits=1009"
+      "detail": "len=7841010 commits=695"
     },
     {
       "name": "[fault] P6.0 kill +0 ms into backup_to #1: only complete backups published; retry ok",
@@ -490,22 +491,22 @@
     {
       "name": "[fault] P6.1 kill +15 ms into backup_to #1: only complete backups published; retry ok",
       "pass": true,
-      "detail": "backup#1 finished=false, published=[\"b0.wbproj:valid\"], stale stage=[\".wb-snapshot-4904-1.tmp/snapshot\"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })"
+      "detail": "backup#1 finished=false, published=[\"b0.wbproj:valid\"], stale stage=[\".wb-snapshot-16092-1.tmp/snapshot\"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })"
     },
     {
       "name": "[fault] P6.2 kill +40 ms into backup_to #1: only complete backups published; retry ok",
       "pass": true,
-      "detail": "backup#1 finished=false, published=[\"b0.wbproj:valid\"], stale stage=[\".wb-snapshot-13928-1.tmp/snapshot\"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })"
+      "detail": "backup#1 finished=false, published=[\"b0.wbproj:valid\"], stale stage=[\".wb-snapshot-6476-1.tmp/snapshot\"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })"
     },
     {
       "name": "[fault] P6.3 kill +90 ms into backup_to #1: only complete backups published; retry ok",
       "pass": true,
-      "detail": "backup#1 finished=false, published=[\"b0.wbproj:valid\"], stale stage=[\".wb-snapshot-20036-1.tmp/snapshot\", \".wb-snapshot-20036-1.tmp/snapshot-shm\", \".wb-snapshot-20036-1.tmp/snapshot-wal\"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })"
+      "detail": "backup#1 finished=false, published=[\"b0.wbproj:valid\"], stale stage=[\".wb-snapshot-21040-1.tmp/snapshot\"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })"
     },
     {
       "name": "[fault] P6.4 kill +160 ms into backup_to #1: only complete backups published; retry ok",
       "pass": true,
-      "detail": "backup#1 finished=true, published=[\"b0.wbproj:valid\", \"b1.wbproj:valid\", \"b2.wbproj:valid\"], stale stage=[\".wb-snapshot-17680-3.tmp/snapshot\"], retry=Err(\"AlreadyExists: C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-13632\\\\kill-b\\\\t4\\\\out\\\\b1.wbproj already exists. Choose a new file name, or use Open for an existing project.\")"
+      "detail": "backup#1 finished=false, published=[\"b0.wbproj:valid\"], stale stage=[\".wb-snapshot-7700-1.tmp/snapshot\"], retry=Ok(RecoveryReport { connections_interrupted: 1, exchanges_interrupted: 1, revisions_interrupted: 1, bodies_interrupted: 1 })"
     },
     {
       "name": "[fault] P7.0 kill +0 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok",
@@ -515,27 +516,27 @@
     {
       "name": "[fault] P7.1 kill +2 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok",
       "pass": true,
-      "detail": "published=[\"r0.wbproj:valid\"], stale stage=[\".wb-snapshot-17504-1.tmp/snapshot (286720 B)\"], retry_same_name=Some(Ok(()))"
+      "detail": "published=[\"r0.wbproj:valid\"], stale stage=[\".wb-snapshot-15088-1.tmp/snapshot (0 B)\"], retry_same_name=Some(Ok(()))"
     },
     {
       "name": "[fault] P7.2 kill +5 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok",
       "pass": true,
-      "detail": "published=[\"r0.wbproj:valid\"], stale stage=[\".wb-snapshot-16688-1.tmp/snapshot (2080768 B)\"], retry_same_name=Some(Ok(()))"
+      "detail": "published=[\"r0.wbproj:valid\"], stale stage=[\".wb-snapshot-15768-1.tmp/snapshot (2826240 B)\"], retry_same_name=Some(Ok(()))"
     },
     {
       "name": "[fault] P7.3 kill +10 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok",
       "pass": true,
-      "detail": "published=[\"r0.wbproj:valid\"], stale stage=[\".wb-snapshot-16436-1.tmp/snapshot (5775360 B)\"], retry_same_name=Some(Ok(()))"
+      "detail": "published=[\"r0.wbproj:valid\"], stale stage=[\".wb-snapshot-2280-1.tmp/snapshot (4988928 B)\"], retry_same_name=Some(Ok(()))"
     },
     {
       "name": "[fault] P7.4 kill +20 ms into restore_backup #1: only complete restores published; source backup unchanged; retry ok",
       "pass": true,
-      "detail": "published=[\"r0.wbproj:valid\"], stale stage=[\".wb-snapshot-1384-1.tmp/snapshot (8986624 B)\"], retry_same_name=Some(Ok(()))"
+      "detail": "published=[\"r0.wbproj:valid\"], stale stage=[\".wb-snapshot-19008-1.tmp/snapshot (4931584 B)\"], retry_same_name=Some(Ok(()))"
     },
     {
       "name": "[api] P8 no private-key material in source, backups, stages or restores",
       "pass": true,
-      "detail": "scanned 85 files (child projects have their own keys, not scanned for); hits=[]"
+      "detail": "scanned 82 files (child projects have their own keys, not scanned for); hits=[]"
     },
     {
       "name": "[api] independent Python oracle accepts every product artifact",
@@ -544,5 +545,5 @@
     }
   ],
   "failed": 0,
-  "oracle_raw": "{\r\n  \"python\": \"3.13.15\",\r\n  \"sqlite_python\": \"3.53.4\",\r\n  \"artifacts\": [\r\n    {\r\n      \"label\": \"api-backup_to-round0\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-13632\\\\backups\\\\p1-0.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 1999,\r\n      \"target_committed_len\": 270390,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 78,\r\n      \"target_prefix_sha256\": \"9583aad0b751833b07e842385b7b03a705135258be5e9ba4f7e630a252af039d\",\r\n      \"oracle_prefix_sha256\": \"9583aad0b751833b07e842385b7b03a705135258be5e9ba4f7e630a252af039d\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-backup_to-round1\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-13632\\\\backups\\\\p1-1.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 2366,\r\n      \"target_committed_len\": 1536311,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 445,\r\n      \"target_prefix_sha256\": \"b91d3ff54d5055c655acfd3b358ed5aed00425abd407a85146c7955dde1eea4c\",\r\n      \"oracle_prefix_sha256\": \"b91d3ff54d5055c655acfd3b358ed5aed00425abd407a85146c7955dde1eea4c\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-backup_to-round2\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-13632\\\\backups\\\\p1-2.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 2733,\r\n      \"target_committed_len\": 2806324,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 812,\r\n      \"target_prefix_sha256\": \"7585a034c6088979c1da15ee8784d0efc2c89540873a1021a692869f038974d0\",\r\n      \"oracle_prefix_sha256\": \"7585a034c6088979c1da15ee8784d0efc2c89540873a1021a692869f038974d0\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-backup_to-round3\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-13632\\\\backups\\\\p1-3.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 3143,\r\n      \"target_committed_len\": 4236110,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 1222,\r\n      \"target_prefix_sha256\": \"704091edc1c57568acacbb4007d5891f7aa4c3a3a843f06169d9a912c135abe8\",\r\n      \"oracle_prefix_sha256\": \"704091edc1c57568acacbb4007d5891f7aa4c3a3a843f06169d9a912c135abe8\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-backup_to-round4\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-13632\\\\backups\\\\p1-4.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 3535,\r\n      \"target_committed_len\": 5588068,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 1614,\r\n      \"target_prefix_sha256\": \"6cba5536e06d969fcffdd90e1b7750c3d2743fc1eb0d8bb82f3a0ec283a9f6ec\",\r\n      \"oracle_prefix_sha256\": \"6cba5536e06d969fcffdd90e1b7750c3d2743fc1eb0d8bb82f3a0ec283a9f6ec\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-backup_to-round5\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-13632\\\\backups\\\\p1-5.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 3949,\r\n      \"target_committed_len\": 7030140,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 2028,\r\n      \"target_prefix_sha256\": \"9a7f318208b415c5022637e79381ed5c9f467244ab238e15bd668aaf8fa2f727\",\r\n      \"oracle_prefix_sha256\": \"9a7f318208b415c5022637e79381ed5c9f467244ab238e15bd668aaf8fa2f727\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-restore_backup-after-recovery\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-13632\\\\restored\\\\restored.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 163,\r\n      \"chunks\": 1999,\r\n      \"target_committed_len\": 270390,\r\n      \"target_completeness\": \"interrupted\",\r\n      \"target_chunks\": 78,\r\n      \"target_prefix_sha256\": \"9583aad0b751833b07e842385b7b03a705135258be5e9ba4f7e630a252af039d\",\r\n      \"oracle_prefix_sha256\": \"9583aad0b751833b07e842385b7b03a705135258be5e9ba4f7e630a252af039d\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"source-final\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-13632\\\\src\\\\live.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 5198,\r\n      \"target_committed_len\": 11356381,\r\n      \"target_completeness\": \"complete\",\r\n      \"target_chunks\": 3277,\r\n      \"target_prefix_sha256\": \"1d0a34e8d892c17ce208202f9344ebdd8508614661a5794e150bccc19fc5ef30\",\r\n      \"oracle_prefix_sha256\": \"1d0a34e8d892c17ce208202f9344ebdd8508614661a5794e150bccc19fc5ef30\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    }\r\n  ],\r\n  \"pass\": true\r\n}"
+  "oracle_raw": "{\r\n  \"python\": \"3.13.15\",\r\n  \"sqlite_python\": \"3.53.4\",\r\n  \"artifacts\": [\r\n    {\r\n      \"label\": \"api-backup_to-round0\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-4012\\\\backups\\\\p1-0.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 1998,\r\n      \"target_committed_len\": 270090,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 77,\r\n      \"target_prefix_sha256\": \"a696c7e73822ad999cc34ef9df8855107cfd6afa0d94b6124582a6ffce64aabb\",\r\n      \"oracle_prefix_sha256\": \"a696c7e73822ad999cc34ef9df8855107cfd6afa0d94b6124582a6ffce64aabb\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-backup_to-round1\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-4012\\\\backups\\\\p1-1.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 2294,\r\n      \"target_committed_len\": 1286114,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 373,\r\n      \"target_prefix_sha256\": \"5c2a881db502bb4643f892458bb3c4f62b4c65bc4720e335061ca88abbc9d9f8\",\r\n      \"oracle_prefix_sha256\": \"5c2a881db502bb4643f892458bb3c4f62b4c65bc4720e335061ca88abbc9d9f8\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-backup_to-round2\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-4012\\\\backups\\\\p1-2.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 2580,\r\n      \"target_committed_len\": 2277544,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 659,\r\n      \"target_prefix_sha256\": \"0f9f8f5523037510f63f6394b7b480966df59f0fe3b9ae28a1278cefcf97c018\",\r\n      \"oracle_prefix_sha256\": \"0f9f8f5523037510f63f6394b7b480966df59f0fe3b9ae28a1278cefcf97c018\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-backup_to-round3\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-4012\\\\backups\\\\p1-3.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 2866,\r\n      \"target_committed_len\": 3268974,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 945,\r\n      \"target_prefix_sha256\": \"c8f8111eb4d8f2dbf5ed92efbeb3ae8b23128dbfd9b094621e7ccaf116bf32f2\",\r\n      \"oracle_prefix_sha256\": \"c8f8111eb4d8f2dbf5ed92efbeb3ae8b23128dbfd9b094621e7ccaf116bf32f2\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-backup_to-round4\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-4012\\\\backups\\\\p1-4.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 3172,\r\n      \"target_committed_len\": 4330341,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 1251,\r\n      \"target_prefix_sha256\": \"3b477b542ea3aa573c9e8406f40b5d66a405f21ab7f85213a32ff26d973e6afb\",\r\n      \"oracle_prefix_sha256\": \"3b477b542ea3aa573c9e8406f40b5d66a405f21ab7f85213a32ff26d973e6afb\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-backup_to-round5\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-4012\\\\backups\\\\p1-5.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 3485,\r\n      \"target_committed_len\": 5415997,\r\n      \"target_completeness\": \"in_progress\",\r\n      \"target_chunks\": 1564,\r\n      \"target_prefix_sha256\": \"25681356d9b5310955b6974437a9917398d7de6a84c9b38c1d03762a0e396ef8\",\r\n      \"oracle_prefix_sha256\": \"25681356d9b5310955b6974437a9917398d7de6a84c9b38c1d03762a0e396ef8\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"api-restore_backup-after-recovery\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-4012\\\\restored\\\\restored.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 163,\r\n      \"chunks\": 1998,\r\n      \"target_committed_len\": 270090,\r\n      \"target_completeness\": \"interrupted\",\r\n      \"target_chunks\": 77,\r\n      \"target_prefix_sha256\": \"a696c7e73822ad999cc34ef9df8855107cfd6afa0d94b6124582a6ffce64aabb\",\r\n      \"oracle_prefix_sha256\": \"a696c7e73822ad999cc34ef9df8855107cfd6afa0d94b6124582a6ffce64aabb\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    },\r\n    {\r\n      \"label\": \"source-final\",\r\n      \"path\": \"C:\\\\Users\\\\Julio\\\\AppData\\\\Local\\\\Temp\\\\m42-product-4012\\\\src\\\\live.wbproj\",\r\n      \"integrity_check\": \"ok\",\r\n      \"exchanges\": 162,\r\n      \"chunks\": 4182,\r\n      \"target_committed_len\": 7841010,\r\n      \"target_completeness\": \"complete\",\r\n      \"target_chunks\": 2261,\r\n      \"target_prefix_sha256\": \"4caf4a32620c047ea3b6e33b48a133ee835bc4ecc9ca815eb86ff6fa60f799c4\",\r\n      \"oracle_prefix_sha256\": \"4caf4a32620c047ea3b6e33b48a133ee835bc4ecc9ca815eb86ff6fa60f799c4\",\r\n      \"errors\": [],\r\n      \"pass\": true\r\n    }\r\n  ],\r\n  \"pass\": true\r\n}"
 }

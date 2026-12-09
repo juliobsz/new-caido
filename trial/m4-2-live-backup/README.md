@@ -81,6 +81,16 @@ Check names are tagged `[api]` when the observation comes from the public produc
 | P7 | fault | `restore_backup` of a 17 MB backup was killed 0–20 ms in. Only complete restores are published, the source backup is unchanged, and retries to a fresh name and to the interrupted name succeed. **The stale stage directory keeps a partial plaintext copy** (287 KB – 9 MB) in 4 of 5 kills. |
 | P8 | api | 85 files scanned, including stage leftovers: no private-key material found. |
 
+### Current head `2011450`
+
+Built in a separate detached checkout (`m42-pr14-2011450`) with worktree-local `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR` = `trial/m4-2-live-backup/target-iso{,/build-dir}`. Evidence: `evidence/windows-product-pr14-2011450.{json,log}`. All 50 checks pass, and the oracle accepts every artifact. The `16f364c` evidence above was re-run with the same isolated build and the fixed P6 check, and also passes 50/50. Its first run used the shared build directory, which main ruled inconclusive.
+
+The behaviour matches `16f364c` in every scenario. Kills still leave `.wb-snapshot-*.tmp/` in 4 of 5 trials for P6 and 4 of 5 for P7, so finding 1 is unchanged.
+
+Performance: `evidence/ab-16f364c-vs-2011450/` holds two interleaved full runs per head. `backup_to` times overlap: 113–851 ms at `16f364c` and 183–377 ms at `2011450` for 9.5–20 MB. The machine was shared with other agents' builds, so these numbers show no end-to-end regression, and they are not budgets. In isolation, `range_check_timing.py BACKUP` shows the new correlated `verify_body_ranges` query costs 10–17× the old window query on real 4 KiB-chunk backups: 53 ms against 5.5 ms for 1,999 chunks (9.5 MB), and 141 ms against 8.1 ms for 3,715 chunks (16 MB), on Python's SQLite 3.53.4. Most of that cost is reading the records, not `length()`. On synthetic 1-byte chunks, `range_check_scaling.py` shows a linear primary-key seek plan (`evidence/range-check-scaling.txt`).
+
+Harness fix: P6 originally decided whether backup #1 had finished from the child's `DONE` line. A kill can land after the product's atomic publish but before that line is printed (seen once at +90 ms), so the check now treats the destination on disk as authoritative.
+
 **Product findings on #14:**
 1. A crash or kill leaves `.wb-snapshot-<pid>-<n>.tmp/` next to the destination, holding a partial or complete plaintext copy of the captures, and nothing removes it later. The directory is owner-only and never published, but it is never cleaned up either, and on Windows the dot prefix does not hide it. Suggested fix: sweep stage directories whose PID is not alive (or that are older than N) on the next `backup_to` or `restore_backup` into that folder, and document the name.
 2. A restore keeps the source project ID and `credential_ref`, as on main. Decide whether that is intended, and keep the user-facing rebind guidance.

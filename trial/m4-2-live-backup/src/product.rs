@@ -598,11 +598,14 @@ pub(super) fn run_product(args: &[String]) -> i32 {
                 let _ = p0.close();
                 r.map(|()| rep)
             });
+            // Disk state is authoritative: the kill can land after the
+            // product's atomic publish but before the child prints DONE.
             let ok = all_valid
-                && if finished_1 {
-                    b1_present && matches!(retry, Err(ProjectError::AlreadyExists { .. }))
+                && (!finished_1 || b1_present)
+                && if b1_present {
+                    matches!(retry, Err(ProjectError::AlreadyExists { .. }))
                 } else {
-                    !b1_present && retry.is_ok()
+                    retry.is_ok()
                 };
             ctx.checks.check(
                 &format!("[fault] P6.{trial} kill +{delay_ms} ms into backup_to #1: only complete backups published; retry ok"),
@@ -615,6 +618,7 @@ pub(super) fn run_product(args: &[String]) -> i32 {
             p6.push(o(vec![
                 ("delay_ms", n(delay_ms)),
                 ("backup1_finished_before_kill", J::B(finished_1)),
+                ("backup1_published", J::B(b1_present)),
                 ("published", J::A(published.into_iter().map(s).collect())),
                 ("stale_stage_entries", J::A(stale_files.iter().cloned().map(s).collect())),
                 (
