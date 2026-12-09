@@ -8,6 +8,7 @@
 
 pub mod browse;
 pub mod capture;
+pub mod export;
 pub mod fixture;
 pub mod project;
 pub mod trust;
@@ -41,6 +42,13 @@ pub use trust::{
     DEFAULT_CREDENTIAL_NAMESPACE, ExportFormat, ExportedCertificate, MemoryCredentialStore,
     PlatformCredentialStore, TrustAction, TrustError, TrustJob, TrustJobOutcome, TrustRefreshJob,
     TrustRefreshOutcome, TrustStatus,
+};
+
+pub use export::{
+    BodyDisposition, ExportError, ExportOptions, ExportPlan, ExportPreview, ExportReceipt,
+    ExportRequest, ExportSelection, HeaderDisposition, MAX_EXPORT_BODY_BYTES, MAX_EXPORT_EXCHANGES,
+    TRAFFIC_EXPORT_FORMAT_ID, TRAFFIC_EXPORT_FORMAT_VERSION, TrafficExportFormat,
+    is_sensitive_header, prepare_export,
 };
 
 use capture::ActiveCapture;
