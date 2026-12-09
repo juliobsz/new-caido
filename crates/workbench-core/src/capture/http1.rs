@@ -11,6 +11,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,6 +57,10 @@ const HOP_BY_HOP_HEADERS: [&str; 9] = [
 struct CaptureBody {
     rx: Option<mpsc::Receiver<Result<Frame<Bytes>, io::Error>>>,
     remaining_exact: Option<u64>,
+    /// Set once hyper has taken every byte of a fixed-length body. Hyper drops
+    /// such a body as soon as its length is satisfied, so the producer must not
+    /// read that drop as the peer going away.
+    delivered: Option<Arc<AtomicBool>>,
 }
 
 impl CaptureBody {
@@ -63,6 +68,7 @@ impl CaptureBody {
         Self {
             rx: None,
             remaining_exact: Some(0),
+            delivered: None,
         }
     }
 
@@ -74,6 +80,7 @@ impl CaptureBody {
         Self {
             rx: Some(rx),
             remaining_exact: Some(len),
+            delivered: None,
         }
     }
 
@@ -84,6 +91,25 @@ impl CaptureBody {
         Self {
             rx: Some(rx),
             remaining_exact: exact_len,
+            delivered: None,
+        }
+    }
+
+    /// Like [`Self::streaming`], and `delivered` reports when a fixed-length
+    /// body has been fully taken. A zero-length body is delivered up front
+    /// because hyper never polls it.
+    fn streaming_tracked(
+        rx: mpsc::Receiver<Result<Frame<Bytes>, io::Error>>,
+        exact_len: Option<u64>,
+        delivered: Arc<AtomicBool>,
+    ) -> Self {
+        if exact_len == Some(0) {
+            delivered.store(true, Ordering::Release);
+        }
+        Self {
+            rx: Some(rx),
+            remaining_exact: exact_len,
+            delivered: Some(delivered),
         }
     }
 }
@@ -104,6 +130,11 @@ impl Body for CaptureBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if let (Some(rem), Some(data)) = (self.remaining_exact.as_mut(), frame.data_ref()) {
                     *rem = rem.saturating_sub(data.len() as u64);
+                    if *rem == 0
+                        && let Some(delivered) = &self.delivered
+                    {
+                        delivered.store(true, Ordering::Release);
+                    }
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -703,6 +734,8 @@ async fn handle_request(
         let exchange_id = started.exchange_id;
         let req_rev_id = started.request_revision_id;
         let _drain_guard = ctx.drain_guard.clone();
+        let delivered = Arc::new(AtomicBool::new(false));
+        let pump_delivered = Arc::clone(&delivered);
         tokio::spawn(async move {
             let _guard = _drain_guard;
             pump_response_body(
@@ -715,10 +748,11 @@ async fn handle_request(
                 started_instant,
                 pump_ctx,
                 tx,
+                pump_delivered,
             )
             .await;
         });
-        CaptureBody::streaming(rx, resp_content_length)
+        CaptureBody::streaming_tracked(rx, resp_content_length, delivered)
     } else {
         // No response body (HEAD, 204, 304, 1xx): wait for request body pump,
         // finalize response and exchange, and await SQLite commit before
@@ -909,25 +943,43 @@ async fn pump_response_body(
     started_instant: Instant,
     ctx: Arc<ServerContext>,
     tx: mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
+    delivered: Arc<AtomicBool>,
 ) {
     let mut resp_outcome = TerminalOutcome::Complete;
     let mut resp_category: Option<ErrorCategory> = None;
     let mut resp_reason: Option<String> = None;
+    // Hyper drops a fixed-length body once it has taken every byte, which can
+    // close `tx` before the origin's end-of-stream reaches this pump.
+    let client_has_all = || delivered.load(Ordering::Acquire);
+    let mut client_done = false;
 
     loop {
-        // Notice a client that went away even while the origin is idle.
-        let frame_res = tokio::select! {
-            biased;
-            () = tx.closed() => {
-                resp_outcome = TerminalOutcome::Interrupted;
-                resp_category = Some(ErrorCategory::ClientCancelled);
-                resp_reason = Some("client disconnected during response body".to_string());
-                break;
-            }
-            frame = incoming.frame() => match frame {
+        let frame_res = if client_done {
+            match incoming.frame().await {
                 Some(frame) => frame,
                 None => break,
-            },
+            }
+        } else {
+            // Notice a client that went away even while the origin is idle.
+            tokio::select! {
+                biased;
+                () = tx.closed() => {
+                    if client_has_all() {
+                        // Keep reading so the origin's end-of-stream decides
+                        // the recorded outcome.
+                        client_done = true;
+                        continue;
+                    }
+                    resp_outcome = TerminalOutcome::Interrupted;
+                    resp_category = Some(ErrorCategory::ClientCancelled);
+                    resp_reason = Some("client disconnected during response body".to_string());
+                    break;
+                }
+                frame = incoming.frame() => match frame {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            }
         };
         match frame_res {
             Ok(frame) => {
@@ -943,7 +995,14 @@ async fn pump_response_body(
                         .await;
                     break;
                 }
+                if client_done {
+                    continue;
+                }
                 if tx.send(Ok(frame)).await.is_err() {
+                    if client_has_all() {
+                        client_done = true;
+                        continue;
+                    }
                     resp_outcome = TerminalOutcome::Interrupted;
                     resp_category = Some(ErrorCategory::ClientCancelled);
                     resp_reason = Some("client disconnected during response body".to_string());

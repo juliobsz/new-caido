@@ -637,6 +637,145 @@ fn slow_client_backpressures_origin() {
 
 // --- disconnects --------------------------------------------------------------
 
+/// Origin that sends `head` and `body`, then holds its connection open (as a
+/// keep-alive origin would) until `release` fires or times out.
+fn holding_origin(head: String, body: Vec<u8>) -> (SocketAddr, JoinHandle<()>, mpsc::Sender<()>) {
+    let (release, released) = mpsc::channel::<()>();
+    let (addr, handle) = spawn_origin(move |mut s| {
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(&body).unwrap();
+        s.flush().unwrap();
+        let _ = released.recv_timeout(WAIT);
+    });
+    (addr, handle, release)
+}
+
+/// Keep-alive `GET` through the listener; returns the stream after the head.
+fn client_get_keep_alive(
+    listener: SocketAddr,
+    origin: SocketAddr,
+    path: &str,
+) -> (TcpStream, String) {
+    let mut c = TcpStream::connect_timeout(&listener, IO_TIMEOUT).unwrap();
+    c.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    c.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    write!(
+        c,
+        "GET http://{origin}{path} HTTP/1.1\r\nHost: {origin}\r\n\r\n"
+    )
+    .unwrap();
+    c.flush().unwrap();
+    let head = read_head(&mut c).unwrap();
+    (c, head)
+}
+
+fn assert_complete_body(detail: &ExchangeDetail, len: u64) {
+    assert_eq!(detail.summary.state, ExchangeState::Complete, "{detail:?}");
+    assert_eq!(detail.summary.error_category, None, "{detail:?}");
+    assert_eq!(detail.request.state, MessageState::Complete);
+    let resp = detail.response.as_ref().unwrap();
+    assert_eq!(resp.state, MessageState::Complete, "{detail:?}");
+    let body = resp.body.as_ref().unwrap();
+    assert_eq!(body.completeness, BodyCompleteness::Complete, "{detail:?}");
+    assert_eq!(body.committed_len, len);
+}
+
+/// Regression for Gemini's B1 on M2.2: hyper drops a `Content-Length: 0`
+/// response body without polling it, which the response pump read as a client
+/// cancellation. A keep-alive client receiving a healthy empty 200 or 302 must
+/// leave the exchange, the response and its body Complete with zero bytes.
+#[test]
+fn empty_fixed_length_responses_are_complete_not_cancelled() {
+    let dir = TempDir::new("empty-ok");
+    let mut core = WorkbenchCore::new();
+    core.create_project(dir.project()).unwrap();
+    let listener = start(&mut core, CaptureConfig::loopback(0));
+
+    const TRIALS: usize = 10;
+    for (status, extra) in [("200 OK", ""), ("302 Found", "Location: /next\r\n")] {
+        for trial in 0..TRIALS {
+            let path = format!("/empty-{}-{trial}", &status[..3]);
+            let head = format!("HTTP/1.1 {status}\r\n{extra}Content-Length: 0\r\n\r\n");
+            let (origin, o, release) = holding_origin(head, Vec::new());
+            let (c, head) = client_get_keep_alive(listener, origin, &path);
+            assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head}");
+            let detail = wait_for_terminal(&core, &path);
+            assert_complete_body(&detail, 0);
+            drop(c);
+            let _ = release.send(());
+            o.join().unwrap();
+        }
+    }
+    let report = core.stop_capture().unwrap().unwrap();
+    assert!(report.is_clean(), "{report:?}");
+}
+
+/// The analogous last-byte race: hyper drops a fixed-length body as soon as it
+/// has taken the final byte, possibly before the origin's end-of-stream reaches
+/// the pump. A client that received every byte must not be recorded as gone.
+#[test]
+fn fully_delivered_fixed_length_response_is_complete_not_cancelled() {
+    let dir = TempDir::new("last-byte");
+    let mut core = WorkbenchCore::new();
+    core.create_project(dir.project()).unwrap();
+    let listener = start(&mut core, CaptureConfig::loopback(0));
+
+    const TRIALS: usize = 10;
+    const LEN: usize = 3 * 1024;
+    for trial in 0..TRIALS {
+        let path = format!("/last-byte-{trial}");
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n");
+        let (origin, o, release) = holding_origin(head, pattern_bytes(0, LEN));
+        let (mut c, _) = client_get_keep_alive(listener, origin, &path);
+        assert_eq!(read_exact_len(&mut c, LEN), pattern_bytes(0, LEN));
+        let detail = wait_for_terminal(&core, &path);
+        assert_complete_body(&detail, LEN as u64);
+        assert_eq!(committed_bytes(&core, &detail), pattern_bytes(0, LEN));
+        drop(c);
+        let _ = release.send(());
+        o.join().unwrap();
+    }
+    let report = core.stop_capture().unwrap().unwrap();
+    assert!(report.is_clean(), "{report:?}");
+}
+
+/// A client that leaves while an idle origin still owes fixed-length bytes is
+/// recorded as a client cancellation promptly, without waiting for the origin.
+#[test]
+fn client_leaving_idle_fixed_length_body_is_cancelled_promptly() {
+    let dir = TempDir::new("idle-gone");
+    let mut core = WorkbenchCore::new();
+    core.create_project(dir.project()).unwrap();
+    let listener = start(&mut core, CaptureConfig::loopback(0));
+
+    const DECLARED: usize = 10_000;
+    const SENT: usize = 4_000;
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {DECLARED}\r\n\r\n");
+    let (origin, o, release) = holding_origin(head, pattern_bytes(0, SENT));
+    let (mut c, _) = client_get_keep_alive(listener, origin, "/idle-gone");
+    assert_eq!(read_exact_len(&mut c, SENT), pattern_bytes(0, SENT));
+    c.shutdown(Shutdown::Both).unwrap();
+    drop(c);
+
+    // The origin is still holding the connection open with bytes owed.
+    let detail = wait_for_terminal(&core, "/idle-gone");
+    assert!(!o.is_finished(), "origin released before the verdict");
+    assert_eq!(detail.summary.state, ExchangeState::Interrupted);
+    assert_eq!(
+        detail.summary.error_category,
+        Some(ErrorCategory::ClientCancelled)
+    );
+    let resp = detail.response.as_ref().unwrap();
+    assert_eq!(resp.state, MessageState::Interrupted);
+    let body = resp.body.as_ref().unwrap();
+    assert_eq!(body.completeness, BodyCompleteness::Interrupted);
+    assert_eq!(committed_bytes(&core, &detail), pattern_bytes(0, SENT));
+    let _ = release.send(());
+    o.join().unwrap();
+    let report = core.stop_capture().unwrap().unwrap();
+    assert!(report.is_clean(), "{report:?}");
+}
+
 /// A client that goes away mid-response is recorded as a client cancellation
 /// with every byte the origin delivered before it noticed.
 #[test]
