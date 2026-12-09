@@ -60,8 +60,9 @@ use exchange::{REQUIRED_V2_TABLES, ReadCounters, SCHEMA_V2_EXTENSIONS};
 use inspect::{Verdict, sidecar};
 use storage::WriterLock;
 
+use crate::history_filter::HistoryFilter;
 #[cfg(test)]
-pub(crate) use exchange::list_exchanges_query;
+pub(crate) use exchange::{history_query, list_exchanges_query};
 
 /// Oldest schema version this build can open and upgrade.
 pub const MIN_SUPPORTED_FORMAT_VERSION: u32 = 1;
@@ -389,8 +390,39 @@ impl ProjectReader {
             order,
             limit,
             cursor_seq,
+            &HistoryFilter::default(),
             &self.counters,
         )
+    }
+
+    pub(crate) fn list_filtered_history(
+        &self,
+        order: ListOrder,
+        limit: usize,
+        cursor: Option<i64>,
+        filter: &HistoryFilter,
+    ) -> Result<Vec<ExchangeSummary>, ProjectError> {
+        exchange::list_exchanges(
+            &self.conn,
+            &self.info.path,
+            order,
+            Some(limit),
+            cursor,
+            filter,
+            &self.counters,
+        )
+    }
+
+    /// Checks whether the selected exchange is visible using its summary only.
+    pub fn history_selection_matches(
+        &self,
+        id: ExchangeId,
+        filter: &HistoryFilter,
+    ) -> Result<bool, ProjectError> {
+        Ok(self
+            .read_exchange_summaries(&[id])?
+            .first()
+            .is_some_and(|summary| filter.matches_summary(summary)))
     }
 
     /// Reads summaries for specific exchange IDs without loading headers or
@@ -732,6 +764,7 @@ impl Project {
             order,
             limit,
             cursor_seq,
+            &HistoryFilter::default(),
             &self.counters,
         )
     }
@@ -1122,6 +1155,7 @@ fn attach(
         pre_upgrade_backup = Some(backup);
     }
 
+    exchange::ensure_history_host_index(&conn, display)?;
     let recovery_report = exchange::recover_orphaned_records(&mut conn, display)?;
     set_checkpoint_on_close(&conn, true, display)?;
     Ok((conn, info, recovery_report, pre_upgrade_backup))
@@ -1412,6 +1446,7 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
     .map_err(sql)?;
     tx.commit().map_err(sql)?;
 
+    exchange::ensure_history_host_index(&conn, display)?;
     storage::create_private_sidecars(target, display)?;
     let mode: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
