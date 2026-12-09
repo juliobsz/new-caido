@@ -2490,12 +2490,9 @@ async fn desktop_inspect_invalid_selection_refuses_start_without_binding(cx: &mu
 /// names the selected host, its local origin and the roots file name (never
 /// its contents), and the running session reports the same inspected host.
 ///
-/// Needs `UpstreamRoots::from_pem`, which the upstream TLS adapter provides.
+/// Uses the project CA exported through the trust panel as the upstream roots file.
 #[gpui_kit::test]
-#[ignore = "needs upstream_tls integration"]
-async fn desktop_inspect_valid_selection_shows_inspecting_indicator_needs_upstream_tls(
-    cx: &mut TestAppContext,
-) {
+async fn desktop_inspect_valid_selection_shows_inspecting_indicator(cx: &mut TestAppContext) {
     let fixture = empty_project("inspect-valid");
     let store = std::sync::Arc::new(workbench_core::MemoryCredentialStore::with_backend_name(
         "Test desktop store",

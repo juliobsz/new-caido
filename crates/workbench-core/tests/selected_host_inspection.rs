@@ -727,9 +727,9 @@ fn a_client_that_does_not_trust_the_project_ca_gets_a_clear_trust_failure() {
     // This client only trusts the origin root (like a browser without the
     // project CA imported), so it refuses the inspection leaf.
     let other_root = bench.origin_root.der.clone();
-    let err = open_tls(tcp, &other_root, HOST)
-        .err()
-        .expect("client rejects the leaf");
+    let Err(err) = open_tls(tcp, &other_root, HOST) else {
+        panic!("client must reject the inspection leaf");
+    };
     assert!(
         err.to_string().contains("UnknownIssuer") || err.kind() == ErrorKind::InvalidData,
         "{err}"
