@@ -931,3 +931,134 @@ fn live_refresh_prepends_arrivals_preserves_selection_and_reads_no_body_chunks()
     assert_eq!(reader.read_stats().body_chunk_rows, 0);
     assert_eq!(reader.read_stats().body_range_reads, 0);
 }
+
+fn begin_connect(project: &mut Project, authority: &str) -> StartedExchange {
+    let started = project
+        .begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "CONNECT".to_string(),
+            authority: authority.to_string(),
+            path: String::new(),
+            protocol_version: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            fidelity: HeaderFidelity::ParsedFields,
+            started_at_ms: 1,
+            body: None,
+        })
+        .unwrap();
+    project
+        .finish_message(started.request_revision_id, &FinishMessage::complete())
+        .unwrap();
+    started
+}
+
+fn select_and_load(session: &mut BrowseSession, reader: &ProjectReader, id: ExchangeId) -> String {
+    let request = session.select(Some(id)).unwrap();
+    let detail = request.run(reader);
+    let (accepted, window) = session.accept_detail(request, detail);
+    assert_eq!(accepted, Accepted::Applied);
+    assert!(window.is_none(), "a tunnel has no body range to read");
+    absent_note(session)
+}
+
+fn absent_note(session: &BrowseSession) -> String {
+    match session.detail() {
+        DetailPane::Loaded(d) => match &d.body {
+            BodyPane::Absent(note) => note.clone(),
+            other => panic!("expected an absent body pane, got {other:?}"),
+        },
+        other => panic!("expected loaded detail, got {other:?}"),
+    }
+}
+
+/// A CONNECT that never opened is not described as an opened tunnel, and its
+/// note never echoes the stored target or the raw connect error. A selected
+/// open tunnel that settles refreshes its outcome and byte counts in place,
+/// without a body range read or reselection.
+#[test]
+fn tunnel_notes_distinguish_unopened_and_refresh_when_a_selected_tunnel_settles() {
+    const TARGET: &str = "m32-unopened-target.test:443";
+    let dir = TempDir::new("tunnel-note");
+    let mut project = Project::create(dir.0.join("tunnel.wbproj")).unwrap();
+
+    let failed = begin_connect(&mut project, TARGET);
+    project
+        .finish_exchange(
+            failed.exchange_id,
+            &FinishExchange {
+                outcome: crate::TerminalOutcome::Failed,
+                ended_at_ms: Some(2),
+                duration_ms: Some(1),
+                error_category: Some(crate::ErrorCategory::UpstreamConnectFailed),
+                reason: Some(format!(
+                    "could not open tunnel to {TARGET}: m32-raw-os-error-text"
+                )),
+            },
+        )
+        .unwrap();
+
+    let open = begin_connect(&mut project, "127.0.0.1:443");
+    let resp = project
+        .begin_response(
+            open.exchange_id,
+            &NewResponse {
+                status_code: 200,
+                reason_phrase: Some("Connection Established".to_string()),
+                protocol_version: "HTTP/1.1".to_string(),
+                headers: Vec::new(),
+                fidelity: HeaderFidelity::ParsedFields,
+                recorded_at_ms: 2,
+                body: None,
+            },
+        )
+        .unwrap();
+
+    let reader = project.open_reader().unwrap();
+    let mut session = BrowseSession::new(3, project.info().id.clone(), 20);
+    let page = session.next_page_request().unwrap();
+    let page_res = page.run(&reader);
+    assert_eq!(session.accept_page(page, page_res), Accepted::Applied);
+
+    let note = select_and_load(&mut session, &reader, failed.exchange_id);
+    assert_eq!(
+        note,
+        "Opaque tunnel not opened: the CONNECT ended as failed; no bytes were relayed."
+    );
+    assert!(!note.contains("m32-unopened-target") && !note.contains("m32-raw-os-error"));
+    assert!(!note.contains("pass through"), "{note}");
+
+    let note = select_and_load(&mut session, &reader, open.exchange_id);
+    assert!(note.ends_with(" Tunnel open."), "{note}");
+    let generation = session.generation;
+
+    // The selected tunnel settles; the refresh updates the note in place.
+    project
+        .finish_message(resp.revision_id, &FinishMessage::complete())
+        .unwrap();
+    project
+        .finish_exchange(
+            open.exchange_id,
+            &FinishExchange {
+                reason: Some(
+                    "opaque tunnel closed: 12 bytes client->origin, 34 bytes origin->client; tunneled content was not captured"
+                        .to_string(),
+                ),
+                ..FinishExchange::complete(Some(5), Some(4))
+            },
+        )
+        .unwrap();
+    let refresh = session.refresh_selected_detail().unwrap();
+    let detail = refresh.run(&reader);
+    let (accepted, window) = session.accept_detail(refresh, detail);
+    assert_eq!(accepted, Accepted::Applied);
+    assert!(window.is_none());
+    assert_eq!(session.generation, generation, "no reselection");
+    assert_eq!(session.selected(), Some(open.exchange_id));
+    assert_eq!(
+        absent_note(&session),
+        "Opaque tunnel: tunneled bytes pass through without being captured; only connection metadata is stored. Tunnel complete: 12 bytes client->origin, 34 bytes origin->client."
+    );
+    assert_eq!(reader.read_stats().body_range_reads, 0);
+    assert_eq!(reader.read_stats().body_chunk_rows, 0);
+}

@@ -59,3 +59,6 @@ windows-sys = { version = "0.61.2", features = [
 # level which tables a read touches. Production builds keep their features.
 [dev-dependencies]
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup", "hooks"] }
+# Owned loopback TLS origin and explicit TLS client for the opaque CONNECT
+# tunnel tests (M3.2). The product relays tunnels without terminating TLS.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }

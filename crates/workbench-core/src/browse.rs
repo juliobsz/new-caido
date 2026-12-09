@@ -990,7 +990,10 @@ impl BrowseSession {
             prev.detail = detail;
             let next_meta = prev.body_meta().cloned();
             let body_changed = prev_meta != next_meta || (!prev_ready && next_meta.is_some());
-            let window = if body_changed {
+            // A message without a body has no range to read, but its absent
+            // pane explains the exchange's state (for example a tunnel's
+            // outcome and byte counts), so recompute it on every refresh.
+            let window = if body_changed || next_meta.is_none() {
                 self.request_window(prev_offset)
             } else {
                 None
@@ -1070,8 +1073,11 @@ impl BrowseSession {
         };
         let revision_id = revision.id;
         let Some(meta) = revision.body.as_ref() else {
-            loaded.body =
-                BodyPane::Absent(format!("The {} has no body.", direction_label(direction)));
+            loaded.body = BodyPane::Absent(if is_opaque_tunnel(&loaded.detail.summary) {
+                opaque_tunnel_note(&loaded.detail.summary)
+            } else {
+                format!("The {} has no body.", direction_label(direction))
+            });
             self.window_in_flight = None;
             return None;
         };
@@ -1318,6 +1324,52 @@ fn push_visible(out: &mut String, s: &str) {
             c => out.push(c),
         }
     }
+}
+
+/// Whether `summary` records an opaque `CONNECT` tunnel (metadata only).
+fn is_opaque_tunnel(summary: &ExchangeSummary) -> bool {
+    summary.method == crate::capture::CONNECT_METHOD
+}
+
+/// Body-pane explanation for a `CONNECT` exchange, built only from its state
+/// and relayed byte counts. The raw terminal reason is never echoed: for a
+/// tunnel that failed to open it can hold the target or an OS error text.
+fn opaque_tunnel_note(summary: &ExchangeSummary) -> String {
+    let state = exchange_state_label(summary.state);
+    // A tunnel's `200` is recorded only once the client connection was
+    // handed to the relay, so a CONNECT without a response never opened.
+    if !summary.has_response {
+        return if summary.state == ExchangeState::Active {
+            "Opaque tunnel not opened yet: no bytes have been relayed.".to_string()
+        } else {
+            format!(
+                "Opaque tunnel not opened: the CONNECT ended as {state}; no bytes were relayed."
+            )
+        };
+    }
+    let base = "Opaque tunnel: tunneled bytes pass through without being captured; only connection metadata is stored.";
+    if summary.state == ExchangeState::Active {
+        return format!("{base} Tunnel open.");
+    }
+    match summary
+        .terminal_reason
+        .as_deref()
+        .and_then(tunnel_byte_counts)
+    {
+        Some((to_origin, to_client)) => format!(
+            "{base} Tunnel {state}: {to_origin} bytes client->origin, {to_client} bytes origin->client."
+        ),
+        None => format!("{base} Tunnel {state}."),
+    }
+}
+
+/// Parses the relayed byte counts the tunnel relay stores at the end of its
+/// terminal reason (`...: N bytes client->origin, M bytes origin->client...`).
+fn tunnel_byte_counts(reason: &str) -> Option<(u64, u64)> {
+    let (_, counts) = reason.rsplit_once(": ")?;
+    let (to_origin, rest) = counts.split_once(" bytes client->origin, ")?;
+    let (to_client, _) = rest.split_once(" bytes origin->client")?;
+    Some((to_origin.parse().ok()?, to_client.parse().ok()?))
 }
 
 pub const fn direction_label(direction: MessageDirection) -> &'static str {

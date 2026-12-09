@@ -1,4 +1,5 @@
-//! Explicit loopback HTTP/1.1 capture listener (M2.1, `docs/specs/capture.md`).
+//! Explicit loopback HTTP/1.1 capture listener (M2.1, `docs/specs/capture.md`)
+//! with opaque HTTPS `CONNECT` pass-through (M3.2, see `tunnel`).
 //!
 //! A capture session belongs to one open project. Network I/O runs on a
 //! dedicated Tokio runtime with `hyper` HTTP/1.1 server/client handling, while
@@ -22,6 +23,7 @@ mod faults;
 mod http1;
 #[cfg(test)]
 mod tests;
+mod tunnel;
 mod writer;
 
 use std::fmt;
@@ -39,6 +41,7 @@ use crate::project::{Project, ProjectId};
 
 #[cfg(any(test, feature = "test-faults"))]
 pub use faults::StorageFaults;
+pub(crate) use tunnel::CONNECT_METHOD;
 pub use writer::CaptureEvent;
 use writer::{CaptureEventBus, SessionHealth, WriterSettings, WriterThread};
 

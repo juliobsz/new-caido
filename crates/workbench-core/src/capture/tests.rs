@@ -1172,3 +1172,110 @@ fn shutdown_mid_stream_finalizes_with_shutdown_cause() {
         SENT,
     );
 }
+
+// --- opaque tunnels (M3.2) ------------------------------------------------------
+
+/// A sibling stream's storage failure ends an open tunnel through the session
+/// shutdown signal. The tunnel must read Failed/StorageError with its byte
+/// counts and a failed connection, not a user Stop, before Stop, after Stop
+/// and after reopen.
+#[test]
+fn sibling_storage_failure_records_open_tunnel_as_storage_failure() {
+    const TO_ORIGIN: &[u8] = b"m32-storage-tunnel-to-origin";
+    const TO_CLIENT: &[u8] = b"m32-storage-tunnel-to-client!";
+    let dir = TempDir::new("tunnel-storage");
+    let mut core = WorkbenchCore::new();
+    core.create_project(dir.project()).unwrap();
+    let faults = StorageFaults::new();
+    // Tunnels store no body bytes; the sibling's first body append fails.
+    faults.fail_body_appends_after_bytes(0);
+    let mut config = CaptureConfig::loopback(0);
+    config.faults = Some(faults.clone());
+    let listener = start(&mut core, config);
+
+    // An origin that answers once, then holds the tunnel open until it ends.
+    let tunnel_origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tunnel_addr = tunnel_origin.local_addr().unwrap();
+    let origin_thread = thread::spawn(move || {
+        let (mut s, _) = tunnel_origin.accept().unwrap();
+        s.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        let mut got = vec![0u8; TO_ORIGIN.len()];
+        s.read_exact(&mut got).unwrap();
+        assert_eq!(got, TO_ORIGIN);
+        s.write_all(TO_CLIENT).unwrap();
+        let _ = read_to_end_lossy(&mut s);
+    });
+    let mut tunnel = TcpStream::connect_timeout(&listener, IO_TIMEOUT).unwrap();
+    tunnel.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    write!(
+        tunnel,
+        "CONNECT {tunnel_addr} HTTP/1.1\r\nHost: {tunnel_addr}\r\n\r\n"
+    )
+    .unwrap();
+    let head = read_head(&mut tunnel).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head:?}");
+    tunnel.write_all(TO_ORIGIN).unwrap();
+    assert_eq!(read_exact_len(&mut tunnel, TO_CLIENT.len()), TO_CLIENT);
+
+    // The sibling's body append fails and fails the session.
+    let (origin, o) = full_body_origin(4096);
+    let (mut c, _) = client_get(listener, origin, "/sibling");
+    let _ = read_to_end_lossy(&mut c);
+    o.join().unwrap();
+    let _ = read_to_end_lossy(&mut tunnel);
+    origin_thread.join().unwrap();
+
+    let reason = format!(
+        "capture storage failed while the tunnel was open: {} bytes client->origin, {} bytes origin->client; tunneled content was not captured",
+        TO_ORIGIN.len(),
+        TO_CLIENT.len()
+    );
+    let tunnel_row = |reader: &crate::project::ProjectReader| {
+        reader
+            .list_exchanges(ListOrder::Ascending, Some(10), None)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.method == "CONNECT")
+            .unwrap()
+    };
+    let check = |reader: &crate::project::ProjectReader, stage: &str| {
+        let row = tunnel_row(reader);
+        assert_eq!(row.state, ExchangeState::Failed, "{stage}: {row:?}");
+        assert_eq!(
+            row.error_category,
+            Some(ErrorCategory::StorageError),
+            "{stage}"
+        );
+        assert_eq!(
+            row.terminal_reason.as_deref(),
+            Some(reason.as_str()),
+            "{stage}"
+        );
+        assert_eq!(row.status_code, Some(200), "{stage}");
+        let conn = reader.read_connection(row.connection_id.unwrap()).unwrap();
+        assert_eq!(conn.state, ConnectionState::Failed, "{stage}");
+    };
+
+    // Before Stop.
+    assert!(
+        wait_until(|| {
+            let reader = core.open_reader().unwrap();
+            tunnel_row(&reader).state.is_terminal()
+        }),
+        "the tunnel record never settled"
+    );
+    assert!(faults.commands_failed() > 0, "no append failed");
+    check(&core.open_reader().unwrap(), "before stop");
+
+    // After Stop.
+    let report = core.stop_capture().unwrap().unwrap();
+    assert!(report.write_error.is_some());
+    check(&core.open_reader().unwrap(), "after stop");
+
+    // After reopen.
+    core.close_project().unwrap();
+    let mut reopened = WorkbenchCore::new();
+    reopened.open_project(dir.project()).unwrap();
+    assert!(!reopened.last_recovery_report().unwrap().recovered_any());
+    check(&reopened.open_reader().unwrap(), "after reopen");
+}
