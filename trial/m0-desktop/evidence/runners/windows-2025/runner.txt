@@ -1,0 +1,19 @@
+runner_os=Windows win25-vs2026 20261129.326.1
+arch=X64
+
+
+Name                      : INTEL(R) XEON(R) PLATINUM 8573C
+NumberOfLogicalProcessors : 2
+
+
+
+
+
+Name          : Microsoft Hyper-V Video
+DriverVersion : 10.0.26100.1150
+
+
+
+8584425472
+-rw-r--r-- 1 runneradmin 197121      531 Dec  8 21:33 target/release/workbench-desktop-trial.d
+-rwxr-xr-x 2 runneradmin 197121 12803584 Dec  8 21:33 target/release/workbench-desktop-trial.exe

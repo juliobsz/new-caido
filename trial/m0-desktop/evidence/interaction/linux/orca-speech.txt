@@ -1,0 +1,64 @@
+23:35:14.937623 - SPEECH OUTPUT: 'Screen reader on.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:14.940841 - BRAILLE LINE:  'Screen reader on.'
+23:35:21.841984 - BRAILLE LINE:  'workbench-desktop-trial application HTTP inspection workbench — M0.1 trial frame'
+23:35:21.855106 - SPEECH OUTPUT: 'HTTP inspection workbench — M0.1 trial frame.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:21.908424 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded list box'
+23:35:21.937987 - SPEECH OUTPUT: 'HTTP inspection workbench (M0.1 desktop trial) embedded' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:21.940607 - SPEECH OUTPUT: 'Exchange history.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:21.942788 - SPEECH OUTPUT: 'List with 35 items.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:25.170621 - SPEECH OUTPUT: 'left control' {'established': False}
+23:35:25.184377 - SPEECH OUTPUT: 'l' {'established': False}
+23:35:25.256427 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded History filter  $l'
+23:35:25.270400 - SPEECH OUTPUT: 'History filter entry method:GET status:4xx host:api.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:26.689470 - SPEECH OUTPUT: 's' {'established': False}
+23:35:26.720039 - SPEECH OUTPUT: 't' {'established': False}
+23:35:26.767143 - SPEECH OUTPUT: 'a' {'established': False}
+23:35:26.783906 - SPEECH OUTPUT: 't' {'established': False}
+23:35:26.823946 - SPEECH OUTPUT: 'u' {'established': False}
+23:35:26.846223 - SPEECH OUTPUT: 's' {'established': False}
+23:35:26.878730 - SPEECH OUTPUT: 'left shift' {'established': False}
+23:35:26.886816 - SPEECH OUTPUT: ':' {'established': False}
+23:35:26.913018 - SPEECH OUTPUT: '4' {'established': False}
+23:35:26.951012 - SPEECH OUTPUT: '0' {'established': False}
+23:35:26.978918 - SPEECH OUTPUT: '4' {'established': False}
+23:35:28.017040 - SPEECH OUTPUT: 'return' {'established': False}
+23:35:29.538602 - SPEECH OUTPUT: 'tab' {'established': False}
+23:35:29.590239 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded list box'
+23:35:29.631204 - SPEECH OUTPUT: 'Exchange history.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:29.633866 - SPEECH OUTPUT: 'List with 35 items.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:31.168961 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded Exchange 1, PATCH internal.example.invalid/api/v1/carts/76448, status 404 Not Found, 2902 bytes list box Exchange 1, PATCH internal.example.invalid/api/v1/carts/76448, status 404 Not Found, 2902 bytes'
+23:35:31.179923 - SPEECH OUTPUT: 'Exchange 1, PATCH internal.example.invalid/api/v1/carts/76448, status 404 Not Found, 2902 bytes.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:31.246044 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded  00000000  7b 22 72 6f 77 22 3a 31  2c 22 69 22 3a 30 2c 22  |{"row":1,"i":0,"| list box 00000000  7b 22 72 6f 77 22 3a 31  2c 22 69 22 3a 30 2c 22  |{"row":1,"i":0,"|'
+23:35:31.263036 - SPEECH OUTPUT: 'Exchange detail document frame' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:31.265971 - SPEECH OUTPUT: 'Body hex rows List with 33 items' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:31.268479 - SPEECH OUTPUT: '00000000  7b 22 72 6f 77 22 3a 31  2c 22 69 22 3a 30 2c 22  |{"row":1,"i":0,"|' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:31.306552 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded  Hex page tab'
+23:35:31.315133 - SPEECH OUTPUT: 'Hex page tab.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:31.363139 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded Exchange 1, PATCH internal.example.invalid/api/v1/carts/76448, status 404 Not Found, 2902 bytes list box Exchange 1, PATCH internal.example.invalid/api/v1/carts/76448, status 404 Not Found, 2902 bytes'
+23:35:31.395339 - SPEECH OUTPUT: 'Exchange history List with 35 items' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:31.398044 - SPEECH OUTPUT: 'Exchange 1, PATCH internal.example.invalid/api/v1/carts/76448, status 404 Not Found, 2902 bytes.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:32.699173 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded Exchange 3, PATCH api.fixture.test/api/v2/users/57937, status 404 Not Found, 2109 bytes list box Exchange 3, PATCH api.fixture.test/api/v2/users/57937, status 404 Not Found, 2109 bytes'
+23:35:32.712038 - SPEECH OUTPUT: 'Exchange 3, PATCH api.fixture.test/api/v2/users/57937, status 404 Not Found, 2109 bytes.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:34.257691 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded Exchange 15, POST static.fixture.test/api/v4/carts/71474, status 404 Not Found, 3806 bytes list box Exchange 15, POST static.fixture.test/api/v4/carts/71474, status 404 Not Found, 3806 bytes'
+23:35:34.286487 - SPEECH OUTPUT: 'Exchange 15, POST static.fixture.test/api/v4/carts/71474, status 404 Not Found, 3806 bytes.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:35.643602 - SPEECH OUTPUT: 'left control' {'established': False}
+23:35:35.670913 - SPEECH OUTPUT: '2' {'established': False}
+23:35:35.760066 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded  00000000  7b 22 72 6f 77 22 3a 31  35 2c 22 69 22 3a 30 2c  |{"row":15,"i":0,| list box 00000000  7b 22 72 6f 77 22 3a 31  35 2c 22 69 22 3a 30 2c  |{"row":15,"i":0,|'
+23:35:35.786667 - SPEECH OUTPUT: 'Exchange detail document frame' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:35.790341 - SPEECH OUTPUT: 'Body hex rows List with 33 items' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:35.794095 - SPEECH OUTPUT: '00000000  7b 22 72 6f 77 22 3a 31  35 2c 22 69 22 3a 30 2c  |{"row":15,"i":0,|' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:37.177663 - SPEECH OUTPUT: 'left shift' {'established': False}
+23:35:37.280769 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded  00000000  7b 22 72 6f 77 22 3a 31  35 2c 22 69 22 3a 30 2c  |{"row":15,"i":0,| 00000010  22 76 22 3a 22 64 63 36  30 37 36 63 63 32 31 30  |"v":"dc6076cc210| list box 00000010  22 76 22 3a 22 64 63 36  30 37 36 63 63 32 31 30  |"v":"dc6076cc210|'
+23:35:37.290019 - SPEECH OUTPUT: '00000010  22 76 22 3a 22 64 63 36  30 37 36 63 63 32 31 30  |"v":"dc6076cc210|' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:37.356566 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded  00000000  7b 22 72 6f 77 22 3a 31  35 2c 22 69 22 3a 30 2c  |{"row":15,"i":0,| 00000010  22 76 22 3a 22 64 63 36  30 37 36 63 63 32 31 30  |"v":"dc6076cc210| list box 00000000  7b 22 72 6f 77 22 3a 31  35 2c 22 69 22 3a 30 2c  |{"row":15,"i":0,|'
+23:35:37.366119 - SPEECH OUTPUT: '00000000  7b 22 72 6f 77 22 3a 31  35 2c 22 69 22 3a 30 2c  |{"row":15,"i":0,|' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:38.725316 - SPEECH OUTPUT: 'left control' {'established': False}
+23:35:38.735379 - SPEECH OUTPUT: 'c' {'established': False}
+23:35:40.306069 - SPEECH OUTPUT: 'left control' {'established': False}
+23:35:40.317944 - SPEECH OUTPUT: 't' {'established': False}
+23:35:40.508809 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded  {"row":15,"i":0,"v":"dc6076cc210c0dcc"} list box {"row":15,"i":0,"v":"dc6076cc210c0dcc"}'
+23:35:40.516465 - SPEECH OUTPUT: '{"row":15,"i":0,"v":"dc6076cc210c0dcc"}' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:40.575599 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded  Text page tab'
+23:35:40.588598 - SPEECH OUTPUT: 'Text page tab.' {'established': False, 'family': {'name': None, 'gender': None, 'lang': None, 'dialect': None, 'variant': None}}
+23:35:41.843301 - SPEECH OUTPUT: 'left shift' {'established': False}
+23:35:41.937713 - BRAILLE LINE:  'HTTP inspection workbench (M0.1 desktop trial) embedded Exchange 15, POST static.fixture.test/api/v4/carts/71474, status 404 Not Found, 3806 bytes list box Exchange 15, POST static.fixture.test/api/v4/carts/71474, status 404 Not Found, 3806 bytes'

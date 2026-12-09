@@ -1,0 +1,53 @@
+handleFocusChangedEvent called with element [None] button with automationID ImmersiveBackground, className ApplicationManager_ImmersiveShellWindow and frameworkID Win32
+window has UIA server side provider
+Treating as UIA
+Speaking [LangChangeCommand ('en_US'), 'C:\\ProgramData\\GitHub\\HostedComputeAgent\\hosted-compute-agent', 'window', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('en_US'), 'Default', 'terminal', 'C:\\ProgramData\\GitHub\\HostedComputeAgent\\hosted-compute-agent', CancellableSpeech (still valid)]
+window has UIA server side provider
+Treating as UIA
+window has UIA server side provider
+Treating as UIA
+Window found in goodUIAWindowClassNames. Treating as UIA
+handleFocusChangedEvent called with element D:\a\new-caido\new-caido\trial\m0-desktop\target\release\workbench-desktop-trial.exe window with automationID [None], className CASCADIA_HOSTING_WINDOW_CLASS and frameworkID Win32
+handleFocusChangedEvent called with element Default terminal with automationID [None], className TermControl and frameworkID XAML
+handleFocusChangedEvent called with element [None] pane with automationID [None], className [None] and frameworkID XAML
+handleFocusChangedEvent called with element Default terminal with automationID [None], className TermControl and frameworkID XAML
+handleFocusChangedEvent called with element D:\a\new-caido\new-caido\trial\m0-desktop\target\release\workbench-desktop-trial.exe window with automationID [None], className CASCADIA_HOSTING_WINDOW_CLASS and frameworkID Win32
+Speaking [LangChangeCommand ('en_US'), 'D:\\a\\new-caido\\new-caido\\trial\\m0-desktop\\target\\release\\workbench-desktop-trial.exe', 'window', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('en_US'), 'Default', 'terminal', 'D:\\a\\new-caido\\new-caido\\trial\\m0-desktop\\target\\release\\workbench-desktop-trial.exe', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('en_US'), 'Default', 'terminal', 'D:\\a\\new-caido\\new-caido\\trial\\m0-desktop\\target\\release\\workbench-desktop-trial.exe', CancellableSpeech (still valid), 'blank']
+window has UIA server side provider
+Treating as UIA
+handleFocusChangedEvent called with element HTTP inspection workbench — M0.1 trial window with automationID [None], className Zed::Window and frameworkID Win32
+Speaking [LangChangeCommand ('en_US'), 'HTTP inspection workbench — M0.1 trial', 'window', CancellableSpeech (still valid)]
+window has UIA server side provider
+Treating as UIA
+window has UIA server side provider
+Treating as UIA
+window has UIA server side provider
+Treating as UIA
+window has UIA server side provider
+Treating as UIA
+window has UIA server side provider
+Treating as UIA
+window has UIA server side provider
+Treating as UIA
+window has UIA server side provider
+Treating as UIA
+window has UIA server side provider
+Treating as UIA
+window has UIA server side provider
+Treating as UIA
+Window found in goodUIAWindowClassNames. Treating as UIA
+window has UIA server side provider
+Treating as UIA
+window has UIA server side provider
+Treating as UIA
+handleFocusChangedEvent called with element Default terminal with automationID [None], className TermControl and frameworkID XAML
+handleFocusChangedEvent called with element Default terminal with automationID [None], className TermControl and frameworkID XAML
+window has UIA server side provider
+Treating as UIA
+Speaking [LangChangeCommand ('en_US'), 'Default', 'terminal', CancellableSpeech (still valid)]
+handleFocusChangedEvent called with element C:\ProgramData\GitHub\HostedComputeAgent\hosted-compute-agent window with automationID [None], className CASCADIA_HOSTING_WINDOW_CLASS and frameworkID Win32
+Speaking [LangChangeCommand ('en_US'), 'C:\\ProgramData\\GitHub\\HostedComputeAgent\\hosted-compute-agent', 'window', CancellableSpeech (still valid)]
+Speaking [LangChangeCommand ('en_US'), 'Default', 'terminal', 'C:\\ProgramData\\GitHub\\HostedComputeAgent\\hosted-compute-agent', CancellableSpeech (still valid)]

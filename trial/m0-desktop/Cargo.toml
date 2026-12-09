@@ -1,0 +1,21 @@
+[package]
+name = "workbench-desktop-trial"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "M0.1 synthetic offline GPUI desktop qualification. Not product code."
+
+[[bin]]
+name = "workbench-desktop-trial"
+path = "src/main.rs"
+
+[dependencies]
+# GPUI Kit pins GPUI (published as gpui-pre) and its platform crate to exact
+# matching versions. Keep this pin and the lockfile together.
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "x11"] }
+memory-stats = "=1.2.0"
+
+[profile.release]
+debug = "line-tables-only"
+
+[workspace]
