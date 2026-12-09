@@ -231,6 +231,9 @@ fn removing_an_annotation_persists_after_reopen() {
     );
 }
 
+// The fault hook exists only with `test-faults`; the workspace test run
+// enables it through the desktop crate's dev-dependency.
+#[cfg(feature = "test-faults")]
 #[test]
 fn failed_save_reports_the_error_and_writes_nothing_then_retry_succeeds() {
     let dir = TempDir::new("failure");
