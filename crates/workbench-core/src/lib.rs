@@ -12,7 +12,16 @@ pub mod project;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-pub use project::{Project, ProjectError, ProjectId, ProjectInfo};
+pub use project::{
+    BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness, BodyId, BodyMeta,
+    BodyRange, ConnectionId, ConnectionRecord, ConnectionState, DEFAULT_BODY_CHUNK_SIZE,
+    ErrorCategory, ExchangeDetail, ExchangeId, ExchangeState, ExchangeSummary, FinishExchange,
+    FinishMessage, HeaderFidelity, HeaderField, ListOrder, MAX_BODY_CHUNK_SIZE,
+    MIN_SUPPORTED_FORMAT_VERSION, MessageDirection, MessageRevision, MessageState, NewBody,
+    NewConnection, NewRequest, NewResponse, PROJECT_FORMAT_VERSION, Project, ProjectError,
+    ProjectId, ProjectInfo, ProjectReader, RECOVERY_INTERRUPTED_REASON, RecoveryReport, RevisionId,
+    StartedExchange, StartedResponse, TerminalOutcome,
+};
 
 /// A project lifecycle step that blocks on disk I/O.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,10 +158,25 @@ impl DetailStatus {
 /// Bounded notifications emitted by the core when workbench state changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreNotification {
-    FilterUpdated { query: String },
+    FilterUpdated {
+        query: String,
+    },
     FilterCleared,
-    ProjectOpened { id: ProjectId },
-    ProjectClosed { id: ProjectId },
+    ProjectOpened {
+        id: ProjectId,
+    },
+    ProjectClosed {
+        id: ProjectId,
+    },
+    ExchangeRecorded {
+        project_id: ProjectId,
+        exchange_id: ExchangeId,
+        seq: i64,
+    },
+    ExchangeUpdated {
+        project_id: ProjectId,
+        exchange_id: ExchangeId,
+    },
 }
 
 /// Result of draining queued notifications from the core.
@@ -175,7 +199,7 @@ pub struct WorkbenchSnapshot {
     pub status_line: String,
 }
 
-/// Headless workbench core state machine for the M0.2 build baseline.
+/// Headless workbench core state machine.
 #[derive(Debug)]
 pub struct WorkbenchCore {
     project: Option<Project>,
@@ -183,6 +207,7 @@ pub struct WorkbenchCore {
     project_job: Option<String>,
     listener: ListenerState,
     filter_query: String,
+    exchange_count: usize,
     status_line: String,
     notification_capacity: usize,
     notifications: VecDeque<CoreNotification>,
@@ -211,6 +236,7 @@ impl WorkbenchCore {
             project_job: None,
             listener: ListenerState::Stopped,
             filter_query: String::new(),
+            exchange_count: 0,
             status_line: "Ready. No project open; listener stopped.".to_string(),
             notification_capacity,
             notifications: VecDeque::with_capacity(notification_capacity),
@@ -235,7 +261,7 @@ impl WorkbenchCore {
             project: self.project_state(),
             listener: self.listener,
             filter_query: self.filter_query.clone(),
-            exchange_count: 0,
+            exchange_count: self.exchange_count,
             empty_history,
             detail: DetailStatus::Empty(empty_history),
             status_line: self.status_line.clone(),
@@ -245,6 +271,17 @@ impl WorkbenchCore {
     /// Returns the open project's identity, if any.
     pub fn project_info(&self) -> Option<&ProjectInfo> {
         self.project.as_ref().map(Project::info)
+    }
+
+    /// Returns the startup recovery report of the currently open project, if any.
+    pub fn last_recovery_report(&self) -> Option<RecoveryReport> {
+        self.project.as_ref().map(Project::recovery_report)
+    }
+
+    /// Returns the pre-upgrade recoverable backup path if opening the current
+    /// project upgraded it from an earlier format version.
+    pub fn pre_upgrade_backup(&self) -> Option<&Path> {
+        self.project.as_ref().and_then(Project::pre_upgrade_backup)
     }
 
     fn project_state(&self) -> ProjectState {
@@ -320,6 +357,7 @@ impl WorkbenchCore {
             self.status_line = activity.clone();
         }
         self.project_job = Some(activity);
+        self.exchange_count = 0;
         Ok(ProjectJob {
             previous: self.project.take(),
             action,
@@ -364,28 +402,218 @@ impl WorkbenchCore {
         match opened.expect("create and open jobs report a result") {
             Ok(project) => {
                 let info = project.info().clone();
-                self.status_line = format!(
-                    "{} project {} · ID {} · format v{}",
-                    if verb == "create" {
-                        "Created"
-                    } else {
-                        "Opened"
-                    },
-                    info.display_name(),
-                    info.id.short(),
-                    info.format_version,
-                );
+                let count = project.exchange_count().unwrap_or(0);
+                let recovery = project.recovery_report();
+                self.status_line = if recovery.recovered_any() {
+                    format!(
+                        "{} project {} · ID {} · format v{} · recovered {} interrupted exchange(s)",
+                        if verb == "create" {
+                            "Created"
+                        } else {
+                            "Opened"
+                        },
+                        info.display_name(),
+                        info.id.short(),
+                        info.format_version,
+                        recovery.exchanges_interrupted,
+                    )
+                } else {
+                    format!(
+                        "{} project {} · ID {} · format v{}",
+                        if verb == "create" {
+                            "Created"
+                        } else {
+                            "Opened"
+                        },
+                        info.display_name(),
+                        info.id.short(),
+                        info.format_version,
+                    )
+                };
                 self.push_notification(CoreNotification::ProjectOpened {
                     id: info.id.clone(),
                 });
+                self.exchange_count = count;
                 self.project = Some(project);
                 Ok(Some(info))
             }
             Err(err) => {
+                self.exchange_count = 0;
                 self.status_line = format!("Could not {verb} project: {err}");
                 Err(err)
             }
         }
+    }
+
+    /// Opens a separate read-only WAL connection to the active project for
+    /// concurrent snapshot reads (ADR 0002).
+    pub fn open_reader(&self) -> Result<ProjectReader, ProjectError> {
+        self.project_ref()?.open_reader()
+    }
+
+    /// Starts a new active connection record in the open project.
+    pub fn begin_connection(&mut self, spec: &NewConnection) -> Result<ConnectionId, ProjectError> {
+        self.project_mut()?.begin_connection(spec)
+    }
+
+    /// Finalizes an active connection record in the open project.
+    pub fn finish_connection(
+        &mut self,
+        id: ConnectionId,
+        state: ConnectionState,
+        ended_at_ms: Option<i64>,
+    ) -> Result<(), ProjectError> {
+        self.project_mut()?
+            .finish_connection(id, state, ended_at_ms)
+    }
+
+    /// Starts a new exchange with its request metadata, ordered headers and
+    /// optional streaming request body, emitting a bounded notification after commit.
+    pub fn begin_exchange(&mut self, req: &NewRequest) -> Result<StartedExchange, ProjectError> {
+        let project = self.project_mut()?;
+        let project_id = project.info().id.clone();
+        let started = project.begin_exchange(req)?;
+        self.exchange_count = self.exchange_count.saturating_add(1);
+        self.push_notification(CoreNotification::ExchangeRecorded {
+            project_id,
+            exchange_id: started.exchange_id,
+            seq: started.seq,
+        });
+        Ok(started)
+    }
+
+    /// Records response metadata, ordered headers and optional streaming
+    /// response body on an active exchange in the open project.
+    pub fn begin_response(
+        &mut self,
+        exchange_id: ExchangeId,
+        resp: &NewResponse,
+    ) -> Result<StartedResponse, ProjectError> {
+        let project = self.project_mut()?;
+        let project_id = project.info().id.clone();
+        let started = project.begin_response(exchange_id, resp)?;
+        self.push_notification(CoreNotification::ExchangeUpdated {
+            project_id,
+            exchange_id,
+        });
+        Ok(started)
+    }
+
+    /// Atomically appends immutable body bytes in bounded contiguous chunks and
+    /// advances the committed length in one transaction.
+    pub fn append_body_bytes(
+        &mut self,
+        body_id: BodyId,
+        bytes: &[u8],
+    ) -> Result<BodyAppendResult, ProjectError> {
+        let project = self.project_mut()?;
+        let project_id = project.info().id.clone();
+        let (result, exchange_id) = project.append_body_bytes_with_exchange(body_id, bytes)?;
+        if let Some(exchange_id) = exchange_id {
+            self.push_notification(CoreNotification::ExchangeUpdated {
+                project_id,
+                exchange_id,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Finalizes an active message revision and its active body (if any) with a
+    /// terminal outcome.
+    pub fn finish_message(
+        &mut self,
+        revision_id: RevisionId,
+        finish: &FinishMessage,
+    ) -> Result<ExchangeId, ProjectError> {
+        let project = self.project_mut()?;
+        let project_id = project.info().id.clone();
+        let exchange_id = project.finish_message(revision_id, finish)?;
+        self.push_notification(CoreNotification::ExchangeUpdated {
+            project_id,
+            exchange_id,
+        });
+        Ok(exchange_id)
+    }
+
+    /// Finalizes an active exchange with a terminal outcome.
+    pub fn finish_exchange(
+        &mut self,
+        exchange_id: ExchangeId,
+        finish: &FinishExchange,
+    ) -> Result<(), ProjectError> {
+        let project = self.project_mut()?;
+        let project_id = project.info().id.clone();
+        project.finish_exchange(exchange_id, finish)?;
+        self.push_notification(CoreNotification::ExchangeUpdated {
+            project_id,
+            exchange_id,
+        });
+        Ok(())
+    }
+
+    /// Returns the number of exchanges stored in the open project.
+    pub fn exchange_count(&self) -> Result<usize, ProjectError> {
+        self.project_ref()?.exchange_count()
+    }
+
+    /// Reads one connection record from the open project.
+    pub fn read_connection(&self, id: ConnectionId) -> Result<ConnectionRecord, ProjectError> {
+        self.project_ref()?.read_connection(id)
+    }
+
+    /// Lists exchange summaries ordered by monotonic insertion sequence.
+    pub fn list_exchanges(
+        &self,
+        order: ListOrder,
+        limit: Option<usize>,
+        cursor_seq: Option<i64>,
+    ) -> Result<Vec<ExchangeSummary>, ProjectError> {
+        self.project_ref()?.list_exchanges(order, limit, cursor_seq)
+    }
+
+    /// Reads exchange metadata, request revision and optional response revision
+    /// without loading body chunk bytes.
+    pub fn read_exchange(&self, exchange_id: ExchangeId) -> Result<ExchangeDetail, ProjectError> {
+        self.project_ref()?.read_exchange(exchange_id)
+    }
+
+    /// Reads body metadata independently of its chunk bytes.
+    pub fn read_body_meta(&self, body_id: BodyId) -> Result<BodyMeta, ProjectError> {
+        self.project_ref()?.read_body_meta(body_id)
+    }
+
+    /// Lists chunk offsets and lengths for a body without reading chunk bytes.
+    pub fn list_body_chunks(&self, body_id: BodyId) -> Result<Vec<BodyChunkMeta>, ProjectError> {
+        self.project_ref()?.list_body_chunks(body_id)
+    }
+
+    /// Reads an ordered byte range `[offset, offset + len)` clamped to the
+    /// committed length, reporting available length and completeness.
+    pub fn read_body_range(
+        &self,
+        body_id: BodyId,
+        offset: u64,
+        len: usize,
+    ) -> Result<BodyRange, ProjectError> {
+        self.project_ref()?.read_body_range(body_id, offset, len)
+    }
+
+    fn project_ref(&self) -> Result<&Project, ProjectError> {
+        if let Some(running) = &self.project_job {
+            return Err(ProjectError::ActionInProgress {
+                running: running.clone(),
+            });
+        }
+        self.project.as_ref().ok_or(ProjectError::NoOpenProject)
+    }
+
+    fn project_mut(&mut self) -> Result<&mut Project, ProjectError> {
+        if let Some(running) = &self.project_job {
+            return Err(ProjectError::ActionInProgress {
+                running: running.clone(),
+            });
+        }
+        self.project.as_mut().ok_or(ProjectError::NoOpenProject)
     }
 
     /// Updates the history filter text and returns the resulting snapshot.

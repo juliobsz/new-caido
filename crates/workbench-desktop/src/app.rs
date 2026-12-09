@@ -282,7 +282,9 @@ impl WorkbenchView {
                 CoreNotification::FilterUpdated { .. }
                 | CoreNotification::FilterCleared
                 | CoreNotification::ProjectOpened { .. }
-                | CoreNotification::ProjectClosed { .. } => {}
+                | CoreNotification::ProjectClosed { .. }
+                | CoreNotification::ExchangeRecorded { .. }
+                | CoreNotification::ExchangeUpdated { .. } => {}
             }
         }
         if batch.dropped > 0 {

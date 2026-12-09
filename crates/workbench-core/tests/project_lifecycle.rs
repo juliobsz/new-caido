@@ -119,18 +119,39 @@ fn helper_process() {
             std::io::stdin().read_line(&mut line).unwrap();
             project.close().unwrap();
         }
-        // Commit a newer format into the WAL after a v1 checkpoint, then exit
-        // without destructors so the WAL is never checkpointed.
-        "wal-v2" => {
+        // Commit a newer format into the WAL after a current-format checkpoint,
+        // then exit without destructors so the WAL is never checkpointed.
+        "wal-newer" => {
+            let next_version = PROJECT_FORMAT_VERSION + 1;
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
+            conn.execute_batch(&format!(
                 "PRAGMA wal_autocheckpoint = 0;
                  BEGIN;
-                 PRAGMA user_version = 2;
+                 PRAGMA user_version = {next_version};
                  CREATE TABLE future_sentinel (value TEXT NOT NULL);
                  INSERT INTO future_sentinel VALUES ('committed-in-wal');
-                 COMMIT;",
-            )
+                 COMMIT;"
+            ))
+            .unwrap();
+            println!(
+                "
+{READY}"
+            );
+            std::io::stdout().flush().unwrap();
+            process::exit(0);
+        }
+        // Commit only a newer `user_version` on page 1 into the WAL without
+        // modifying multi-page `sqlite_schema` b-trees, so a test can validly
+        // append page 1 back in a control WAL frame.
+        "wal-newer-header" => {
+            let next_version = PROJECT_FORMAT_VERSION + 1;
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA wal_autocheckpoint = 0;
+                 BEGIN;
+                 PRAGMA user_version = {next_version};
+                 COMMIT;"
+            ))
             .unwrap();
             println!(
                 "
@@ -471,43 +492,45 @@ fn newer_format_in_main_file_is_refused_unchanged() {
 fn newer_rollback_journal_project_is_not_switched_to_wal() {
     let dir = TempDir::new("newer-rollback");
     let path = dir.join("rollback.wbproj");
+    let newer = PROJECT_FORMAT_VERSION + 1;
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(&format!(
             "PRAGMA journal_mode = DELETE;
              PRAGMA application_id = {PROJECT_APPLICATION_ID};
-             PRAGMA user_version = 2;
+             PRAGMA user_version = {newer};
              CREATE TABLE future_sentinel (value TEXT);"
         ))
         .unwrap();
     }
     let before = snapshot(&dir.0);
     assert_eq!(before.len(), 1);
-    assert_unsupported(Project::open(&path), 2);
+    assert_unsupported(Project::open(&path), newer);
     assert_eq!(snapshot(&dir.0), before);
 }
 
-/// Gemini's M1.1 regression: v2 committed into the WAL after a v1
+/// Gemini's M1.1 regression: a newer version committed into the WAL after a
 /// checkpoint by a writer that exited without closing. The main file still
-/// says v1. Ordinary read-only SQLite would create or rewrite `-shm`.
+/// says the current version. Ordinary read-only SQLite would create or rewrite `-shm`.
 #[test]
 fn newer_format_committed_only_in_wal_is_refused_with_sidecars_preserved() {
     let source_dir = TempDir::new("wal-source");
     let source = source_dir.join("wal.wbproj");
+    let newer = PROJECT_FORMAT_VERSION + 1;
     Project::create(&source).unwrap().close().unwrap();
-    spawn_helper("wal-v2", &source).wait();
+    spawn_helper("wal-newer", &source).wait();
 
     let wal = with_suffix(&source, "-wal");
     let shm = with_suffix(&source, "-shm");
     assert!(
         fs::metadata(&wal).unwrap().len() > 32,
-        "WAL holds the v2 commit"
+        "WAL holds the newer-version commit"
     );
     assert!(shm.exists());
     assert_eq!(
         header_u32(&source, 60),
         PROJECT_FORMAT_VERSION,
-        "main file must still say v1 so the test exercises WAL detection"
+        "main file must still say the current format so the test exercises WAL detection"
     );
 
     let copy = |tag: &str, with_shm: bool| {
@@ -525,8 +548,8 @@ fn newer_format_committed_only_in_wal_is_refused_with_sidecars_preserved() {
         let (dir, path) = copy(if with_shm { "wal-shm" } else { "wal-noshm" }, with_shm);
         let before = snapshot(&dir.0);
         assert_eq!(before.len(), if with_shm { 3 } else { 2 });
-        assert_unsupported(Project::open(&path), 2);
-        assert_unsupported(Project::open(&path), 2);
+        assert_unsupported(Project::open(&path), newer);
+        assert_unsupported(Project::open(&path), newer);
         assert_eq!(
             snapshot(&dir.0),
             before,
@@ -534,7 +557,7 @@ fn newer_format_committed_only_in_wal_is_refused_with_sidecars_preserved() {
         );
     }
 
-    // Prove the fixture: SQLite itself sees the WAL-committed v2 state.
+    // Prove the fixture: SQLite itself sees the WAL-committed newer state.
     let (_dir, probe) = copy("wal-probe", false);
     let conn = Connection::open(&probe).unwrap();
     let version: u32 = conn
@@ -543,9 +566,9 @@ fn newer_format_committed_only_in_wal_is_refused_with_sidecars_preserved() {
     let sentinel: String = conn
         .query_row("SELECT value FROM future_sentinel", [], |r| r.get(0))
         .unwrap();
-    assert_eq!((version, sentinel.as_str()), (2, "committed-in-wal"));
+    assert_eq!((version, sentinel.as_str()), (newer, "committed-in-wal"));
 
-    // Clean control: the same v1 project without the WAL opens normally.
+    // Clean control: the same project without the WAL opens normally.
     let control_dir = TempDir::new("wal-control");
     let control = control_dir.join("control.wbproj");
     let id = {
@@ -618,33 +641,51 @@ fn sqlite_user_version(db: &Path, wal: Option<&[u8]>) -> rusqlite::Result<u32> {
 }
 
 /// Gemini F2: preflight read past a WAL frame with page number zero, where
-/// SQLite's recovery stops, and so let a v2 project reach lock creation.
+/// SQLite's recovery stops, and so let a newer-format project reach lock creation.
 #[test]
 fn wal_frames_after_a_zero_page_number_are_ignored_like_sqlite() {
     let source_dir = TempDir::new("zero-frame-source");
     let source = source_dir.join("p.wbproj");
+    let newer = PROJECT_FORMAT_VERSION + 1;
     Project::create(&source).unwrap().close().unwrap();
-    let main_v1 = fs::read(&source).unwrap();
-    spawn_helper("wal-v2", &source).wait();
-    let v2_wal = fs::read(with_suffix(&source, "-wal")).unwrap();
-    let page_size = be_u32(&v2_wal, 8) as usize;
-    let db_pages = be_u32(&v2_wal, v2_wal.len() - page_size - 24 + 4);
+    let main_current = fs::read(&source).unwrap();
+    spawn_helper("wal-newer-header", &source).wait();
+    let newer_wal = fs::read(with_suffix(&source, "-wal")).unwrap();
+    let page_size = be_u32(&newer_wal, 8) as usize;
+    let db_pages = be_u32(&newer_wal, newer_wal.len() - page_size - 24 + 4);
     assert_ne!(db_pages, 0, "the fixture WAL ends with a commit frame");
-    let page1_v1 = &main_v1[..page_size];
-    assert_eq!(be_u32(page1_v1, 60), 1);
+    let page1_current = &main_current[..page_size];
+    assert_eq!(be_u32(page1_current, 60), PROJECT_FORMAT_VERSION);
 
-    let variant = |zero_frame: bool, v1_commits: bool| {
-        let mut wal = v2_wal.clone();
+    let variant = |zero_frame: bool, current_commits: bool| {
+        let mut wal = newer_wal.clone();
         if zero_frame {
             append_wal_frame(&mut wal, 0, 0, &vec![0u8; page_size]);
         }
-        append_wal_frame(&mut wal, 1, if v1_commits { db_pages } else { 0 }, page1_v1);
+        append_wal_frame(
+            &mut wal,
+            1,
+            if current_commits { db_pages } else { 0 },
+            page1_current,
+        );
         wal
     };
     let cases = [
-        ("zero page number, then a v1 commit", variant(true, true), 2),
-        ("uncommitted v1 tail", variant(false, false), 2),
-        ("control: valid v1 commit", variant(false, true), 1),
+        (
+            "zero page number, then a current-version commit",
+            variant(true, true),
+            newer,
+        ),
+        (
+            "uncommitted current-version tail",
+            variant(false, false),
+            newer,
+        ),
+        (
+            "control: valid current-version commit",
+            variant(false, true),
+            PROJECT_FORMAT_VERSION,
+        ),
     ];
     for (name, wal, sqlite_sees) in cases {
         assert_eq!(
@@ -657,8 +698,8 @@ fn wal_frames_after_a_zero_page_number_are_ignored_like_sqlite() {
         fs::copy(&source, &path).unwrap();
         fs::write(with_suffix(&path, "-wal"), &wal).unwrap();
         let before = snapshot(&dir.0);
-        if sqlite_sees == 2 {
-            assert_unsupported(Project::open(&path), 2);
+        if sqlite_sees == newer {
+            assert_unsupported(Project::open(&path), newer);
             assert_eq!(snapshot(&dir.0), before, "{name}: nothing may change");
         } else {
             Project::open(&path).unwrap().close().unwrap();
@@ -751,18 +792,19 @@ fn wal_fixture(path: &Path, page_size: u32, main_version: u32, wal_version: u32)
 }
 
 /// Gemini B2: a newer main file next to a WAL with another page size. SQLite
-/// applies that WAL anyway and reads its old page 1, so it sees v1 and the
-/// open used to proceed and checkpoint into the v2 file. The newer version
-/// is refused and every file stays byte-identical, with no lock created.
+/// applies that WAL anyway and reads its old page 1, so it sees an older format
+/// and the open used to proceed and checkpoint into the newer file. The newer
+/// version is refused and every file stays byte-identical, with no lock created.
 #[test]
 fn newer_main_file_with_a_mismatched_wal_is_refused_unchanged() {
     let source_dir = TempDir::new("pagesize-source");
     let small = source_dir.join("small.db");
+    let newer = PROJECT_FORMAT_VERSION + 1;
     wal_fixture(&small, 1024, 1, 1);
     let small_wal = fs::read(with_suffix(&small, "-wal")).unwrap();
     assert_eq!(be_u32(&small_wal, 8), 1024);
 
-    for main_version in [2, 1] {
+    for main_version in [newer, PROJECT_FORMAT_VERSION] {
         let dir = TempDir::new("pagesize");
         let path = dir.join("p.wbproj");
         {
@@ -787,8 +829,8 @@ fn newer_main_file_with_a_mismatched_wal_is_refused_unchanged() {
 
         let before = snapshot(&dir.0);
         let result = Project::open(&path);
-        if main_version == 2 {
-            assert_unsupported(result, 2);
+        if main_version == newer {
+            assert_unsupported(result, newer);
         } else {
             match result {
                 Err(ProjectError::NotAProject { reason, .. }) => {
@@ -1283,4 +1325,235 @@ fn project_jobs_run_on_another_thread_while_the_core_stays_usable() {
         n,
         workbench_core::CoreNotification::ProjectClosed { id: closed } if *closed == id
     )));
+}
+
+// --- M1.1 schema v1 upgrade fixtures & migration safety ----------------------
+
+/// Creates a genuine M1.1 schema v1 project fixture (only the `project` table
+/// and `user_version = 1` in WAL mode).
+fn create_m11_v1_fixture(path: &Path, project_id: &str, created_at_ms: i64) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA application_id = {PROJECT_APPLICATION_ID};
+         PRAGMA user_version = 1;
+         CREATE TABLE project (
+             singleton     INTEGER PRIMARY KEY CHECK (singleton = 1),
+             project_id    TEXT    NOT NULL CHECK (length(project_id) = 32),
+             created_at_ms INTEGER NOT NULL
+         ) STRICT;
+         INSERT INTO project (singleton, project_id, created_at_ms)
+         VALUES (1, '{project_id}', {created_at_ms});
+         PRAGMA journal_mode = WAL;
+         PRAGMA wal_checkpoint(TRUNCATE);"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn m11_schema_v1_fixture_upgrades_with_recoverable_private_snapshot() {
+    let dir = TempDir::new("v1-upgrade");
+    share_directory(&dir.0);
+    let path = dir.join("legacy-m11.wbproj");
+    let v1_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let created_at_ms = 1_765_000_123_456i64;
+    create_m11_v1_fixture(&path, v1_id, created_at_ms);
+    assert_eq!(header_u32(&path, 60), 1, "fixture starts at schema v1");
+
+    let mut core = WorkbenchCore::new();
+    let opened = core.open_project(&path).unwrap();
+    assert_eq!(opened.id.as_str(), v1_id);
+    assert_eq!(opened.created_at_ms, created_at_ms);
+    assert_eq!(opened.format_version, PROJECT_FORMAT_VERSION);
+    assert_eq!(core.exchange_count().unwrap(), 0);
+
+    let backup_path = core
+        .pre_upgrade_backup()
+        .expect("v1 → v2 upgrade must produce a recoverable snapshot")
+        .to_path_buf();
+    assert!(backup_path.exists());
+    assert!(
+        is_user_private(&backup_path).unwrap(),
+        "pre-upgrade snapshot must stay user-private even in a shared folder"
+    );
+    // No stray WAL/SHM/journal sidecars may remain next to the snapshot.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(
+            !with_suffix(&backup_path, suffix).exists(),
+            "unexpected backup sidecar {suffix}"
+        );
+    }
+    assert_eq!(
+        header_u32(&backup_path, 60),
+        1,
+        "recoverable snapshot remains a valid schema v1 database"
+    );
+
+    // The upgraded project works normally for storing exchanges.
+    let started = core
+        .begin_exchange(&workbench_core::NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "GET".to_string(),
+            authority: "legacy.test".to_string(),
+            path: "/migrated".to_string(),
+            protocol_version: "HTTP/1.1".to_string(),
+            headers: vec![workbench_core::HeaderField::text("Host", "legacy.test")],
+            fidelity: workbench_core::HeaderFidelity::ParsedFields,
+            started_at_ms: 1_765_000_200_000,
+            body: None,
+        })
+        .unwrap();
+    core.finish_message(
+        started.request_revision_id,
+        &workbench_core::FinishMessage::complete(),
+    )
+    .unwrap();
+    core.finish_exchange(
+        started.exchange_id,
+        &workbench_core::FinishExchange::complete(Some(1_765_000_200_010), Some(10)),
+    )
+    .unwrap();
+    core.close_project().unwrap();
+
+    // Reopening the upgraded v2 project does not re-upgrade or write another backup.
+    let reopened = core.open_project(&path).unwrap();
+    assert_eq!(reopened.id.as_str(), v1_id);
+    assert_eq!(reopened.format_version, PROJECT_FORMAT_VERSION);
+    assert!(core.pre_upgrade_backup().is_none());
+    assert_eq!(core.exchange_count().unwrap(), 1);
+    core.close_project().unwrap();
+
+    // Prove the snapshot itself is recoverable: copying it into a fresh directory
+    // yields an openable v1 project with the original identity.
+    let restore_dir = TempDir::new("v1-restore");
+    let restored_path = restore_dir.join("restored.wbproj");
+    fs::copy(&backup_path, &restored_path).unwrap();
+    let restored = Project::open(&restored_path).unwrap();
+    assert_eq!(restored.info().id.as_str(), v1_id);
+    assert_eq!(restored.info().created_at_ms, created_at_ms);
+    assert_eq!(restored.info().format_version, PROJECT_FORMAT_VERSION);
+    restored.close().unwrap();
+}
+
+#[test]
+fn m11_schema_v1_with_uncheckpointed_wal_upgrades_cleanly() {
+    let dir = TempDir::new("v1-wal-upgrade");
+    let path = dir.join("uncheckpointed-v1.wbproj");
+    let initial_id = "00000000000000000000000000000001";
+    let updated_id = "fedcba9876543210fedcba9876543210";
+    create_m11_v1_fixture(&path, initial_id, 100);
+    {
+        let conn = Connection::open(&path).unwrap();
+        persist_wal(&conn);
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA wal_autocheckpoint = 0;
+             UPDATE project SET project_id = '{updated_id}', created_at_ms = 999 WHERE singleton = 1;"
+        ))
+        .unwrap();
+    }
+    assert!(fs::metadata(with_suffix(&path, "-wal")).unwrap().len() > 32);
+
+    let project = Project::open(&path).unwrap();
+    assert_eq!(project.info().id.as_str(), updated_id);
+    assert_eq!(project.info().created_at_ms, 999);
+    assert_eq!(project.info().format_version, PROJECT_FORMAT_VERSION);
+    let backup = project.pre_upgrade_backup().unwrap().to_path_buf();
+    project.close().unwrap();
+
+    // Backup captured the WAL-committed state as well.
+    let conn = Connection::open(&backup).unwrap();
+    let (id, ts): (String, i64) = conn
+        .query_row(
+            "SELECT project_id, created_at_ms FROM project WHERE singleton = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((id.as_str(), ts), (updated_id, 999));
+}
+
+#[test]
+fn failed_v1_migration_rolls_back_and_preserves_recoverable_snapshot() {
+    let dir = TempDir::new("v1-migration-fail");
+    let path = dir.join("conflict-v1.wbproj");
+    let v1_id = "11223344556677889900aabbccddeeff";
+    create_m11_v1_fixture(&path, v1_id, 4242);
+    // Inject a conflicting table so the v1 → v2 DDL fails mid-transaction.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE exchanges (legacy_col TEXT NOT NULL);
+             INSERT INTO exchanges VALUES ('preserve-me');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+
+    let err = Project::open(&path).unwrap_err();
+    let backup_path = match err {
+        ProjectError::MigrationFailed {
+            from,
+            to,
+            backup_path: Some(backup),
+            ..
+        } => {
+            assert_eq!(from, 1);
+            assert_eq!(to, PROJECT_FORMAT_VERSION);
+            backup
+        }
+        other => panic!("expected MigrationFailed with backup_path, got {other:?}"),
+    };
+    assert!(backup_path.exists());
+    assert!(is_user_private(&backup_path).unwrap());
+
+    // Source database rolled back completely and stays at v1 with original data intact.
+    assert_eq!(sqlite_user_version(&path, None).unwrap(), 1);
+    let conn = Connection::open(&path).unwrap();
+    let legacy: String = conn
+        .query_row("SELECT legacy_col FROM exchanges", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(legacy, "preserve-me");
+    let has_v2_state: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'project_state')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !has_v2_state,
+        "rolled-back migration must not leave partial v2 tables"
+    );
+}
+
+#[test]
+fn hollow_v2_database_missing_exchange_tables_is_refused_before_write() {
+    let dir = TempDir::new("hollow-v2");
+    let path = dir.join("hollow-v2.wbproj");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA application_id = {PROJECT_APPLICATION_ID};
+             PRAGMA user_version = {PROJECT_FORMAT_VERSION};
+             CREATE TABLE project (singleton INTEGER PRIMARY KEY, project_id TEXT, created_at_ms INTEGER);
+             INSERT INTO project VALUES (1, '0123456789abcdef0123456789abcdef', 1);
+             PRAGMA wal_checkpoint(TRUNCATE);"
+        ))
+        .unwrap();
+    }
+    let before = snapshot(&dir.0);
+    assert_not_a_project(Project::open(&path));
+    let mut after = snapshot(&dir.0);
+    assert!(
+        after
+            .remove(&format!("hollow-v2.wbproj{LOCK_SUFFIX}"))
+            .is_some()
+    );
+    assert_eq!(after, before);
 }

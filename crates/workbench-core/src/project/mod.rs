@@ -5,8 +5,8 @@
 //! SQLite's `-wal` and `-shm` files and a `.lock` file that carries the
 //! OS-released writer claim. All four are created user-private and persist
 //! across closes; a clean close checkpoints and truncates the `-wal` to zero
-//! bytes. The format is plaintext; captures stored in later slices can
-//! contain credentials and other secrets.
+//! bytes. The format is plaintext; stored captures can contain credentials and
+//! other secrets.
 //!
 //! Opening follows a fixed order so that nothing is written to a project this
 //! build does not understand:
@@ -15,31 +15,53 @@
 //! 2. Detect the format read-only from the main file and committed WAL frames,
 //!    with no SQLite connection (see `inspect`).
 //! 3. Take the exclusive writer lock, then repeat detection under the claim.
-//! 4. Only then let SQLite validate the project record, on a probe connection
-//!    that never checkpoints or touches `-shm` (see `validate`). If SQLite
-//!    still refuses the file, the empty `-wal` and `-shm` files this open
-//!    created are removed again; the main file and existing sidecars are
-//!    byte-for-byte unchanged and only the `.lock` sidecar may remain.
-//! 5. Open the project's connection read-write.
+//! 4. Validate the project record and schema on a probe connection that never
+//!    checkpoints or touches `-shm` (see `validate`). If SQLite still refuses
+//!    the file, the empty `-wal` and `-shm` files this open created are
+//!    removed again; the main file and existing sidecars are byte-for-byte
+//!    unchanged and only the `.lock` sidecar may remain.
+//! 5. If the validated project uses schema v1 (from M1.1), create and verify a
+//!    recoverable user-private SQLite online-backup snapshot before applying
+//!    the v1 → v2 schema migration in one transaction.
+//! 6. Open the project's WAL connection read-write and recover any orphaned
+//!    active capture records to `Interrupted` while leaving already-terminal
+//!    records and committed bytes intact.
 
+mod exchange;
 mod inspect;
 mod storage;
 
 use std::fmt;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::backup::Backup;
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 
+pub use exchange::{
+    BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness, BodyId, BodyMeta,
+    BodyRange, ConnectionId, ConnectionRecord, ConnectionState, DEFAULT_BODY_CHUNK_SIZE,
+    ErrorCategory, ExchangeDetail, ExchangeId, ExchangeState, ExchangeSummary, FinishExchange,
+    FinishMessage, HeaderFidelity, HeaderField, ListOrder, MAX_BODY_CHUNK_SIZE, MessageDirection,
+    MessageRevision, MessageState, NewBody, NewConnection, NewRequest, NewResponse,
+    RECOVERY_INTERRUPTED_REASON, RecoveryReport, RevisionId, StartedExchange, StartedResponse,
+    TerminalOutcome,
+};
 pub use storage::{LOCK_SUFFIX, is_user_private};
 
+use exchange::{REQUIRED_V2_TABLES, SCHEMA_V2_EXTENSIONS};
 use inspect::{Verdict, sidecar};
 use storage::WriterLock;
 
+/// Oldest schema version this build can open and upgrade.
+pub const MIN_SUPPORTED_FORMAT_VERSION: u32 = 1;
+
 /// Project schema version written by this build and the newest it opens.
-pub const PROJECT_FORMAT_VERSION: u32 = 1;
+pub const PROJECT_FORMAT_VERSION: u32 = 2;
 
 /// SQLite `application_id` marking a workbench project. Independent of the
 /// product name so a rename never requires migrating saved projects.
@@ -99,7 +121,7 @@ impl ProjectInfo {
     }
 }
 
-/// Typed failures of project open, create and close.
+/// Typed failures of project lifecycle, migration and exchange storage.
 #[derive(Debug)]
 pub enum ProjectError {
     /// Create refused because the path or a SQLite sidecar already exists.
@@ -111,16 +133,36 @@ pub enum ProjectError {
     /// A previous project action of this workbench is still running;
     /// `running` describes it, for example `Opening a.wbproj…`.
     ActionInProgress { running: String },
+    /// An exchange or body operation was called while no project is open.
+    NoOpenProject,
     /// The project was written by a newer format. Nothing was written.
     UnsupportedVersion {
         path: PathBuf,
         found: u32,
         supported: u32,
     },
+    /// Upgrading an older project format failed; any transaction rolled back
+    /// and `backup_path` points to the recoverable pre-upgrade snapshot if one
+    /// was created.
+    MigrationFailed {
+        path: PathBuf,
+        from: u32,
+        to: u32,
+        backup_path: Option<PathBuf>,
+        reason: String,
+    },
     /// The path is not a complete project. Nothing was written.
     NotAProject { path: PathBuf, reason: &'static str },
     /// The project is on a network filesystem that cannot hold a project.
     NetworkFilesystem { path: PathBuf, filesystem: String },
+    /// Referenced project-local record does not exist.
+    RecordNotFound { kind: &'static str, id: i64 },
+    /// Caller supplied an out-of-range or invalid parameter.
+    InvalidArgument { reason: &'static str },
+    /// Requested state transition violates capture lifecycle invariants.
+    InvalidState { reason: &'static str },
+    /// Stored project rows violated structural or contiguity invariants.
+    Integrity { path: PathBuf, reason: String },
     /// A filesystem operation failed.
     Io {
         path: PathBuf,
@@ -143,7 +185,7 @@ impl ProjectError {
         }
     }
 
-    fn sqlite(path: &Path, source: rusqlite::Error) -> Self {
+    pub(crate) fn sqlite(path: &Path, source: rusqlite::Error) -> Self {
         let reason = match source.sqlite_error_code() {
             Some(ErrorCode::NotADatabase) => Some("it is not a SQLite database"),
             Some(ErrorCode::DatabaseCorrupt) => Some("the database is damaged"),
@@ -168,11 +210,17 @@ impl ProjectError {
             | Self::NotFound { path }
             | Self::Busy { path, .. }
             | Self::UnsupportedVersion { path, .. }
+            | Self::MigrationFailed { path, .. }
             | Self::NotAProject { path, .. }
             | Self::NetworkFilesystem { path, .. }
+            | Self::Integrity { path, .. }
             | Self::Io { path, .. }
             | Self::Storage { path, .. } => Some(path),
-            Self::ActionInProgress { .. } => None,
+            Self::ActionInProgress { .. }
+            | Self::NoOpenProject
+            | Self::RecordNotFound { .. }
+            | Self::InvalidArgument { .. }
+            | Self::InvalidState { .. } => None,
         }
     }
 }
@@ -198,6 +246,7 @@ impl fmt::Display for ProjectError {
                 "Another project action is still running ({running}). \
                  Try again when it finishes."
             ),
+            Self::NoOpenProject => write!(f, "No project is currently open."),
             Self::UnsupportedVersion {
                 path,
                 found,
@@ -208,6 +257,27 @@ impl fmt::Display for ProjectError {
                  Open it with a newer workbench. The project was not changed.",
                 path.display()
             ),
+            Self::MigrationFailed {
+                path,
+                from,
+                to,
+                backup_path,
+                reason,
+            } => match backup_path {
+                Some(backup) => write!(
+                    f,
+                    "Failed to upgrade {} from format v{from} to v{to}: {reason}. \
+                     A recoverable snapshot was saved at {}.",
+                    path.display(),
+                    backup.display()
+                ),
+                None => write!(
+                    f,
+                    "Failed to upgrade {} from format v{from} to v{to}: {reason}. \
+                     The project was not changed.",
+                    path.display()
+                ),
+            },
             Self::NotAProject { path, reason } => write!(
                 f,
                 "{} cannot be opened as a project because {reason}. The file was not changed.",
@@ -219,6 +289,14 @@ impl fmt::Display for ProjectError {
                  move it to a local folder.",
                 path.display()
             ),
+            Self::RecordNotFound { kind, id } => {
+                write!(f, "No {kind} with ID {id} exists in this project.")
+            }
+            Self::InvalidArgument { reason } => write!(f, "Invalid argument: {reason}."),
+            Self::InvalidState { reason } => write!(f, "Invalid state transition: {reason}."),
+            Self::Integrity { path, reason } => {
+                write!(f, "Project integrity error in {}: {reason}", path.display())
+            }
             Self::Io {
                 path,
                 operation,
@@ -241,6 +319,74 @@ impl std::error::Error for ProjectError {
     }
 }
 
+/// Separate read-only SQLite WAL connection to an open project (ADR 0002).
+///
+/// Supports concurrent snapshot reads while the project's sole writer commits
+/// new exchanges or body chunks, without acquiring or interfering with the
+/// application writer lock or checkpointing on close.
+pub struct ProjectReader {
+    conn: Connection,
+    info: ProjectInfo,
+}
+
+impl fmt::Debug for ProjectReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProjectReader")
+            .field("info", &self.info)
+            .finish()
+    }
+}
+
+impl ProjectReader {
+    pub fn info(&self) -> &ProjectInfo {
+        &self.info
+    }
+
+    pub fn exchange_count(&self) -> Result<usize, ProjectError> {
+        exchange::exchange_count(&self.conn, &self.info.path)
+    }
+
+    pub fn read_connection(&self, id: ConnectionId) -> Result<ConnectionRecord, ProjectError> {
+        exchange::read_connection(&self.conn, &self.info.path, id)
+    }
+
+    pub fn list_exchanges(
+        &self,
+        order: ListOrder,
+        limit: Option<usize>,
+        cursor_seq: Option<i64>,
+    ) -> Result<Vec<ExchangeSummary>, ProjectError> {
+        exchange::list_exchanges(&self.conn, &self.info.path, order, limit, cursor_seq)
+    }
+
+    pub fn read_exchange(&self, exchange_id: ExchangeId) -> Result<ExchangeDetail, ProjectError> {
+        exchange::read_exchange(&self.conn, &self.info.path, exchange_id)
+    }
+
+    pub fn read_body_meta(&self, body_id: BodyId) -> Result<BodyMeta, ProjectError> {
+        exchange::read_body_meta(&self.conn, &self.info.path, body_id)
+    }
+
+    pub fn list_body_chunks(&self, body_id: BodyId) -> Result<Vec<BodyChunkMeta>, ProjectError> {
+        exchange::list_body_chunks(&self.conn, &self.info.path, body_id)
+    }
+
+    pub fn read_body_range(
+        &self,
+        body_id: BodyId,
+        offset: u64,
+        len: usize,
+    ) -> Result<BodyRange, ProjectError> {
+        exchange::read_body_range(&self.conn, &self.info.path, body_id, offset, len)
+    }
+
+    pub fn close(self) -> Result<(), ProjectError> {
+        let Self { conn, info } = self;
+        conn.close()
+            .map_err(|(_, err)| ProjectError::sqlite(&info.path, err))
+    }
+}
+
 /// An open project with its exclusive writer claim.
 ///
 /// Dropping the handle closes the database and releases the claim; [`close`]
@@ -252,23 +398,29 @@ pub struct Project {
     conn: Connection,
     _lock: WriterLock,
     info: ProjectInfo,
+    recovery_report: RecoveryReport,
+    pre_upgrade_backup: Option<PathBuf>,
 }
 
 impl fmt::Debug for Project {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Project").field("info", &self.info).finish()
+        f.debug_struct("Project")
+            .field("info", &self.info)
+            .field("recovery_report", &self.recovery_report)
+            .field("pre_upgrade_backup", &self.pre_upgrade_backup)
+            .finish()
     }
 }
 
 impl Project {
-    /// Creates a schema v1 project at a path that must not exist yet.
+    /// Creates a current-format project at a path that must not exist yet.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, ProjectError> {
         let display = path.as_ref();
         let target = storage::resolve_new(display)?;
         for suffix in ["-wal", "-shm", "-journal"] {
             // A leftover sidecar would be replayed into the new database.
             let leftover = sidecar(&target, suffix);
-            if std::fs::symlink_metadata(&leftover).is_ok() {
+            if fs::symlink_metadata(&leftover).is_ok() {
                 return Err(ProjectError::AlreadyExists { path: leftover });
             }
         }
@@ -281,12 +433,14 @@ impl Project {
                 conn,
                 _lock: lock,
                 info,
+                recovery_report: RecoveryReport::default(),
+                pre_upgrade_backup: None,
             }),
             Err(err) => {
                 // The file and sidecars were created by this call under the
                 // claim, so removing them leaves the destination as it was.
                 for suffix in ["", "-wal", "-shm", "-journal"] {
-                    let _ = std::fs::remove_file(sidecar(&target, suffix));
+                    let _ = fs::remove_file(sidecar(&target, suffix));
                 }
                 Err(err)
             }
@@ -294,7 +448,8 @@ impl Project {
     }
 
     /// Opens an existing project, refusing newer or unrecognized formats
-    /// before any write access.
+    /// before any write access, upgrading validated v1 projects after creating
+    /// a recoverable snapshot, and marking orphaned active records interrupted.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ProjectError> {
         let display = path.as_ref();
         let target = storage::resolve_existing(display)?;
@@ -306,17 +461,19 @@ impl Project {
         check_format(&target, display)?;
 
         let created = storage::create_private_sidecars(&target, display)?;
-        match validate(&target, display).and_then(|_| attach(&target, display)) {
-            Ok((conn, info)) => Ok(Self {
+        match validate(&target, display).and_then(|validated| attach(&target, display, validated)) {
+            Ok((conn, info, recovery_report, pre_upgrade_backup)) => Ok(Self {
                 conn,
                 _lock: lock,
                 info,
+                recovery_report,
+                pre_upgrade_backup,
             }),
             Err(err) => {
-                // SQLite refused what the preflight accepted. Validation
-                // wrote nothing (see `validate`), so removing the empty
-                // sidecars this call created restores every file except the
-                // writer-lock sidecar, which is never deleted.
+                // SQLite refused what the preflight accepted (or migration
+                // rolled back). Removing the empty sidecars this call created
+                // restores every file except the writer-lock sidecar, which is
+                // never deleted, and any recoverable pre-upgrade backup.
                 storage::remove_files(&created);
                 Err(err)
             }
@@ -327,17 +484,177 @@ impl Project {
         &self.info
     }
 
+    /// Summary of orphaned active records marked interrupted when this handle
+    /// acquired exclusive writer ownership.
+    pub const fn recovery_report(&self) -> RecoveryReport {
+        self.recovery_report
+    }
+
+    /// Path of the recoverable pre-upgrade snapshot if opening this project
+    /// upgraded it from an earlier format version.
+    pub fn pre_upgrade_backup(&self) -> Option<&Path> {
+        self.pre_upgrade_backup.as_deref()
+    }
+
+    /// Opens a separate read-only SQLite WAL connection to this project for
+    /// concurrent snapshot reads (ADR 0002). Drop readers before [`close`] so
+    /// the final WAL checkpoint can truncate the log.
+    ///
+    /// [`close`]: Self::close
+    pub fn open_reader(&self) -> Result<ProjectReader, ProjectError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_EXRESCODE;
+        let conn = Connection::open_with_flags(&self.info.path, flags)
+            .map_err(|err| ProjectError::sqlite(&self.info.path, err))?;
+        persist_wal(&conn, &self.info.path)?;
+        set_checkpoint_on_close(&conn, false, &self.info.path)?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(|err| ProjectError::sqlite(&self.info.path, err))?;
+        Ok(ProjectReader {
+            conn,
+            info: self.info.clone(),
+        })
+    }
+
+    /// Starts a new active connection record.
+    pub fn begin_connection(&mut self, spec: &NewConnection) -> Result<ConnectionId, ProjectError> {
+        exchange::begin_connection(&mut self.conn, &self.info.path, spec)
+    }
+
+    /// Finalizes an active connection record with a terminal state.
+    pub fn finish_connection(
+        &mut self,
+        id: ConnectionId,
+        state: ConnectionState,
+        ended_at_ms: Option<i64>,
+    ) -> Result<(), ProjectError> {
+        exchange::finish_connection(&mut self.conn, &self.info.path, id, state, ended_at_ms)
+    }
+
+    /// Starts a new exchange with its request metadata, ordered headers and
+    /// optional streaming request body.
+    pub fn begin_exchange(&mut self, req: &NewRequest) -> Result<StartedExchange, ProjectError> {
+        exchange::begin_exchange(&mut self.conn, &self.info.path, req)
+    }
+
+    /// Records response metadata, ordered headers and optional streaming
+    /// response body on an active exchange.
+    pub fn begin_response(
+        &mut self,
+        exchange_id: ExchangeId,
+        resp: &NewResponse,
+    ) -> Result<StartedResponse, ProjectError> {
+        exchange::begin_response(&mut self.conn, &self.info.path, exchange_id, resp)
+    }
+
+    /// Atomically appends immutable body bytes in bounded contiguous chunks and
+    /// advances the body's committed length in one transaction.
+    pub fn append_body_bytes(
+        &mut self,
+        body_id: BodyId,
+        bytes: &[u8],
+    ) -> Result<BodyAppendResult, ProjectError> {
+        exchange::append_body_bytes(&mut self.conn, &self.info.path, body_id, bytes)
+            .map(|(result, _)| result)
+    }
+
+    pub(crate) fn append_body_bytes_with_exchange(
+        &mut self,
+        body_id: BodyId,
+        bytes: &[u8],
+    ) -> Result<(BodyAppendResult, Option<ExchangeId>), ProjectError> {
+        exchange::append_body_bytes(&mut self.conn, &self.info.path, body_id, bytes)
+    }
+
+    /// Finalizes an active message revision and its active body (if any) with a
+    /// terminal outcome.
+    pub fn finish_message(
+        &mut self,
+        revision_id: RevisionId,
+        finish: &FinishMessage,
+    ) -> Result<ExchangeId, ProjectError> {
+        exchange::finish_message(&mut self.conn, &self.info.path, revision_id, finish)
+    }
+
+    /// Finalizes an active exchange with a terminal outcome.
+    pub fn finish_exchange(
+        &mut self,
+        exchange_id: ExchangeId,
+        finish: &FinishExchange,
+    ) -> Result<(), ProjectError> {
+        exchange::finish_exchange(&mut self.conn, &self.info.path, exchange_id, finish)
+    }
+
+    /// Returns the total number of stored exchanges.
+    pub fn exchange_count(&self) -> Result<usize, ProjectError> {
+        exchange::exchange_count(&self.conn, &self.info.path)
+    }
+
+    /// Reads one connection record by ID.
+    pub fn read_connection(&self, id: ConnectionId) -> Result<ConnectionRecord, ProjectError> {
+        exchange::read_connection(&self.conn, &self.info.path, id)
+    }
+
+    /// Lists exchange summaries ordered by monotonic insertion sequence without
+    /// reading header rows or body chunks.
+    pub fn list_exchanges(
+        &self,
+        order: ListOrder,
+        limit: Option<usize>,
+        cursor_seq: Option<i64>,
+    ) -> Result<Vec<ExchangeSummary>, ProjectError> {
+        exchange::list_exchanges(&self.conn, &self.info.path, order, limit, cursor_seq)
+    }
+
+    /// Reads exchange metadata, request revision and optional response revision
+    /// (with ordered headers and body metadata) without loading body chunk bytes.
+    pub fn read_exchange(&self, exchange_id: ExchangeId) -> Result<ExchangeDetail, ProjectError> {
+        exchange::read_exchange(&self.conn, &self.info.path, exchange_id)
+    }
+
+    /// Reads body metadata independently of its chunk bytes.
+    pub fn read_body_meta(&self, body_id: BodyId) -> Result<BodyMeta, ProjectError> {
+        exchange::read_body_meta(&self.conn, &self.info.path, body_id)
+    }
+
+    /// Lists chunk offsets and lengths for a body without reading chunk bytes.
+    pub fn list_body_chunks(&self, body_id: BodyId) -> Result<Vec<BodyChunkMeta>, ProjectError> {
+        exchange::list_body_chunks(&self.conn, &self.info.path, body_id)
+    }
+
+    /// Reads an ordered byte range `[offset, offset + len)` clamped to the
+    /// committed length, returning available length and completeness metadata.
+    pub fn read_body_range(
+        &self,
+        body_id: BodyId,
+        offset: u64,
+        len: usize,
+    ) -> Result<BodyRange, ProjectError> {
+        exchange::read_body_range(&self.conn, &self.info.path, body_id, offset, len)
+    }
+
     /// Closes the database, checkpointing the WAL, then releases the claim.
     pub fn close(self) -> Result<(), ProjectError> {
-        let Self { conn, _lock, info } = self;
+        let Self {
+            conn,
+            _lock,
+            info,
+            recovery_report: _,
+            pre_upgrade_backup: _,
+        } = self;
         conn.close()
             .map_err(|(_, err)| ProjectError::sqlite(&info.path, err))
     }
 }
 
-fn check_format(target: &Path, display: &Path) -> Result<(), ProjectError> {
+fn check_format(target: &Path, display: &Path) -> Result<u32, ProjectError> {
     match inspect::inspect(target).map_err(|err| ProjectError::io(display, "read", err))? {
-        Verdict::Supported => Ok(()),
+        Verdict::Supported { version } => Ok(version),
         Verdict::Newer { found } => Err(ProjectError::UnsupportedVersion {
             path: display.to_path_buf(),
             found,
@@ -350,7 +667,7 @@ fn check_format(target: &Path, display: &Path) -> Result<(), ProjectError> {
     }
 }
 
-/// Reads and validates the project record on a probe connection that
+/// Reads and validates the project record and schema on a probe connection that
 /// writes nothing, whether or not the project is accepted.
 ///
 /// Exclusive locking mode, set before the first read, makes SQLite keep the
@@ -370,20 +687,263 @@ fn validate(target: &Path, display: &Path) -> Result<ProjectInfo, ProjectError> 
             reason: "SQLite refused exclusive access for validation",
         });
     }
-    read_info(&conn, target, display)
+    let info = read_info(&conn, target, display)?;
+    if info.format_version < PROJECT_FORMAT_VERSION {
+        verify_integrity(&conn, display)?;
+    } else {
+        verify_v2_schema(&conn, display)?;
+    }
+    Ok(info)
+}
+
+fn verify_integrity(conn: &Connection, display: &Path) -> Result<(), ProjectError> {
+    let check: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        .map_err(|err| ProjectError::sqlite(display, err))?;
+    if !check.eq_ignore_ascii_case("ok") {
+        return Err(ProjectError::NotAProject {
+            path: display.to_path_buf(),
+            reason: "the database failed integrity verification",
+        });
+    }
+    Ok(())
+}
+
+fn verify_v2_schema(conn: &Connection, display: &Path) -> Result<(), ProjectError> {
+    let sql = |err| ProjectError::sqlite(display, err);
+    for table in REQUIRED_V2_TABLES {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if !exists {
+            return Err(ProjectError::NotAProject {
+                path: display.to_path_buf(),
+                reason: "its schema v2 tables are incomplete",
+            });
+        }
+    }
+    let next_seq: i64 = conn
+        .query_row(
+            "SELECT next_exchange_seq FROM project_state WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => ProjectError::NotAProject {
+                path: display.to_path_buf(),
+                reason: "its project sequence record is missing",
+            },
+            other => sql(other),
+        })?;
+    if next_seq < 1 {
+        return Err(ProjectError::NotAProject {
+            path: display.to_path_buf(),
+            reason: "its project sequence record is malformed",
+        });
+    }
+    Ok(())
 }
 
 /// Opens the project's connection after [`validate`] accepted it. Reading
 /// the record again opens SQLite's WAL on this connection, which its close
-/// needs in order to checkpoint; until the read succeeds, closing must not
+/// needs in order to checkpoint; until the open succeeds, closing must not
 /// checkpoint.
-fn attach(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo), ProjectError> {
-    let conn = connect(target, display)?;
+fn attach(
+    target: &Path,
+    display: &Path,
+    validated: ProjectInfo,
+) -> Result<(Connection, ProjectInfo, RecoveryReport, Option<PathBuf>), ProjectError> {
+    let mut conn = connect(target, display)?;
     set_checkpoint_on_close(&conn, false, display)?;
-    let info = read_info(&conn, target, display)?;
-    set_checkpoint_on_close(&conn, true, display)?;
+    let mut info = read_info(&conn, target, display)?;
     configure(&conn, display)?;
-    Ok((conn, info))
+
+    let mut pre_upgrade_backup = None;
+    if info.format_version == 1 {
+        let backup = create_pre_upgrade_backup(&conn, target, display, &validated)?;
+        migrate_v1_to_v2(&mut conn, display, &backup)?;
+        info = read_info(&conn, target, display)?;
+        verify_v2_schema(&conn, display)?;
+        pre_upgrade_backup = Some(backup);
+    }
+
+    let recovery_report = exchange::recover_orphaned_records(&mut conn, display)?;
+    set_checkpoint_on_close(&conn, true, display)?;
+    Ok((conn, info, recovery_report, pre_upgrade_backup))
+}
+
+/// Creates, syncs, validates and atomically publishes a user-private SQLite
+/// online-backup snapshot of a validated v1 project before migrating it.
+fn create_pre_upgrade_backup(
+    src_conn: &Connection,
+    target: &Path,
+    display: &Path,
+    expected: &ProjectInfo,
+) -> Result<PathBuf, ProjectError> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let tmp_path = loop {
+        let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = sidecar(
+            target,
+            &format!(".v1.backup.tmp.{}.{n}", std::process::id()),
+        );
+        match storage::create_private_file(&candidate, display) {
+            Ok(file) => {
+                drop(file);
+                break candidate;
+            }
+            Err(ProjectError::AlreadyExists { .. }) => continue,
+            Err(err) => {
+                return Err(ProjectError::MigrationFailed {
+                    path: display.to_path_buf(),
+                    from: 1,
+                    to: PROJECT_FORMAT_VERSION,
+                    backup_path: None,
+                    reason: format!("could not create pre-upgrade snapshot file: {err}"),
+                });
+            }
+        }
+    };
+
+    let result = (|| -> Result<PathBuf, String> {
+        {
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_EXRESCODE;
+            let mut dst = Connection::open_with_flags(&tmp_path, flags)
+                .map_err(|err| format!("could not open snapshot target: {err}"))?;
+            dst.execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY;")
+                .map_err(|err| format!("could not configure snapshot target: {err}"))?;
+            let backup = Backup::new(src_conn, &mut dst)
+                .map_err(|err| format!("could not start SQLite online backup: {err}"))?;
+            backup
+                .run_to_completion(64, Duration::ZERO, None)
+                .map_err(|err| format!("SQLite online backup failed: {err}"))?;
+            drop(backup);
+            dst.close()
+                .map_err(|(_, err)| format!("could not close snapshot target: {err}"))?;
+        }
+
+        // Sync snapshot bytes to disk before verifying and publishing.
+        // Windows `FlushFileBuffers` requires write access on the handle.
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|err| format!("could not sync snapshot to disk: {err}"))?;
+
+        // Verify the standalone snapshot without leaving any SQLite sidecars.
+        match inspect::inspect(&tmp_path) {
+            Ok(Verdict::Supported { version: 1 }) => {}
+            Ok(other) => {
+                return Err(format!(
+                    "pre-upgrade snapshot header verification failed: {other:?}"
+                ));
+            }
+            Err(err) => {
+                return Err(format!("could not inspect pre-upgrade snapshot: {err}"));
+            }
+        }
+
+        let probe_sidecars = storage::create_private_sidecars(&tmp_path, display)
+            .map_err(|err| format!("could not prepare private verification sidecars: {err}"))?;
+        let validated = validate(&tmp_path, display);
+        storage::remove_files(&probe_sidecars);
+        let validated =
+            validated.map_err(|err| format!("pre-upgrade snapshot failed validation: {err}"))?;
+        if validated.id != expected.id
+            || validated.created_at_ms != expected.created_at_ms
+            || validated.format_version != 1
+        {
+            return Err("pre-upgrade snapshot identity does not match source project".to_string());
+        }
+
+        // Publish without clobbering any existing backup file.
+        let mut suffix_index = 0u32;
+        loop {
+            let suffix = if suffix_index == 0 {
+                ".v1.backup".to_string()
+            } else {
+                format!(".v1.backup.{suffix_index}")
+            };
+            let final_path = sidecar(target, &suffix);
+            match fs::hard_link(&tmp_path, &final_path) {
+                Ok(()) => {
+                    fs::remove_file(&tmp_path).map_err(|err| {
+                        let _ = fs::remove_file(&final_path);
+                        format!("could not clean up temporary snapshot file: {err}")
+                    })?;
+                    return Ok(final_path);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    suffix_index = suffix_index
+                        .checked_add(1)
+                        .ok_or_else(|| "too many existing pre-upgrade backups".to_string())?;
+                }
+                Err(err) => {
+                    // Fallback if the local filesystem does not support hard links.
+                    if fs::symlink_metadata(&final_path).is_ok() {
+                        suffix_index = suffix_index
+                            .checked_add(1)
+                            .ok_or_else(|| "too many existing pre-upgrade backups".to_string())?;
+                        continue;
+                    }
+                    fs::rename(&tmp_path, &final_path).map_err(|rename_err| {
+                        format!(
+                            "could not publish pre-upgrade snapshot ({err}; rename: {rename_err})"
+                        )
+                    })?;
+                    return Ok(final_path);
+                }
+            }
+        }
+    })();
+
+    match result {
+        Ok(final_path) => Ok(final_path),
+        Err(reason) => {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let _ = fs::remove_file(sidecar(&tmp_path, suffix));
+            }
+            Err(ProjectError::MigrationFailed {
+                path: display.to_path_buf(),
+                from: 1,
+                to: PROJECT_FORMAT_VERSION,
+                backup_path: None,
+                reason,
+            })
+        }
+    }
+}
+
+/// Applies the v1 → v2 schema migration in a single SQLite transaction.
+fn migrate_v1_to_v2(
+    conn: &mut Connection,
+    display: &Path,
+    backup_path: &Path,
+) -> Result<(), ProjectError> {
+    let fail = |reason: String| ProjectError::MigrationFailed {
+        path: display.to_path_buf(),
+        from: 1,
+        to: PROJECT_FORMAT_VERSION,
+        backup_path: Some(backup_path.to_path_buf()),
+        reason,
+    };
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| fail(err.to_string()))?;
+    tx.execute_batch(&format!(
+        "{SCHEMA_V2_EXTENSIONS}
+         PRAGMA user_version = {PROJECT_FORMAT_VERSION};"
+    ))
+    .map_err(|err| fail(err.to_string()))?;
+    tx.commit().map_err(|err| fail(err.to_string()))?;
+    Ok(())
 }
 
 fn connect(target: &Path, display: &Path) -> Result<Connection, ProjectError> {
@@ -470,7 +1030,8 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
     tx.execute_batch(&format!(
         "PRAGMA application_id = {PROJECT_APPLICATION_ID};
          PRAGMA user_version = {PROJECT_FORMAT_VERSION};
-         {SCHEMA_V1}"
+         {SCHEMA_V1}
+         {SCHEMA_V2_EXTENSIONS}"
     ))
     .map_err(sql)?;
     tx.execute(
@@ -516,8 +1077,12 @@ fn read_info(
             "it is a SQLite database from another application",
         ));
     }
-    match u32::try_from(pragma("user_version")?) {
-        Ok(PROJECT_FORMAT_VERSION) => {}
+    let format_version = match u32::try_from(pragma("user_version")?) {
+        Ok(version)
+            if (MIN_SUPPORTED_FORMAT_VERSION..=PROJECT_FORMAT_VERSION).contains(&version) =>
+        {
+            version
+        }
         Ok(found) if found > PROJECT_FORMAT_VERSION => {
             return Err(ProjectError::UnsupportedVersion {
                 path: display.to_path_buf(),
@@ -526,7 +1091,7 @@ fn read_info(
             });
         }
         _ => return Err(not_a_project("project creation did not finish")),
-    }
+    };
     let mode: String = conn
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .map_err(sql)?;
@@ -560,7 +1125,7 @@ fn read_info(
 
     Ok(ProjectInfo {
         id: ProjectId(id),
-        format_version: PROJECT_FORMAT_VERSION,
+        format_version,
         created_at_ms,
         path: target.to_path_buf(),
     })

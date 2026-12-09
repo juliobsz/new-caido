@@ -35,7 +35,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use super::{PROJECT_APPLICATION_ID, PROJECT_FORMAT_VERSION};
+use super::{MIN_SUPPORTED_FORMAT_VERSION, PROJECT_APPLICATION_ID, PROJECT_FORMAT_VERSION};
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const HEADER_LEN: usize = 100;
@@ -58,8 +58,9 @@ const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 /// Format verdict for an existing path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// A schema v1 project. Safe to claim and open read-write.
-    Supported,
+    /// A supported project format (`MIN_SUPPORTED_FORMAT_VERSION..=PROJECT_FORMAT_VERSION`).
+    /// Safe to claim and validate before any upgrade or read-write open.
+    Supported { version: u32 },
     /// A project written by a newer format version.
     Newer { found: u32 },
     /// Anything that is not a complete, recognizable project.
@@ -103,7 +104,7 @@ pub(crate) fn inspect(db: &Path) -> io::Result<Verdict> {
 
     let header = from_wal.as_ref().map_or(&main[..], |h| &h[..]);
     let verdict = classify(header);
-    if verdict != Verdict::Supported {
+    if !matches!(verdict, Verdict::Supported { .. }) {
         return Ok(verdict);
     }
     let size = page_size(&main);
@@ -120,7 +121,7 @@ pub(crate) fn inspect(db: &Path) -> io::Result<Verdict> {
     if main_len < u64::from(size) || header_page_count(header).is_some_and(|n| n > pages) {
         return Ok(Verdict::NotAProject("the database file is truncated"));
     }
-    Ok(Verdict::Supported)
+    Ok(verdict)
 }
 
 /// Classifies the effective database header.
@@ -133,17 +134,19 @@ fn classify(header: &[u8]) -> Verdict {
     }
     match be_u32(header, USER_VERSION_OFFSET) {
         0 => Verdict::NotAProject("project creation did not finish"),
-        PROJECT_FORMAT_VERSION if header[18] != 2 || header[19] != 2 => {
-            Verdict::NotAProject("it is not in WAL journal mode")
+        version if (MIN_SUPPORTED_FORMAT_VERSION..=PROJECT_FORMAT_VERSION).contains(&version) => {
+            if header[18] != 2 || header[19] != 2 {
+                Verdict::NotAProject("it is not in WAL journal mode")
+            } else if !(1..=4).contains(&be_u32(header, SCHEMA_FORMAT_OFFSET)) {
+                Verdict::NotAProject("its database header is damaged")
+            } else if be_u32(header, TEXT_ENCODING_OFFSET) != 1 {
+                Verdict::NotAProject("it does not use UTF-8 text encoding")
+            } else {
+                Verdict::Supported { version }
+            }
         }
-        PROJECT_FORMAT_VERSION if !(1..=4).contains(&be_u32(header, SCHEMA_FORMAT_OFFSET)) => {
-            Verdict::NotAProject("its database header is damaged")
-        }
-        PROJECT_FORMAT_VERSION if be_u32(header, TEXT_ENCODING_OFFSET) != 1 => {
-            Verdict::NotAProject("it does not use UTF-8 text encoding")
-        }
-        PROJECT_FORMAT_VERSION => Verdict::Supported,
-        found => Verdict::Newer { found },
+        found if found > PROJECT_FORMAT_VERSION => Verdict::Newer { found },
+        _ => Verdict::NotAProject("its project format version is unsupported"),
     }
 }
 
@@ -334,11 +337,20 @@ mod tests {
     fn classifies_headers() {
         assert_eq!(
             classify(&header(PROJECT_APPLICATION_ID, 1)),
-            Verdict::Supported
+            Verdict::Supported { version: 1 }
         );
         assert_eq!(
-            classify(&header(PROJECT_APPLICATION_ID, 2)),
-            Verdict::Newer { found: 2 }
+            classify(&header(PROJECT_APPLICATION_ID, PROJECT_FORMAT_VERSION)),
+            Verdict::Supported {
+                version: PROJECT_FORMAT_VERSION,
+            }
+        );
+        let newer_version = PROJECT_FORMAT_VERSION + 1;
+        assert_eq!(
+            classify(&header(PROJECT_APPLICATION_ID, newer_version)),
+            Verdict::Newer {
+                found: newer_version,
+            }
         );
         assert!(matches!(
             classify(&header(PROJECT_APPLICATION_ID, 0)),
@@ -350,7 +362,7 @@ mod tests {
             classify(&[b'x'; HEADER_LEN]),
             Verdict::NotAProject(_)
         ));
-        // A v1 project in rollback-journal mode is not opened.
+        // A supported project in rollback-journal mode is not opened.
         let mut rollback = header(PROJECT_APPLICATION_ID, 1);
         rollback[18..20].copy_from_slice(&[1, 1]);
         assert_eq!(
@@ -360,7 +372,7 @@ mod tests {
         // Schema formats SQLite refuses or never writes, and any encoding a
         // project is not created with.
         let field = |offset: usize, value: u32| {
-            let mut h = header(PROJECT_APPLICATION_ID, 1);
+            let mut h = header(PROJECT_APPLICATION_ID, PROJECT_FORMAT_VERSION);
             h[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
             classify(&h)
         };
@@ -379,9 +391,14 @@ mod tests {
             );
         }
         // A newer format is reported as such whatever its header fields.
-        let mut future = header(PROJECT_APPLICATION_ID, 2);
+        let mut future = header(PROJECT_APPLICATION_ID, newer_version);
         future[SCHEMA_FORMAT_OFFSET..SCHEMA_FORMAT_OFFSET + 4].copy_from_slice(&9u32.to_be_bytes());
-        assert_eq!(classify(&future), Verdict::Newer { found: 2 });
+        assert_eq!(
+            classify(&future),
+            Verdict::Newer {
+                found: newer_version,
+            }
+        );
     }
 
     #[test]
