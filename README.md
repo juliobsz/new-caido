@@ -31,7 +31,23 @@ cargo run --locked -p workbench-desktop
 
 # Non-interactive window launch smoke (opens the real window, paints first frame, exits 0)
 cargo run --locked -p workbench-desktop -- --smoke-launch
+
+# Create, then reopen, a project through the desktop path (exits 1 if the action fails)
+cargo run --locked -p workbench-desktop -- --smoke-launch --create /tmp/demo.wbproj
+cargo run --locked -p workbench-desktop -- --smoke-launch --open /tmp/demo.wbproj
 ```
+
+### Local projects
+
+A project is one SQLite database (schema v1, see [ADR 0002](docs/adr/0002-local-projects.md) and the [projects spec](docs/specs/projects.md)). In the desktop window use **New…** (Ctrl+N), **Open…** (Ctrl+O) and **Close** (Ctrl+Shift+W); the status bar reports the result or the reason for a refusal.
+
+- **Plaintext.** The project file is not encrypted. Captures stored in later releases can include credentials, cookies and other secrets, so treat project files and their backups as sensitive.
+- **Files.** Next to `name.wbproj` you will see SQLite's `name.wbproj-wal` and `name.wbproj-shm` and the writer lock `name.wbproj.lock`. All of them persist; a clean close checkpoints the `-wal` file and truncates it to zero bytes. Keep them together; never copy or delete a non-empty `-wal` file, because it can hold committed data.
+- **One writer.** Opening takes an exclusive OS lock on the `.lock` file for as long as the project is open (a POSIX record lock on Linux and macOS, which child processes never inherit). A second window or process gets a "project is already open" error, also when it uses another name for the same files, such as a different letter case on a case-insensitive volume. A project file with more than one hard link is refused, because each name would get its own lock and WAL. The OS releases the lock when the project closes or the process exits, including after a crash.
+- **Refused files stay unchanged.** A project written by a newer format version is refused before any write. The check reads the database header and committed WAL frames directly, applying SQLite's own header and WAL recovery rules, so the file and its sidecars stay byte-for-byte unchanged and no lock file is created. Unrecognized, damaged and rollback-journal files are refused the same way, and creating a project never replaces an existing path. A WAL whose page size differs from the database, a truncated database and an invalid schema format or text encoding are also refused before the claim. A file whose damage only SQLite can detect is refused after the claim, on a validation connection that keeps SQLite's WAL index in memory; the empty `.lock` file is then left behind, but the database, `-wal` and `-shm` files stay byte-for-byte unchanged.
+- **Local disks only.** Projects on detectable network filesystems are refused: UNC paths and mapped network drives on Windows; NFS, SMB/CIFS and similar mounts on Linux; on macOS any mount the kernel does not mark local (`MNT_LOCAL`), and SMB, NFS, AFP and WebDAV mounts.
+- **Permissions.** The project, its `-wal` and `-shm` files and the lock file are created owner-only: mode `0600` on Linux and macOS, and on Windows a protected ACL that grants only your account access, whatever the folder's own ACL. SQLite keeps temporary tables and indices in memory, so it writes no temporary files elsewhere.
+- **Responsiveness.** The desktop runs New, Open and Close in the background; opening or closing a project with a large WAL can take seconds, and the window stays responsive while the status bar reports progress. Closing the window while a project is open or an action is running waits for the action to finish and closes the project in the background before the app exits.
 
 Platform limitations recorded in [ADR 0001](docs/adr/0001-desktop-first.md) remain in effect (Linux enables X11 only with Wayland unverified; Windows intermittent screen-reader focus and macOS VoiceOver focus/HiDPI remain open items). The M0.1 trial report and raw evidence remain under [`trial/m0-desktop/REPORT.md`](trial/m0-desktop/REPORT.md) and [`trial/m0-desktop/evidence/`](trial/m0-desktop/evidence) for [ADR 0001](docs/adr/0001-desktop-first.md); the throwaway M0.1 trial crate, scripts and workflows were retired in M0.2, while the deterministic synthetic release fixture (100,000 summaries, 16 MiB binary body and 4 MiB single-line text body) was carried forward into [`crates/workbench-core/src/fixture.rs`](crates/workbench-core/src/fixture.rs).
 

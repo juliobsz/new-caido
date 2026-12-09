@@ -1,9 +1,15 @@
 //! Baseline GPUI workbench window shell backed by `workbench-core`.
 
+use crate::StartupProject;
 use gpui_kit::{prelude::*, *};
 use std::cell::Cell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use workbench_core::{CoreNotification, WorkbenchCore, WorkbenchSnapshot};
+use std::time::Duration;
+use workbench_core::project::PROJECT_FILE_EXTENSION;
+use workbench_core::{
+    CoreNotification, ProjectAction, ProjectState, WorkbenchCore, WorkbenchSnapshot,
+};
 
 actions!(
     workbench,
@@ -15,6 +21,9 @@ actions!(
         CycleFocusBack,
         ClearFilter,
         FilterBackspace,
+        NewProject,
+        OpenProject,
+        CloseProject,
     ]
 );
 
@@ -34,6 +43,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", CycleFocusBack, None),
         KeyBinding::new("escape", ClearFilter, Some("Filter")),
         KeyBinding::new("backspace", FilterBackspace, Some("Filter")),
+        KeyBinding::new("ctrl-n", NewProject, None),
+        KeyBinding::new("ctrl-o", OpenProject, None),
+        KeyBinding::new("ctrl-shift-w", CloseProject, None),
     ]);
 }
 
@@ -45,10 +57,22 @@ pub struct WorkbenchView {
     detail_focus: FocusHandle,
     smoke_launch: bool,
     smoke_completed: Rc<Cell<bool>>,
+    /// The running project job is the startup `--create`/`--open`.
+    startup_pending: bool,
+    /// Startup `--create`/`--open` failed; a smoke launch then exits 1.
+    startup_failed: bool,
+    /// The window was asked to close while a project was open or a project
+    /// action was running; the app quits once the project is closed.
+    quit_requested: bool,
 }
 
 impl WorkbenchView {
-    pub fn new(smoke_launch: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        smoke_launch: bool,
+        startup: Option<StartupProject>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let core = WorkbenchCore::new();
         let snapshot = core.snapshot();
         let filter_focus = cx.focus_handle().tab_index(0).tab_stop(true);
@@ -56,7 +80,7 @@ impl WorkbenchView {
         let detail_focus = cx.focus_handle().tab_index(2).tab_stop(true);
         window.focus(&history_focus, cx);
 
-        Self {
+        let mut this = Self {
             core,
             snapshot,
             filter_focus,
@@ -64,7 +88,179 @@ impl WorkbenchView {
             detail_focus,
             smoke_launch,
             smoke_completed: Rc::new(Cell::new(false)),
+            startup_pending: false,
+            startup_failed: false,
+            quit_requested: false,
+        };
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            view.update(cx, |this, cx| this.request_quit(cx))
+                .unwrap_or(true)
+        });
+        if let Some(startup) = startup {
+            this.startup_pending = true;
+            this.start_project_job(
+                match startup {
+                    StartupProject::Create(path) => ProjectAction::Create(path),
+                    StartupProject::Open(path) => ProjectAction::Open(path),
+                },
+                cx,
+            );
         }
+        this
+    }
+
+    /// Directory offered by project dialogs: the open project's folder, else
+    /// the user's home directory.
+    fn dialog_directory(&self) -> PathBuf {
+        if let ProjectState::Open(info) = &self.snapshot.project
+            && let Some(parent) = info.path.parent()
+        {
+            return parent.to_path_buf();
+        }
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn prompt_new_project(&mut self, cx: &mut Context<Self>) {
+        if self.quit_requested {
+            return;
+        }
+        let suggested = format!("project.{PROJECT_FILE_EXTENSION}");
+        let rx = cx.prompt_for_new_path(&self.dialog_directory(), Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let choice = rx.await;
+            this.update(cx, |this, cx| match choice {
+                Ok(Ok(Some(path))) => this.create_project(&path, cx),
+                Ok(Ok(None)) | Err(_) => {}
+                Ok(Err(err)) => this.report(format!("Could not show the file dialog: {err}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn prompt_open_project(&mut self, cx: &mut Context<Self>) {
+        if self.quit_requested {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open project".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let choice = rx.await;
+            this.update(cx, |this, cx| match choice {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.first() {
+                        this.open_project(path, cx);
+                    }
+                }
+                Ok(Ok(None)) | Err(_) => {}
+                Ok(Err(err)) => this.report(format!("Could not show the file dialog: {err}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // The core reports progress, success and failure in the status line.
+    // Once the window is closing, no new project action starts.
+    fn create_project(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if !self.quit_requested {
+            self.start_project_job(ProjectAction::Create(path.to_path_buf()), cx);
+        }
+    }
+
+    fn open_project(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if !self.quit_requested {
+            self.start_project_job(ProjectAction::Open(path.to_path_buf()), cx);
+        }
+    }
+
+    fn close_project(&mut self, cx: &mut Context<Self>) {
+        if !self.quit_requested {
+            self.start_project_job(ProjectAction::Close, cx);
+        }
+    }
+
+    /// Handles a request to close the window, returning whether it may close
+    /// now. With nothing open and no project action running it may. Otherwise
+    /// the window stays up: a running action finishes, the open project is
+    /// closed (checkpointing its WAL and releasing the writer claim) on the
+    /// background executor, and then the app quits. A failed close still
+    /// quits; dropping the handle has released the claim by then.
+    fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.core.project_busy() && self.core.project_info().is_none() {
+            return true;
+        }
+        if !self.quit_requested {
+            self.quit_requested = true;
+            self.continue_quit(cx);
+        }
+        false
+    }
+
+    /// Advances a deferred quit after each finished project action.
+    fn continue_quit(&mut self, cx: &mut Context<Self>) {
+        if !self.quit_requested {
+            return;
+        }
+        if self.core.project_busy() {
+            self.report(
+                "Closing the window after the running project action finishes…".to_string(),
+                cx,
+            );
+        } else if self.core.project_info().is_some() {
+            self.start_project_job(ProjectAction::Close, cx);
+        } else {
+            cx.quit();
+        }
+    }
+
+    /// Runs a project action on the background executor; opening or closing a
+    /// project with a large WAL can take seconds. The core refuses another
+    /// project action until this one finishes, while the window keeps
+    /// rendering and handling input.
+    fn start_project_job(&mut self, action: ProjectAction, cx: &mut Context<Self>) {
+        let job = self.core.begin_project_job(action);
+        self.refresh(cx);
+        let Ok(job) = job else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move { job.run() });
+        cx.spawn(async move |this, cx| {
+            let outcome = work.await;
+            this.update(cx, |this, cx| {
+                let result = this.core.finish_project_job(outcome);
+                if std::mem::take(&mut this.startup_pending) {
+                    this.startup_failed = result.is_err();
+                }
+                this.refresh(cx);
+                if this.quit_requested && result.is_err() {
+                    // The window is about to go away with this message.
+                    eprintln!("workbench-desktop: {}", this.snapshot.status_line);
+                }
+                this.continue_quit(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.snapshot = self.core.snapshot();
+        self.consume_notifications();
+        cx.notify();
+    }
+
+    fn report(&mut self, message: String, cx: &mut Context<Self>) {
+        self.snapshot.status_line = message;
+        cx.notify();
     }
 
     fn update_filter(&mut self, query: String, cx: &mut Context<Self>) {
@@ -83,7 +279,10 @@ impl WorkbenchView {
         let batch = self.core.drain_notifications();
         if let Some(last) = batch.notifications.last() {
             match last {
-                CoreNotification::FilterUpdated { .. } | CoreNotification::FilterCleared => {}
+                CoreNotification::FilterUpdated { .. }
+                | CoreNotification::FilterCleared
+                | CoreNotification::ProjectOpened { .. }
+                | CoreNotification::ProjectClosed { .. } => {}
             }
         }
         if batch.dropped > 0 {
@@ -110,9 +309,11 @@ impl Render for WorkbenchView {
         };
 
         let status_text = format!(
-            "{} · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle",
+            "{} · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle",
             self.snapshot.status_line
         );
+        let project_open = matches!(self.snapshot.project, ProjectState::Open(_));
+        let project_label = self.snapshot.project.label();
 
         let el = div()
             .id("workbench")
@@ -126,6 +327,9 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &FocusDetail, w, cx| w.focus(&this.detail_focus, cx)))
             .on_action(cx.listener(|_, _: &CycleFocus, w, cx| w.focus_next(cx)))
             .on_action(cx.listener(|_, _: &CycleFocusBack, w, cx| w.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &NewProject, _w, cx| this.prompt_new_project(cx)))
+            .on_action(cx.listener(|this, _: &OpenProject, _w, cx| this.prompt_open_project(cx)))
+            .on_action(cx.listener(|this, _: &CloseProject, _w, cx| this.close_project(cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -146,9 +350,27 @@ impl Render for WorkbenchView {
                         div()
                             .id("project-status")
                             .role(Role::Label)
-                            .aria_label(self.snapshot.project.label())
-                            .child(format!("Project: {}", self.snapshot.project.label())),
+                            .aria_label(project_label.clone())
+                            .child(format!("Project: {project_label}")),
                     )
+                    .child(
+                        toolbar_button("new-project", "New project… (Ctrl+N)", "New…")
+                            .on_click(cx.listener(|this, _, _w, cx| this.prompt_new_project(cx))),
+                    )
+                    .child(
+                        toolbar_button("open-project", "Open project… (Ctrl+O)", "Open…")
+                            .on_click(cx.listener(|this, _, _w, cx| this.prompt_open_project(cx))),
+                    )
+                    .when(project_open, |d| {
+                        d.child(
+                            toolbar_button(
+                                "close-project",
+                                "Close project (Ctrl+Shift+W)",
+                                "Close",
+                            )
+                            .on_click(cx.listener(|this, _, _w, cx| this.close_project(cx))),
+                        )
+                    })
                     .child(
                         div()
                             .id("listener-status")
@@ -307,6 +529,7 @@ impl Render for WorkbenchView {
 
         if self.smoke_launch && !self.smoke_completed.get() {
             let done = self.smoke_completed.clone();
+            let view = cx.entity().downgrade();
             el.child(
                 canvas(
                     |_, _, _| (),
@@ -331,7 +554,48 @@ impl Render for WorkbenchView {
                             // `stop` flag. A foreground task runs once the event loop is active
                             // on every platform.
                             cx.spawn(async move |cx| {
-                                cx.update(|cx| cx.quit());
+                                // Count foreground timer wake-ups while the
+                                // startup project job runs in the background.
+                                let mut ticks = 0u32;
+                                while view
+                                    .read_with(cx, |this, _| this.core.project_busy())
+                                    .unwrap_or(false)
+                                {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(5))
+                                        .await;
+                                    ticks += 1;
+                                }
+                                let Ok((project_line, status_line, failed)) =
+                                    view.read_with(cx, |this, _| {
+                                        let snapshot = this.core.snapshot();
+                                        (
+                                            smoke_project_line(&snapshot.project),
+                                            snapshot.status_line,
+                                            this.startup_failed,
+                                        )
+                                    })
+                                else {
+                                    return;
+                                };
+                                eprintln!("workbench-desktop: {project_line}");
+                                eprintln!("workbench-desktop: status: {status_line}");
+                                eprintln!(
+                                    "workbench-desktop: foreground ticks during startup project job: {ticks}"
+                                );
+                                if failed {
+                                    // A failed startup action leaves nothing open.
+                                    std::process::exit(1);
+                                }
+                                // Quit through the window-close path: an open
+                                // project is closed (checkpoint and writer
+                                // claim release) off the UI thread first.
+                                let close_now = view
+                                    .update(cx, |this, cx| this.request_quit(cx))
+                                    .unwrap_or(true);
+                                if close_now {
+                                    cx.update(|cx| cx.quit());
+                                }
                             })
                             .detach();
                         }
@@ -344,4 +608,31 @@ impl Render for WorkbenchView {
             el
         }
     }
+}
+
+fn smoke_project_line(project: &ProjectState) -> String {
+    match project {
+        ProjectState::Open(info) => format!(
+            "project=open id={} format=v{} path={}",
+            info.id,
+            info.format_version,
+            info.path.display()
+        ),
+        ProjectState::Closed => "project=closed".to_string(),
+        ProjectState::Busy(activity) => format!("project=busy ({activity})"),
+    }
+}
+
+fn toolbar_button(id: &'static str, label: &'static str, text: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .px_2()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(0x45475a))
+        .hover(|d| d.bg(rgb(0x313244)))
+        .child(text)
 }
