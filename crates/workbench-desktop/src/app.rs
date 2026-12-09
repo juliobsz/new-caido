@@ -5,8 +5,11 @@ use gpui_kit::{prelude::*, *};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 use workbench_core::project::PROJECT_FILE_EXTENSION;
-use workbench_core::{CoreNotification, ProjectState, WorkbenchCore, WorkbenchSnapshot};
+use workbench_core::{
+    CoreNotification, ProjectAction, ProjectState, WorkbenchCore, WorkbenchSnapshot,
+};
 
 actions!(
     workbench,
@@ -54,6 +57,8 @@ pub struct WorkbenchView {
     detail_focus: FocusHandle,
     smoke_launch: bool,
     smoke_completed: Rc<Cell<bool>>,
+    /// The running project job is the startup `--create`/`--open`.
+    startup_pending: bool,
     /// Startup `--create`/`--open` failed; a smoke launch then exits 1.
     startup_failed: bool,
 }
@@ -65,19 +70,14 @@ impl WorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut core = WorkbenchCore::new();
-        let startup_failed = match startup {
-            Some(StartupProject::Create(path)) => core.create_project(path).is_err(),
-            Some(StartupProject::Open(path)) => core.open_project(path).is_err(),
-            None => false,
-        };
+        let core = WorkbenchCore::new();
         let snapshot = core.snapshot();
         let filter_focus = cx.focus_handle().tab_index(0).tab_stop(true);
         let history_focus = cx.focus_handle().tab_index(1).tab_stop(true);
         let detail_focus = cx.focus_handle().tab_index(2).tab_stop(true);
         window.focus(&history_focus, cx);
 
-        Self {
+        let mut this = Self {
             core,
             snapshot,
             filter_focus,
@@ -85,8 +85,20 @@ impl WorkbenchView {
             detail_focus,
             smoke_launch,
             smoke_completed: Rc::new(Cell::new(false)),
-            startup_failed,
+            startup_pending: false,
+            startup_failed: false,
+        };
+        if let Some(startup) = startup {
+            this.startup_pending = true;
+            this.start_project_job(
+                match startup {
+                    StartupProject::Create(path) => ProjectAction::Create(path),
+                    StartupProject::Open(path) => ProjectAction::Open(path),
+                },
+                cx,
+            );
         }
+        this
     }
 
     /// Directory offered by project dialogs: the open project's folder, else
@@ -141,20 +153,42 @@ impl WorkbenchView {
         .detach();
     }
 
-    // The core reports success and failure in the status line.
+    // The core reports progress, success and failure in the status line.
     fn create_project(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let _ = self.core.create_project(path);
-        self.refresh(cx);
+        self.start_project_job(ProjectAction::Create(path.to_path_buf()), cx);
     }
 
     fn open_project(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let _ = self.core.open_project(path);
-        self.refresh(cx);
+        self.start_project_job(ProjectAction::Open(path.to_path_buf()), cx);
     }
 
     fn close_project(&mut self, cx: &mut Context<Self>) {
-        let _ = self.core.close_project();
+        self.start_project_job(ProjectAction::Close, cx);
+    }
+
+    /// Runs a project action on the background executor; opening or closing a
+    /// project with a large WAL can take seconds. The core refuses another
+    /// project action until this one finishes, while the window keeps
+    /// rendering and handling input.
+    fn start_project_job(&mut self, action: ProjectAction, cx: &mut Context<Self>) {
+        let job = self.core.begin_project_job(action);
         self.refresh(cx);
+        let Ok(job) = job else {
+            return;
+        };
+        let work = cx.background_executor().spawn(async move { job.run() });
+        cx.spawn(async move |this, cx| {
+            let outcome = work.await;
+            this.update(cx, |this, cx| {
+                let result = this.core.finish_project_job(outcome);
+                if std::mem::take(&mut this.startup_pending) {
+                    this.startup_failed = result.is_err();
+                }
+                this.refresh(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -435,17 +469,6 @@ impl Render for WorkbenchView {
         if self.smoke_launch && !self.smoke_completed.get() {
             let done = self.smoke_completed.clone();
             let view = cx.entity().downgrade();
-            let startup_failed = self.startup_failed;
-            let project_line = match &self.snapshot.project {
-                ProjectState::Open(info) => format!(
-                    "project=open id={} format=v{} path={}",
-                    info.id,
-                    info.format_version,
-                    info.path.display()
-                ),
-                ProjectState::Closed => "project=closed".to_string(),
-            };
-            let status_line = self.snapshot.status_line.clone();
             el.child(
                 canvas(
                     |_, _, _| (),
@@ -464,18 +487,60 @@ impl Render for WorkbenchView {
                                 viewport.width.as_f32(),
                                 viewport.height.as_f32(),
                             );
-                            eprintln!("workbench-desktop: {project_line}");
-                            eprintln!("workbench-desktop: status: {status_line}");
                             // Quit from a foreground task rather than `cx.defer`: `open_window`
                             // paints the first frame synchronously inside `on_finish_launching`,
                             // before Linux's `calloop::EventLoop::run` starts and clears its
                             // `stop` flag. A foreground task runs once the event loop is active
                             // on every platform.
                             cx.spawn(async move |cx| {
+                                // Count foreground timer wake-ups while the
+                                // startup project job runs in the background.
+                                let mut ticks = 0u32;
+                                while view
+                                    .read_with(cx, |this, _| this.core.project_busy())
+                                    .unwrap_or(false)
+                                {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(5))
+                                        .await;
+                                    ticks += 1;
+                                }
+                                let Ok((project_line, status_line, failed)) =
+                                    view.read_with(cx, |this, _| {
+                                        let snapshot = this.core.snapshot();
+                                        (
+                                            smoke_project_line(&snapshot.project),
+                                            snapshot.status_line,
+                                            this.startup_failed,
+                                        )
+                                    })
+                                else {
+                                    return;
+                                };
+                                eprintln!("workbench-desktop: {project_line}");
+                                eprintln!("workbench-desktop: status: {status_line}");
+                                eprintln!(
+                                    "workbench-desktop: foreground ticks during startup project job: {ticks}"
+                                );
                                 // Close the project (checkpoint and release the
-                                // writer claim) before quitting.
-                                view.update(cx, |this, _| this.core.close_project()).ok();
-                                if startup_failed {
+                                // writer claim) off the UI thread before quitting.
+                                let job = view
+                                    .update(cx, |this, _| {
+                                        this.core.begin_project_job(ProjectAction::Close)
+                                    })
+                                    .ok()
+                                    .and_then(Result::ok);
+                                if let Some(job) = job {
+                                    let outcome = cx
+                                        .background_executor()
+                                        .spawn(async move { job.run() })
+                                        .await;
+                                    view.update(cx, |this, _| {
+                                        let _ = this.core.finish_project_job(outcome);
+                                    })
+                                    .ok();
+                                }
+                                if failed {
                                     std::process::exit(1);
                                 }
                                 cx.update(|cx| cx.quit());
@@ -490,6 +555,19 @@ impl Render for WorkbenchView {
         } else {
             el
         }
+    }
+}
+
+fn smoke_project_line(project: &ProjectState) -> String {
+    match project {
+        ProjectState::Open(info) => format!(
+            "project=open id={} format=v{} path={}",
+            info.id,
+            info.format_version,
+            info.path.display()
+        ),
+        ProjectState::Closed => "project=closed".to_string(),
+        ProjectState::Busy(activity) => format!("project=busy ({activity})"),
     }
 }
 

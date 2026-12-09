@@ -10,14 +10,16 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 use rusqlite::Connection;
-use workbench_core::project::{LOCK_SUFFIX, PROJECT_APPLICATION_ID, PROJECT_FORMAT_VERSION};
-use workbench_core::{Project, ProjectError, ProjectState, WorkbenchCore};
+use workbench_core::project::{
+    LOCK_SUFFIX, PROJECT_APPLICATION_ID, PROJECT_FORMAT_VERSION, is_user_private,
+};
+use workbench_core::{Project, ProjectAction, ProjectError, ProjectState, WorkbenchCore};
 
 const HELPER_MODE: &str = "WORKBENCH_M11_HELPER_MODE";
 const HELPER_PATH: &str = "WORKBENCH_M11_HELPER_PATH";
@@ -231,10 +233,18 @@ fn create_close_and_reopen_keep_identity() {
 
     assert_eq!(header_u32(&path, 60), PROJECT_FORMAT_VERSION);
     assert_eq!(header_u32(&path, 68), PROJECT_APPLICATION_ID);
-    assert!(
-        !with_suffix(&path, "-wal").exists(),
-        "close should checkpoint and remove the WAL"
+    assert_eq!(
+        fs::read(&path).unwrap()[18..20],
+        [2, 2],
+        "the main header selects WAL mode"
     );
+    assert_eq!(
+        fs::metadata(with_suffix(&path, "-wal")).unwrap().len(),
+        0,
+        "close checkpoints and truncates the persistent WAL"
+    );
+    assert!(with_suffix(&path, "-shm").exists());
+    assert!(!with_suffix(&path, "-journal").exists());
 
     for _ in 0..2 {
         let reopened = Project::open(&path).unwrap();
@@ -283,19 +293,64 @@ fn workbench_core_creates_closes_and_reopens() {
     assert!(core.snapshot().status_line.contains("already exists"));
 }
 
-#[cfg(unix)]
+/// Opens `dir` to other users like a shared folder: on Windows an Everyone
+/// read entry that new files inherit; on Unix mode `0777` on the directory.
+fn share_directory(dir: &Path) {
+    #[cfg(windows)]
+    {
+        let status = Command::new("icacls")
+            .arg(dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls failed: {status}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+}
+
+fn assert_project_files_private(path: &Path, when: &str) {
+    for suffix in ["", "-wal", "-shm", LOCK_SUFFIX] {
+        let file = with_suffix(path, suffix);
+        assert!(
+            is_user_private(&file).unwrap(),
+            "{} is not user-private {when}",
+            file.display()
+        );
+    }
+}
+
 #[test]
-fn project_files_are_user_private() {
-    use std::os::unix::fs::PermissionsExt;
+fn project_files_are_user_private_even_in_a_shared_folder() {
     let dir = TempDir::new("perms");
+    share_directory(&dir.0);
+    // Control: an ordinary new file in this folder is readable by others.
+    let control = dir.join("control.txt");
+    fs::write(&control, b"x").unwrap();
+    #[cfg(windows)]
+    assert!(
+        !is_user_private(&control).unwrap(),
+        "the shared folder must grant inherited access for this test to mean anything"
+    );
+
     let path = dir.join("private.wbproj");
     let project = Project::create(&path).unwrap();
-    for suffix in ["", "-wal", "-shm", LOCK_SUFFIX] {
-        let file = with_suffix(&path, suffix);
-        let mode = fs::metadata(&file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0, "{} has mode {mode:o}", file.display());
-    }
+    assert_project_files_private(&path, "while open after create");
     project.close().unwrap();
+    assert_project_files_private(&path, "after close");
+
+    // Sidecars removed behind the project's back are recreated private.
+    for suffix in ["-wal", "-shm"] {
+        fs::remove_file(with_suffix(&path, suffix)).unwrap();
+    }
+    let project = Project::open(&path).unwrap();
+    assert_project_files_private(&path, "after reopen");
+    project.close().unwrap();
+    assert_project_files_private(&path, "after the second close");
 }
 
 // --- existing paths are never replaced --------------------------------------
@@ -480,7 +535,264 @@ fn newer_format_committed_only_in_wal_is_refused_with_sidecars_preserved() {
     assert_eq!(reopened.info().id, id);
 }
 
+// --- refusals SQLite would make are made before any write ---------------------
+
+fn be_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn wal_checksum(big_endian: bool, data: &[u8], (mut s0, mut s1): (u32, u32)) -> (u32, u32) {
+    let word = |bytes: [u8; 4]| {
+        if big_endian {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        }
+    };
+    for &[a, b, c, d, e, f, g, h] in data.as_chunks::<8>().0 {
+        s0 = s0.wrapping_add(word([a, b, c, d])).wrapping_add(s1);
+        s1 = s1.wrapping_add(word([e, f, g, h])).wrapping_add(s0);
+    }
+    (s0, s1)
+}
+
+/// Appends a frame to WAL bytes with valid salts and a chained checksum, so
+/// only its page number and commit field decide how SQLite treats it.
+fn append_wal_frame(wal: &mut Vec<u8>, page_no: u32, commit_size: u32, page: &[u8]) {
+    let page_size = be_u32(wal, 8) as usize;
+    assert_eq!(page.len(), page_size);
+    let frame_len = 24 + page_size;
+    assert_eq!((wal.len() - 32) % frame_len, 0, "WAL must end on a frame");
+    let sum = if wal.len() == 32 {
+        (be_u32(wal, 24), be_u32(wal, 28))
+    } else {
+        let last = wal.len() - frame_len;
+        (be_u32(wal, last + 16), be_u32(wal, last + 20))
+    };
+    let mut header = [0u8; 24];
+    header[..4].copy_from_slice(&page_no.to_be_bytes());
+    header[4..8].copy_from_slice(&commit_size.to_be_bytes());
+    header[8..16].copy_from_slice(&wal[16..24]);
+    let big_endian = be_u32(wal, 0) & 1 == 1;
+    let sum = wal_checksum(big_endian, &header[..8], sum);
+    let sum = wal_checksum(big_endian, page, sum);
+    header[16..20].copy_from_slice(&sum.0.to_be_bytes());
+    header[20..24].copy_from_slice(&sum.1.to_be_bytes());
+    wal.extend_from_slice(&header);
+    wal.extend_from_slice(page);
+}
+
+/// `user_version` as bundled SQLite sees it, read from a throwaway copy.
+fn sqlite_user_version(db: &Path, wal: Option<&[u8]>) -> rusqlite::Result<u32> {
+    let dir = TempDir::new("sqlite-probe");
+    let probe = dir.join("probe.db");
+    fs::copy(db, &probe).unwrap();
+    if let Some(wal) = wal {
+        fs::write(with_suffix(&probe, "-wal"), wal).unwrap();
+    }
+    let conn = Connection::open(&probe)?;
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+}
+
+/// Gemini F2: preflight read past a WAL frame with page number zero, where
+/// SQLite's recovery stops, and so let a v2 project reach lock creation.
+#[test]
+fn wal_frames_after_a_zero_page_number_are_ignored_like_sqlite() {
+    let source_dir = TempDir::new("zero-frame-source");
+    let source = source_dir.join("p.wbproj");
+    Project::create(&source).unwrap().close().unwrap();
+    let main_v1 = fs::read(&source).unwrap();
+    spawn_helper("wal-v2", &source).wait();
+    let v2_wal = fs::read(with_suffix(&source, "-wal")).unwrap();
+    let page_size = be_u32(&v2_wal, 8) as usize;
+    let db_pages = be_u32(&v2_wal, v2_wal.len() - page_size - 24 + 4);
+    assert_ne!(db_pages, 0, "the fixture WAL ends with a commit frame");
+    let page1_v1 = &main_v1[..page_size];
+    assert_eq!(be_u32(page1_v1, 60), 1);
+
+    let variant = |zero_frame: bool, v1_commits: bool| {
+        let mut wal = v2_wal.clone();
+        if zero_frame {
+            append_wal_frame(&mut wal, 0, 0, &vec![0u8; page_size]);
+        }
+        append_wal_frame(&mut wal, 1, if v1_commits { db_pages } else { 0 }, page1_v1);
+        wal
+    };
+    let cases = [
+        ("zero page number, then a v1 commit", variant(true, true), 2),
+        ("uncommitted v1 tail", variant(false, false), 2),
+        ("control: valid v1 commit", variant(false, true), 1),
+    ];
+    for (name, wal, sqlite_sees) in cases {
+        assert_eq!(
+            sqlite_user_version(&source, Some(&wal)).unwrap(),
+            sqlite_sees,
+            "bundled SQLite verdict for {name}"
+        );
+        let dir = TempDir::new("zero-frame");
+        let path = dir.join("p.wbproj");
+        fs::copy(&source, &path).unwrap();
+        fs::write(with_suffix(&path, "-wal"), &wal).unwrap();
+        let before = snapshot(&dir.0);
+        if sqlite_sees == 2 {
+            assert_unsupported(Project::open(&path), 2);
+            assert_eq!(snapshot(&dir.0), before, "{name}: nothing may change");
+        } else {
+            Project::open(&path).unwrap().close().unwrap();
+        }
+    }
+}
+
+/// Gemini F2: files SQLite refuses or would not open in WAL mode reached
+/// lock and shared-memory creation before they were refused.
+#[test]
+fn damaged_and_rollback_journal_files_are_refused_before_the_lock() {
+    // A v1 project record in rollback-journal mode.
+    let dir = TempDir::new("rollback-v1");
+    let rollback = dir.join("rollback.wbproj");
+    {
+        let conn = Connection::open(&rollback).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = DELETE;
+             PRAGMA application_id = {PROJECT_APPLICATION_ID};
+             PRAGMA user_version = 1;
+             CREATE TABLE project (singleton INTEGER PRIMARY KEY, project_id TEXT, created_at_ms INTEGER);
+             INSERT INTO project VALUES (1, '0123456789abcdef0123456789abcdef', 1);"
+        ))
+        .unwrap();
+    }
+    assert_eq!(fs::read(&rollback).unwrap()[18..20], [1, 1]);
+    let before = snapshot(&dir.0);
+    assert_not_a_project(Project::open(&rollback));
+    assert_eq!(snapshot(&dir.0), before, "no lock or sidecar may appear");
+
+    // A closed project whose main header SQLite rejects as damaged.
+    let dir = TempDir::new("damaged-header");
+    let path = dir.join("damaged.wbproj");
+    Project::create(&path).unwrap().close().unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[21] = 65; // maximum embedded payload fraction must be 64
+    fs::write(&path, &bytes).unwrap();
+    assert!(
+        sqlite_user_version(&path, None).is_err(),
+        "bundled SQLite refuses the damaged header"
+    );
+    let before = snapshot(&dir.0);
+    assert_not_a_project(Project::open(&path));
+    assert_eq!(snapshot(&dir.0), before, "the project files stay unchanged");
+}
+
+/// A file only SQLite can refuse: the header is a v1 WAL project, but the
+/// project record is missing. The open is refused after the claim; the
+/// sidecars it created are removed again and only the `.lock` file remains.
+#[test]
+fn late_refusal_removes_the_sidecars_it_created() {
+    let dir = TempDir::new("late-refusal");
+    let path = dir.join("hollow.wbproj");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA application_id = {PROJECT_APPLICATION_ID};
+             PRAGMA user_version = 1;
+             CREATE TABLE unrelated (x);"
+        ))
+        .unwrap();
+    }
+    let before = snapshot(&dir.0);
+    assert_eq!(before.len(), 1, "SQLite removed its sidecars on close");
+    assert_not_a_project(Project::open(&path));
+    let mut after = snapshot(&dir.0);
+    let lock_name = format!("hollow.wbproj{LOCK_SUFFIX}");
+    assert!(after.remove(&lock_name).is_some());
+    assert_eq!(after, before);
+}
+
 // --- writer exclusion -----------------------------------------------------------
+
+/// Gemini F1 / Ubuntu CI: a close followed by an immediate reopen returned
+/// `Busy` while another thread spawned a process. With `flock`, the child
+/// briefly held a duplicate of the lock's open file description between
+/// `fork` and `exec`. Spawns run continuously here; every reopen must
+/// succeed, and a second writer must still be refused each time.
+#[test]
+fn reopen_is_not_blocked_by_concurrent_process_spawns() {
+    let dir = TempDir::new("spawn-race");
+    let path = dir.join("race.wbproj");
+    Project::create(&path).unwrap().close().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawner = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let exe = env::current_exe().unwrap();
+            let mut spawned = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                Command::new(&exe)
+                    .args(["--list", "--exact", "no_such_test"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap();
+                spawned += 1;
+            }
+            spawned
+        })
+    };
+    for round in 0..300 {
+        let project =
+            Project::open(&path).unwrap_or_else(|err| panic!("reopen {round} failed: {err:?}"));
+        assert!(
+            matches!(Project::open(&path), Err(ProjectError::Busy { .. })),
+            "round {round}: a second writer must be refused"
+        );
+        project.close().unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(spawner.join().unwrap() > 0, "spawns overlapped the reopens");
+}
+
+/// Threads of one process racing to open the same project: exactly one wins.
+#[test]
+fn concurrent_opens_in_one_process_admit_one_writer() {
+    let dir = TempDir::new("thread-race");
+    let path = Arc::new(dir.join("race.wbproj"));
+    Project::create(&*path).unwrap().close().unwrap();
+    const THREADS: usize = 8;
+    for round in 0..50 {
+        let attempted = Arc::new(Barrier::new(THREADS));
+        let start = Arc::new(Barrier::new(THREADS));
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (path, start, attempted) = (
+                    Arc::clone(&path),
+                    Arc::clone(&start),
+                    Arc::clone(&attempted),
+                );
+                std::thread::spawn(move || {
+                    start.wait();
+                    let result = Project::open(&*path);
+                    // Hold any claim until every thread has tried.
+                    attempted.wait();
+                    match result {
+                        Ok(project) => {
+                            project.close().unwrap();
+                            true
+                        }
+                        Err(ProjectError::Busy { .. }) => false,
+                        Err(err) => panic!("unexpected error: {err:?}"),
+                    }
+                })
+            })
+            .collect();
+        let winners = workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .filter(|&won| won)
+            .count();
+        assert_eq!(winners, 1, "round {round}");
+    }
+}
 
 #[test]
 fn second_writer_in_same_process_gets_busy() {
@@ -537,4 +849,99 @@ fn independent_process_holding_project_gets_actionable_busy_error() {
     holder.kill();
     let reopened = open_with_retry(&path);
     assert_eq!(reopened.info().id, id);
+}
+
+// --- project jobs run off the owning (UI) thread --------------------------------
+
+/// Leaves `rows` MiB of committed data in the project's WAL, uncheckpointed.
+fn grow_wal(path: &Path, mib: usize) {
+    let conn = Connection::open(path).unwrap();
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE bulk (data BLOB NOT NULL);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {mib})
+         INSERT INTO bulk SELECT randomblob(1048576) FROM n;"
+    ))
+    .unwrap();
+}
+
+/// Gemini F4: open and close of a project with a large WAL take seconds, so
+/// the desktop runs them as jobs. The core stays usable on its own thread
+/// while a job runs elsewhere, reports the job, and refuses overlapping
+/// project actions.
+#[test]
+fn project_jobs_run_on_another_thread_while_the_core_stays_usable() {
+    fn assert_send<T: Send + 'static>() {}
+    assert_send::<workbench_core::ProjectJob>();
+    assert_send::<workbench_core::ProjectJobOutcome>();
+
+    let dir = TempDir::new("jobs");
+    let path = dir.join("big.wbproj");
+    let id = {
+        let project = Project::create(&path).unwrap();
+        let id = project.info().id.clone();
+        project.close().unwrap();
+        id
+    };
+    grow_wal(&path, 32);
+    let wal = with_suffix(&path, "-wal");
+    assert!(fs::metadata(&wal).unwrap().len() > 32 << 20);
+
+    let mut core = WorkbenchCore::new();
+    let job = core
+        .begin_project_job(ProjectAction::Open(path.clone()))
+        .unwrap();
+    assert_eq!(
+        core.snapshot().project,
+        ProjectState::Busy("Opening big.wbproj…".to_string())
+    );
+    assert!(core.project_busy());
+    assert!(matches!(
+        core.begin_project_job(ProjectAction::Close),
+        Err(ProjectError::ActionInProgress { .. })
+    ));
+    assert!(core.snapshot().status_line.contains("still running"));
+
+    let run_elsewhere = |core: &mut WorkbenchCore, job: workbench_core::ProjectJob| {
+        let started = Instant::now();
+        let worker = std::thread::spawn(move || job.run());
+        let mut owner_steps = 0u32;
+        while !worker.is_finished() {
+            // The owner thread keeps serving the UI state in the meantime.
+            core.set_filter(format!("step {owner_steps}"));
+            owner_steps += 1;
+            std::thread::yield_now();
+        }
+        let outcome = worker.join().unwrap();
+        eprintln!(
+            "job took {:?}; owner thread made {owner_steps} core updates meanwhile",
+            started.elapsed()
+        );
+        core.finish_project_job(outcome)
+    };
+
+    let opened = run_elsewhere(&mut core, job).unwrap().unwrap();
+    assert_eq!(opened.id, id);
+    assert_eq!(core.snapshot().project, ProjectState::Open(opened.clone()));
+    assert!(!core.project_busy());
+
+    let job = core.begin_project_job(ProjectAction::Close).unwrap();
+    assert_eq!(
+        core.snapshot().project,
+        ProjectState::Busy("Closing big.wbproj…".to_string())
+    );
+    let closed = run_elsewhere(&mut core, job).unwrap().unwrap();
+    assert_eq!(closed.id, id);
+    assert_eq!(core.snapshot().project, ProjectState::Closed);
+    assert_eq!(fs::metadata(&wal).unwrap().len(), 0, "close checkpointed");
+    let batch = core.drain_notifications();
+    assert!(batch.notifications.iter().any(|n| matches!(
+        n,
+        workbench_core::CoreNotification::ProjectClosed { id: closed } if *closed == id
+    )));
 }

@@ -3,8 +3,10 @@
 //!
 //! A project is a single database file plus sidecars in the same directory:
 //! SQLite's `-wal` and `-shm` files and a `.lock` file that carries the
-//! OS-released writer claim. The format is plaintext; captures stored in later
-//! slices can contain credentials and other secrets.
+//! OS-released writer claim. All four are created user-private and persist
+//! across closes; a clean close checkpoints and truncates the `-wal` to zero
+//! bytes. The format is plaintext; captures stored in later slices can
+//! contain credentials and other secrets.
 //!
 //! Opening follows a fixed order so that nothing is written to a project this
 //! build does not understand:
@@ -14,7 +16,8 @@
 //!    with no SQLite connection (see `inspect`).
 //! 3. Take the exclusive writer lock, then repeat detection under the claim.
 //! 4. Only then open SQLite read-write, keeping checkpoint-on-close disabled
-//!    until the project record validates.
+//!    until the project record validates. If SQLite still refuses the file,
+//!    the `-wal` and `-shm` files this open created are removed again.
 
 mod inspect;
 mod storage;
@@ -27,7 +30,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
-pub use storage::LOCK_SUFFIX;
+pub use storage::{LOCK_SUFFIX, is_user_private};
 
 use inspect::{Verdict, sidecar};
 use storage::WriterLock;
@@ -102,6 +105,8 @@ pub enum ProjectError {
     NotFound { path: PathBuf },
     /// Another writer, in this or another process, holds the project.
     Busy { path: PathBuf, lock_path: PathBuf },
+    /// A previous project action of this workbench is still running.
+    ActionInProgress { path: PathBuf },
     /// The project was written by a newer format. Nothing was written.
     UnsupportedVersion {
         path: PathBuf,
@@ -158,6 +163,7 @@ impl ProjectError {
             Self::AlreadyExists { path }
             | Self::NotFound { path }
             | Self::Busy { path, .. }
+            | Self::ActionInProgress { path }
             | Self::UnsupportedVersion { path, .. }
             | Self::NotAProject { path, .. }
             | Self::NetworkFilesystem { path, .. }
@@ -182,6 +188,11 @@ impl fmt::Display for ProjectError {
                  then try again. (Writer lock: {})",
                 path.display(),
                 lock_path.display()
+            ),
+            Self::ActionInProgress { path } => write!(
+                f,
+                "Cannot act on {} yet: the previous project action is still running.",
+                path.display()
             ),
             Self::UnsupportedVersion {
                 path,
@@ -290,18 +301,21 @@ impl Project {
         // the format since the unlocked check.
         check_format(&target, display)?;
 
-        let conn = connect(&target, display)?;
-        // Until the project validates, closing must not checkpoint the WAL
-        // into the main file.
-        set_checkpoint_on_close(&conn, false, display)?;
-        let info = read_info(&conn, &target, display)?;
-        set_checkpoint_on_close(&conn, true, display)?;
-        configure(&conn, display)?;
-        Ok(Self {
-            conn,
-            _lock: lock,
-            info,
-        })
+        let created = storage::create_private_sidecars(&target, display)?;
+        match validate(&target, display) {
+            Ok((conn, info)) => Ok(Self {
+                conn,
+                _lock: lock,
+                info,
+            }),
+            Err(err) => {
+                // SQLite refused what the preflight accepted. The connection
+                // is closed without a checkpoint, so removing the empty
+                // sidecars this call created restores the directory.
+                storage::remove_files(&created);
+                Err(err)
+            }
+        }
     }
 
     pub fn info(&self) -> &ProjectInfo {
@@ -331,12 +345,53 @@ fn check_format(target: &Path, display: &Path) -> Result<(), ProjectError> {
     }
 }
 
+/// Opens an existing project read-write and validates its record. The
+/// connection is dropped, without a checkpoint, if validation fails.
+fn validate(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo), ProjectError> {
+    let conn = connect(target, display)?;
+    // Until the project validates, closing must not checkpoint the WAL into
+    // the main file.
+    set_checkpoint_on_close(&conn, false, display)?;
+    let info = read_info(&conn, target, display)?;
+    set_checkpoint_on_close(&conn, true, display)?;
+    configure(&conn, display)?;
+    Ok((conn, info))
+}
+
 fn connect(target: &Path, display: &Path) -> Result<Connection, ProjectError> {
     // No SQLITE_OPEN_CREATE: the file must already exist.
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_EXRESCODE;
-    Connection::open_with_flags(target, flags).map_err(|err| ProjectError::sqlite(display, err))
+    let conn = Connection::open_with_flags(target, flags)
+        .map_err(|err| ProjectError::sqlite(display, err))?;
+    persist_wal(&conn, display)?;
+    Ok(conn)
+}
+
+/// Keeps the `-wal` and `-shm` files on close, so SQLite never recreates them
+/// with the folder's inherited access. With a `journal_size_limit` set (see
+/// `configure`), a clean close still truncates the WAL to zero bytes.
+fn persist_wal(conn: &Connection, display: &Path) -> Result<(), ProjectError> {
+    use rusqlite::ffi;
+    let mut enabled: std::ffi::c_int = 1;
+    // SAFETY: `conn` owns a live handle and `enabled` outlives the call.
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&raw mut enabled).cast(),
+        )
+    };
+    if rc == ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(ProjectError::sqlite(
+            display,
+            rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None),
+        ))
+    }
 }
 
 fn set_checkpoint_on_close(
@@ -349,21 +404,33 @@ fn set_checkpoint_on_close(
         .map_err(|err| ProjectError::sqlite(display, err))
 }
 
+/// Per-connection settings. Temporary tables and indices stay in memory, so
+/// SQLite writes no temporary files outside the private project files. Any
+/// non-negative `journal_size_limit` makes a clean close truncate the
+/// persistent WAL to zero bytes; this one also caps a reset WAL at 64 MiB.
 fn configure(conn: &Connection, display: &Path) -> Result<(), ProjectError> {
-    conn.execute_batch("PRAGMA foreign_keys = ON;")
-        .map_err(|err| ProjectError::sqlite(display, err))
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA journal_size_limit = 67108864;",
+    )
+    .map_err(|err| ProjectError::sqlite(display, err))
 }
 
 fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo), ProjectError> {
     let sql = |err| ProjectError::sqlite(display, err);
     let mut conn = connect(target, display)?;
+    // Write the first transaction with an in-memory rollback journal, so no
+    // `-journal` file is created, and give the database its first pages.
+    // SQLite deletes a `-wal` file next to an empty database, so the private
+    // sidecars can only be created after this commit.
     let mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .query_row("PRAGMA journal_mode = MEMORY", [], |row| row.get(0))
         .map_err(sql)?;
-    if !mode.eq_ignore_ascii_case("wal") {
+    if !mode.eq_ignore_ascii_case("memory") {
         return Err(ProjectError::NotAProject {
             path: display.to_path_buf(),
-            reason: "the storage location does not support SQLite WAL mode",
+            reason: "SQLite refused an in-memory journal for project creation",
         });
     }
     configure(&conn, display)?;
@@ -385,6 +452,17 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
     )
     .map_err(sql)?;
     tx.commit().map_err(sql)?;
+
+    storage::create_private_sidecars(target, display)?;
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(sql)?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(ProjectError::NotAProject {
+            path: display.to_path_buf(),
+            reason: "the storage location does not support SQLite WAL mode",
+        });
+    }
 
     let info = read_info(&conn, target, display)?;
     Ok((conn, info))

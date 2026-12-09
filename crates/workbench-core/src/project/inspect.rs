@@ -9,8 +9,12 @@
 //! file is opened read-only, so a refused project keeps its main file and all
 //! sidecars byte-for-byte.
 //!
-//! Frame validation follows the SQLite WAL format: matching salts and a
-//! cumulative checksum, stopping at the first invalid frame, as recovery does.
+//! Frame validation follows SQLite's WAL recovery: a nonzero page number,
+//! matching salts and a cumulative checksum, stopping at the first invalid
+//! frame. Header checks follow the database header rules SQLite applies
+//! before it reads a schema, and the effective header must select WAL mode.
+//! A file SQLite would refuse, or open in another journal mode, is therefore
+//! refused here, before the writer lock or any sidecar is created.
 //! <https://www.sqlite.org/fileformat2.html#walformat>
 
 use std::fs::File;
@@ -56,28 +60,53 @@ pub(crate) fn inspect(db: &Path) -> io::Result<Verdict> {
     File::open(db)?
         .take(HEADER_LEN as u64)
         .read_to_end(&mut main)?;
-    let header = match latest_committed_page1(&sidecar(db, "-wal"))? {
-        Some(from_wal) => from_wal.to_vec(),
-        None => main,
-    };
-    Ok(classify(&header))
+    if let Some(reason) = unusable_header(&main) {
+        return Ok(Verdict::NotAProject(reason));
+    }
+    // SQLite reads committed WAL frames whenever a `-wal` file exists, even
+    // if the main header still selects a rollback journal.
+    Ok(match latest_committed_page1(&sidecar(db, "-wal"))? {
+        Some(from_wal) => classify(&from_wal),
+        None => classify(&main),
+    })
 }
 
+/// Classifies the effective database header.
 fn classify(header: &[u8]) -> Verdict {
-    if header.is_empty() {
-        return Verdict::NotAProject("the file is empty");
-    }
-    if header.len() < HEADER_LEN || &header[..16] != SQLITE_MAGIC {
-        return Verdict::NotAProject("it is not a SQLite database");
+    if let Some(reason) = unusable_header(header) {
+        return Verdict::NotAProject(reason);
     }
     if be_u32(header, APPLICATION_ID_OFFSET) != PROJECT_APPLICATION_ID {
         return Verdict::NotAProject("it is a SQLite database from another application");
     }
     match be_u32(header, USER_VERSION_OFFSET) {
         0 => Verdict::NotAProject("project creation did not finish"),
-        PROJECT_FORMAT_VERSION => Verdict::Supported,
+        PROJECT_FORMAT_VERSION if header[18] == 2 && header[19] == 2 => Verdict::Supported,
+        PROJECT_FORMAT_VERSION => Verdict::NotAProject("it is not in WAL journal mode"),
         found => Verdict::Newer { found },
     }
+}
+
+/// Why SQLite would refuse to read a database with this header, if it would.
+/// Mirrors the page-1 checks in SQLite's `lockBtree`.
+fn unusable_header(header: &[u8]) -> Option<&'static str> {
+    if header.is_empty() {
+        return Some("the file is empty");
+    }
+    if header.len() < HEADER_LEN || &header[..16] != SQLITE_MAGIC {
+        return Some("it is not a SQLite database");
+    }
+    let page_size = match u16::from_be_bytes([header[16], header[17]]) {
+        1 => 65_536,
+        size => u32::from(size),
+    };
+    let damaged = !page_size.is_power_of_two()
+        || !(512..=65_536).contains(&page_size)
+        || !(1..=2).contains(&header[18])
+        || !(1..=2).contains(&header[19])
+        || page_size - u32::from(header[20]) < 480
+        || header[21..24] != [64, 32, 32];
+    damaged.then_some("its database header is damaged")
 }
 
 pub(crate) fn sidecar(db: &Path, suffix: &str) -> PathBuf {
@@ -134,7 +163,8 @@ fn latest_committed_page1(wal: &Path) -> io::Result<Option<[u8; HEADER_LEN]>> {
     let mut pending: Option<[u8; HEADER_LEN]> = None;
     let mut committed = None;
     while read_exact_or_eof(&mut reader, &mut frame)? {
-        if frame[8..16] != header[16..24] {
+        // SQLite's recovery stops at a zero page number or foreign salts.
+        if be_u32(&frame, 0) == 0 || frame[8..16] != header[16..24] {
             break;
         }
         let next = wal_checksum(big_endian, &frame[..8], sum);
@@ -204,6 +234,8 @@ mod tests {
     fn header(app_id: u32, version: u32) -> Vec<u8> {
         let mut h = vec![0u8; HEADER_LEN];
         h[..16].copy_from_slice(SQLITE_MAGIC);
+        h[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        h[18..24].copy_from_slice(&[2, 2, 0, 64, 32, 32]);
         h[USER_VERSION_OFFSET..USER_VERSION_OFFSET + 4].copy_from_slice(&version.to_be_bytes());
         h[APPLICATION_ID_OFFSET..APPLICATION_ID_OFFSET + 4].copy_from_slice(&app_id.to_be_bytes());
         h
@@ -229,6 +261,40 @@ mod tests {
             classify(&[b'x'; HEADER_LEN]),
             Verdict::NotAProject(_)
         ));
+        // A v1 project in rollback-journal mode is not opened.
+        let mut rollback = header(PROJECT_APPLICATION_ID, 1);
+        rollback[18..20].copy_from_slice(&[1, 1]);
+        assert_eq!(
+            classify(&rollback),
+            Verdict::NotAProject("it is not in WAL journal mode")
+        );
+    }
+
+    #[test]
+    fn damaged_headers_are_unusable() {
+        let good = header(PROJECT_APPLICATION_ID, 1);
+        assert_eq!(unusable_header(&good), None);
+        let mut max_page = good.clone();
+        max_page[16..18].copy_from_slice(&1u16.to_be_bytes());
+        assert_eq!(unusable_header(&max_page), None);
+        let damage = |offset: usize, bytes: &[u8]| {
+            let mut h = good.clone();
+            h[offset..offset + bytes.len()].copy_from_slice(bytes);
+            unusable_header(&h)
+        };
+        let damaged = Some("its database header is damaged");
+        assert_eq!(damage(16, &3000u16.to_be_bytes()), damaged);
+        assert_eq!(damage(16, &256u16.to_be_bytes()), damaged);
+        assert_eq!(damage(18, &[3]), damaged);
+        assert_eq!(damage(19, &[0]), damaged);
+        assert_eq!(damage(20, &[200]), None);
+        assert_eq!(damage(21, &[65]), damaged);
+        // 512-byte pages with 64 reserved bytes leave fewer than 480 usable.
+        let mut small = good.clone();
+        small[16..18].copy_from_slice(&512u16.to_be_bytes());
+        assert_eq!(unusable_header(&small), None);
+        small[20] = 64;
+        assert_eq!(unusable_header(&small), damaged);
     }
 
     #[test]

@@ -1,9 +1,14 @@
-//! Local-storage contract: path resolution, private file creation, the
+//! Local-storage contract: path resolution, user-private file creation, the
 //! OS-released writer lock and detectable network filesystem refusal.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+#[cfg(windows)]
+use std::fs::TryLockError;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::ProjectError;
 use super::inspect::sidecar;
@@ -62,62 +67,188 @@ pub(crate) fn resolve_new(display: &Path) -> Result<PathBuf, ProjectError> {
     Ok(parent.join(name))
 }
 
-/// Creates the empty database file exclusively with user-private permissions.
-/// SQLite gives its `-wal` and `-shm` sidecars the same mode on Unix.
+/// Creates the empty database file exclusively with user-private access.
 pub(crate) fn create_private_file(target: &Path, display: &Path) -> Result<File, ProjectError> {
-    private_options()
-        .write(true)
-        .create_new(true)
-        .open(target)
-        .map_err(|err| match err.kind() {
-            io::ErrorKind::AlreadyExists => ProjectError::AlreadyExists {
-                path: display.to_path_buf(),
-            },
-            _ => ProjectError::io(display, "create", err),
-        })
+    private_file(target, Disposition::CreateNew).map_err(|err| match err.kind() {
+        io::ErrorKind::AlreadyExists => ProjectError::AlreadyExists {
+            path: display.to_path_buf(),
+        },
+        _ => ProjectError::io(display, "create", err),
+    })
 }
 
-fn private_options() -> OpenOptions {
-    #[allow(unused_mut)]
-    let mut options = OpenOptions::new();
+/// Suffixes of the SQLite WAL sidecars a project keeps next to its database.
+pub(crate) const WAL_SIDECARS: [&str; 2] = ["-wal", "-shm"];
+
+/// Creates any missing `-wal` and `-shm` sidecar empty and user-private, so
+/// SQLite opens files that were private from creation instead of creating
+/// them with the folder's inherited access (Windows). Projects keep both
+/// files across closes, so this normally finds them present. Returns the
+/// sidecars this call created.
+pub(crate) fn create_private_sidecars(
+    target: &Path,
+    display: &Path,
+) -> Result<Vec<PathBuf>, ProjectError> {
+    let mut created = Vec::new();
+    for suffix in WAL_SIDECARS {
+        let path = sidecar(target, suffix);
+        match private_file(&path, Disposition::CreateNew) {
+            Ok(_) => created.push(path),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                remove_files(&created);
+                return Err(ProjectError::io(display, "create a sidecar for", err));
+            }
+        }
+    }
+    Ok(created)
+}
+
+/// Best-effort removal of files this call created for a refused project.
+pub(crate) fn remove_files(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Whether only the current user can access `path`: no group or other mode
+/// bits on Unix; on Windows a protected DACL whose allow entries all name the
+/// current user.
+pub fn is_user_private(path: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        use std::os::unix::fs::PermissionsExt;
+        Ok(fs::metadata(path)?.permissions().mode() & 0o077 == 0)
     }
-    options
+    #[cfg(windows)]
+    {
+        win::is_user_private(path)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Disposition {
+    CreateNew,
+    OpenOrCreate,
+}
+
+#[cfg(unix)]
+fn private_file(path: &Path, disposition: Disposition) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).mode(0o600);
+    match disposition {
+        Disposition::CreateNew => options.create_new(true),
+        Disposition::OpenOrCreate => options.create(true).truncate(false),
+    };
+    options.open(path)
+}
+
+#[cfg(windows)]
+fn private_file(path: &Path, disposition: Disposition) -> io::Result<File> {
+    win::create_private(path, disposition)
 }
 
 /// Exclusive, OS-released claim on one project for this handle's lifetime.
 ///
 /// The lock lives on a `<project>.lock` sidecar rather than the database so
-/// it never interferes with SQLite's own byte-range locks. The OS drops it
-/// when the handle closes or the process exits, however it exits. The sidecar
-/// file is left in place: deleting a lock file that another process may be
-/// about to lock would let two writers claim different inodes.
+/// it never interferes with SQLite's own byte-range locks. The sidecar file
+/// is left in place: deleting a lock file that another process may be about
+/// to lock would let two writers claim different inodes.
+///
+/// On Unix the claim is a POSIX record lock (`fcntl(F_SETLK)`), owned by the
+/// process. A `flock` lock belongs to the open file description instead,
+/// which a concurrent `fork` or `posix_spawn` on any thread duplicates into
+/// the child until it calls `exec`. Closing the project could then leave the
+/// claim held, so an immediate reopen saw `Busy`. Record locks are never
+/// inherited, and the kernel drops them when the process exits, however it
+/// exits.
+///
+/// Record locks do not exclude the owning process, and closing *any*
+/// descriptor of the lock file in the process drops them. The process-wide
+/// `HELD` registry therefore provides in-process exclusion and guarantees
+/// that this module never opens a held lock file a second time. Nothing else
+/// in the process may open a `.lock` file. Windows uses `LockFileEx` through
+/// [`File::try_lock`], which is per handle and not inherited.
 #[derive(Debug)]
 pub(crate) struct WriterLock {
-    _file: File,
+    file: Option<File>,
+    lock_path: PathBuf,
+}
+
+/// Lock files claimed by live [`WriterLock`]s in this process.
+static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn held() -> MutexGuard<'static, Vec<PathBuf>> {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl WriterLock {
     pub(crate) fn acquire(target: &Path, display: &Path) -> Result<Self, ProjectError> {
         let lock_path = sidecar(target, LOCK_SUFFIX);
-        let file = private_options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|err| ProjectError::io(display, "create the writer lock for", err))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(TryLockError::WouldBlock) => Err(ProjectError::Busy {
+        // Held across open and lock, so no thread in this process opens a
+        // lock file whose record lock another handle here still owns.
+        let mut held = held();
+        if held.contains(&lock_path) {
+            return Err(ProjectError::Busy {
                 path: display.to_path_buf(),
                 lock_path,
-            }),
-            Err(TryLockError::Error(err)) => Err(ProjectError::io(display, "lock", err)),
+            });
         }
+        let file = private_file(&lock_path, Disposition::OpenOrCreate)
+            .map_err(|err| ProjectError::io(display, "create the writer lock for", err))?;
+        match try_lock(&file) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ProjectError::Busy {
+                    path: display.to_path_buf(),
+                    lock_path,
+                });
+            }
+            Err(err) => return Err(ProjectError::io(display, "lock", err)),
+        }
+        held.push(lock_path.clone());
+        Ok(Self {
+            file: Some(file),
+            lock_path,
+        })
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let mut held = held();
+        // Close, and so unlock, before the path can be claimed again here.
+        drop(self.file.take());
+        held.retain(|path| path != &self.lock_path);
+    }
+}
+
+#[cfg(unix)]
+fn try_lock(file: &File) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `flock` is plain old data, for which all-zero is valid.
+    let mut request: libc::flock = unsafe { std::mem::zeroed() };
+    request.l_type = libc::F_WRLCK as _;
+    request.l_whence = libc::SEEK_SET as _;
+    // `l_start` and `l_len` stay 0: the whole file, however long it grows.
+    // SAFETY: the descriptor is open for the call and `request` outlives it.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &request) } == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(code) if code == libc::EAGAIN || code == libc::EACCES => Ok(false),
+        _ => Err(err),
+    }
+}
+
+#[cfg(windows)]
+fn try_lock(file: &File) -> io::Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(err)) => Err(err),
     }
 }
 
@@ -184,9 +315,42 @@ fn network_filesystem(target: &Path) -> Option<String> {
     is_network_fstype(&fstype).then_some(fstype)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Asks Darwin about the mount holding the project's directory: `statfs`
+/// reports its filesystem type and whether the kernel marks it local.
+#[cfg(target_os = "macos")]
+fn network_filesystem(target: &Path) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = CString::new(target.parent()?.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `statfs` is plain old data, for which all-zero is valid.
+    let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is NUL-terminated and `info` is a valid out pointer.
+    if unsafe { libc::statfs(dir.as_ptr(), &mut info) } != 0 {
+        return None;
+    }
+    // SAFETY: the kernel NUL-terminates `f_fstypename`.
+    let fstype = unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    darwin_mount_is_network(&fstype, info.f_flags).then_some(fstype)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn network_filesystem(_target: &Path) -> Option<String> {
     None
+}
+
+/// Darwin's `MNT_LOCAL` mount flag: the filesystem is on local storage.
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_MNT_LOCAL: u32 = 0x0000_1000;
+
+/// A Darwin mount is remote when the kernel does not mark it local, or when
+/// its type is a network filesystem whatever its flags say.
+#[cfg(any(target_os = "macos", test))]
+fn darwin_mount_is_network(fstype: &str, flags: u32) -> bool {
+    const NETWORK: &[&str] = &["nfs", "smbfs", "afpfs", "webdav", "cifs", "ftp"];
+    flags & DARWIN_MNT_LOCAL == 0 || NETWORK.contains(&fstype)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -257,9 +421,232 @@ fn unescape_mount(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Owner-only files on Windows. A new file otherwise inherits the folder's
+/// ACL, which in a shared folder can grant other local users access. Files
+/// are created with a protected DACL that allows only the current user, so
+/// no inherited entry ever applies, from creation onwards.
+#[cfg(windows)]
+mod win {
+    use std::ffi::{OsStr, c_void};
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::path::Path;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+        GetSecurityDescriptorControl, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID,
+        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_ALWAYS,
+    };
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    use super::Disposition;
+
+    fn wide(text: &OsStr) -> Vec<u16> {
+        text.encode_wide().chain(Some(0)).collect()
+    }
+
+    fn check(ok: i32) -> io::Result<()> {
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The process token's user SID, kept in its `TOKEN_USER` buffer.
+    struct UserSid(Vec<u64>);
+
+    impl UserSid {
+        fn current() -> io::Result<Self> {
+            let mut token: HANDLE = ptr::null_mut();
+            // SAFETY: the pseudo handle needs no closing; `token` is an out pointer.
+            check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
+            let mut len = 0u32;
+            // SAFETY: a size query with no buffer; failure is expected.
+            unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut len) };
+            let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+            // SAFETY: `buf` holds at least `len` bytes, aligned for `TOKEN_USER`.
+            let ok = unsafe {
+                GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len)
+            };
+            // SAFETY: `token` was opened above and is closed once.
+            unsafe { CloseHandle(token) };
+            check(ok)?;
+            Ok(Self(buf))
+        }
+
+        fn sid(&self) -> PSID {
+            // SAFETY: the buffer was filled with a `TOKEN_USER` by the OS.
+            unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+
+        fn to_sddl(&self) -> io::Result<String> {
+            let mut text: *mut u16 = ptr::null_mut();
+            // SAFETY: the SID is valid; the OS allocates `text` with LocalAlloc.
+            check(unsafe { ConvertSidToStringSidW(self.sid(), &mut text) })?;
+            // SAFETY: `text` is NUL-terminated and freed once after copying.
+            let sid = unsafe {
+                let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+                let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+                LocalFree(text.cast());
+                sid
+            };
+            Ok(sid)
+        }
+    }
+
+    /// A self-relative security descriptor allocated by the OS.
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            // SAFETY: allocated with LocalAlloc by the OS and freed once.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    /// Protected DACL (`P`) with full access (`FA`) for the current user only.
+    fn owner_only() -> io::Result<Descriptor> {
+        let sddl = format!("D:P(A;;FA;;;{})", UserSid::current()?.to_sddl()?);
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated; `descriptor` is an out pointer.
+        check(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide(OsStr::new(&sddl)).as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                ptr::null_mut(),
+            )
+        })?;
+        Ok(Descriptor(descriptor))
+    }
+
+    /// Opens `path` read-write with std's sharing mode. A file this call
+    /// creates gets the owner-only descriptor; an existing file keeps its own.
+    pub(super) fn create_private(path: &Path, disposition: Disposition) -> io::Result<File> {
+        let descriptor = owner_only()?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        let disposition = match disposition {
+            Disposition::CreateNew => CREATE_NEW,
+            Disposition::OpenOrCreate => OPEN_ALWAYS,
+        };
+        // SAFETY: the path is NUL-terminated and `attributes` outlives the call.
+        let handle = unsafe {
+            CreateFileW(
+                wide(path.as_os_str()).as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &attributes,
+                disposition,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a fresh, owned file handle.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    pub(super) fn is_user_private(path: &Path) -> io::Result<bool> {
+        let user = UserSid::current()?;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: the path is NUL-terminated; out pointers are valid.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide(path.as_os_str()).as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let descriptor = Descriptor(descriptor);
+        if dacl.is_null() {
+            // A null DACL grants everyone full access.
+            return Ok(false);
+        }
+        let (mut control, mut revision) = (0u16, 0u32);
+        // SAFETY: `descriptor` is valid until dropped at the end of this call.
+        check(unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) })?;
+        if control & SE_DACL_PROTECTED == 0 {
+            return Ok(false);
+        }
+        // SAFETY: `dacl` points into `descriptor`.
+        let count = unsafe { (*dacl).AceCount };
+        for index in 0..u32::from(count) {
+            let mut ace: *mut c_void = ptr::null_mut();
+            // SAFETY: `index` is within the ACE count.
+            check(unsafe { GetAce(dacl, index, &mut ace) })?;
+            // SAFETY: every ACE starts with an ACE_HEADER; allow ACEs carry
+            // their SID at `SidStart`.
+            let foreign = unsafe {
+                u32::from((*ace.cast::<ACE_HEADER>()).AceType) == ACCESS_ALLOWED_ACE_TYPE
+                    && EqualSid(
+                        (&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast(),
+                        user.sid(),
+                    ) == 0
+            };
+            if foreign {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn darwin_mounts_are_classified_by_type_and_local_flag() {
+        let local = DARWIN_MNT_LOCAL | 0x1; // MNT_LOCAL | MNT_RDONLY
+        assert!(!darwin_mount_is_network("apfs", local));
+        assert!(!darwin_mount_is_network("hfs", DARWIN_MNT_LOCAL));
+        assert!(!darwin_mount_is_network("msdos", DARWIN_MNT_LOCAL));
+        // Remote mounts as Darwin reports them: no MNT_LOCAL.
+        for fstype in ["smbfs", "nfs", "afpfs", "webdav", "macfuse", "osxfuse"] {
+            assert!(darwin_mount_is_network(fstype, 0), "{fstype}");
+        }
+        // Network types are refused even if a driver sets MNT_LOCAL.
+        assert!(darwin_mount_is_network("smbfs", DARWIN_MNT_LOCAL));
+        assert!(darwin_mount_is_network("nfs", DARWIN_MNT_LOCAL));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_temporary_directory_is_local() {
+        let target = std::env::temp_dir().join("probe.wbproj");
+        assert_eq!(network_filesystem(&target), None);
+    }
 
     const MOUNTINFO: &str = "\
 22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
