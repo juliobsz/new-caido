@@ -391,15 +391,37 @@ impl BrowseSession {
         self.viewport.clone()
     }
 
-    /// Clears every recorded page failure, so the next
-    /// [`show_rows`](Self::show_rows) reads the failed pages again. Returns
-    /// whether there was any.
-    pub fn retry_failed_pages(&mut self) -> bool {
-        let mut any = self.append_error.take().is_some();
-        for slot in &mut self.pages {
-            any |= slot.error.take().is_some();
+    /// Reads every failed page again, wherever the viewport is: each failed
+    /// refill and the failed append. Clears a failure only when its read is
+    /// returned, so an empty result means nothing was failed. Pass each
+    /// result to [`accept_page`](Self::accept_page); a page read that fails
+    /// again records its failure again.
+    pub fn retry_failed_pages(&mut self) -> Vec<PageRequest> {
+        let mut requests = Vec::new();
+        for page in 0..self.pages.len() {
+            let slot = &mut self.pages[page];
+            if slot.error.is_none() || self.refilling.iter().any(|r| r.page == page) {
+                continue;
+            }
+            slot.error = None;
+            if slot.rows.is_some() {
+                continue;
+            }
+            let request = PageRequest {
+                session: self.session,
+                page,
+                before_seq: slot.before_seq,
+                limit: self.page_size,
+            };
+            self.refilling.push(request);
+            requests.push(request);
         }
-        any
+        if self.append_error.take().is_some()
+            && let Some(request) = self.next_page_request()
+        {
+            requests.push(request);
+        }
+        requests
     }
 
     fn fail_page(&mut self, request: PageRequest, appended: bool, error: String) {

@@ -686,8 +686,23 @@ fn failed_append_stays_visible_and_is_not_reissued_on_repaint() {
     assert_eq!(session.row_count(), 20);
     assert_eq!(session.row_error(19), None, "loaded rows are not failed");
 
-    // An explicit retry reads the page again and the history completes.
-    assert!(session.retry_failed_pages());
+    // An explicit retry reads the page again even with the table scrolled
+    // back to the top, where showing rows would not append.
+    assert_eq!(session.show_rows(0..5), Vec::new());
+    let retried = session.retry_failed_pages();
+    assert_eq!(retried.iter().map(|r| r.page).collect::<Vec<_>>(), [1]);
+    assert_eq!(session.page_error(), None);
+    assert!(session.page_loading());
+    for request in retried {
+        let result = request.run(&reader);
+        session.accept_page(request, result);
+    }
+    assert_eq!(session.row_count(), 40);
+    assert_eq!(
+        session.retry_failed_pages(),
+        Vec::new(),
+        "nothing left failed"
+    );
     loop {
         let requests =
             session.show_rows(session.row_count().saturating_sub(5)..session.row_count());
@@ -758,9 +773,13 @@ fn failed_refill_stays_visible_at_its_rows_and_is_not_reissued_on_repaint() {
     }
 
     // A refill whose rows changed between reads fails the same stable way.
-    assert!(session.retry_failed_pages());
-    let requests = session.show_rows(0..15);
+    let requests = session.retry_failed_pages();
     assert_eq!(requests.iter().map(|r| r.page).collect::<Vec<_>>(), [0]);
+    assert_eq!(
+        session.show_rows(0..15),
+        Vec::new(),
+        "retry already in flight"
+    );
     let mut changed = requests[0].run(&reader).unwrap();
     changed.pop();
     session.accept_page(requests[0], Ok(changed));
@@ -772,13 +791,28 @@ fn failed_refill_stays_visible_at_its_rows_and_is_not_reissued_on_repaint() {
     );
     assert_eq!(session.show_rows(0..15), Vec::new());
 
-    // After a retry the page is read again and shown.
-    assert!(session.retry_failed_pages());
-    let requests = session.show_rows(0..15);
+    // Scrolled away from the failed page, a retry still reads it again; the
+    // residency bound may evict it once read, which is not a failure.
+    for request in session.show_rows(100..115) {
+        let result = request.run(&reader);
+        session.accept_page(request, result);
+    }
+    assert!(session.row_error(0).is_some());
+    let requests = session.retry_failed_pages();
     assert_eq!(requests.iter().map(|r| r.page).collect::<Vec<_>>(), [0]);
+    assert!(session.page_loading());
     let result = requests[0].run(&reader);
     session.accept_page(requests[0], result);
     assert_eq!(session.row_error(0), None);
-    assert_eq!(session.row(0).map(|r| r.seq), Some(200));
+    assert_eq!(session.page_error(), None);
     assert!(session.complete());
+    assert!(session.resident_pages() <= 3);
+    assert_eq!(session.retry_failed_pages(), Vec::new());
+
+    // Scrolling back shows the page.
+    for request in session.show_rows(0..15) {
+        let result = request.run(&reader);
+        session.accept_page(request, result);
+    }
+    assert_eq!(session.row(0).map(|r| r.seq), Some(200));
 }

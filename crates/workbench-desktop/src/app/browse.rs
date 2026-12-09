@@ -20,6 +20,10 @@ use workbench_core::{
     ProjectReader, ReadStats,
 };
 
+/// Height of one history row. The table lays every row out at this height,
+/// so a scroll offset divided by it is the first visible row.
+pub(super) const HISTORY_ROW_HEIGHT: f32 = 22.;
+
 /// A reader shared with background reads. Taken out (and closed) under the
 /// lock before the project closes; a read that finds it gone is dropped.
 pub(super) type SharedReader = Arc<Mutex<Option<ProjectReader>>>;
@@ -59,6 +63,11 @@ pub(super) struct Browse {
     pub(super) detail_stats: ReadStats,
     /// Row to select once its page is read again.
     pending_row: Option<usize>,
+    /// Pages an explicit retry is reading, and the failures among those
+    /// already read; the status line reports the outcome once all are read.
+    retry_pages: Vec<usize>,
+    retry_failures: Vec<String>,
+    retry_total: usize,
     pub(super) selected_at: Option<Instant>,
     pub(super) headers_ms: Option<f64>,
     pub(super) window_ms: Option<f64>,
@@ -117,6 +126,9 @@ impl WorkbenchView {
             history_stats: ReadStats::default(),
             detail_stats: ReadStats::default(),
             pending_row: None,
+            retry_pages: Vec::new(),
+            retry_failures: Vec::new(),
+            retry_total: 0,
             selected_at: None,
             headers_ms: None,
             window_ms: None,
@@ -164,38 +176,83 @@ impl WorkbenchView {
         })
     }
 
-    /// Reads the failed history again: the first page, the next page or the
-    /// evicted pages under the table, or reopens the history readers. Runs
-    /// from F5 and the Retry button. A focused Retry button goes away while
+    /// Reads the failed history again: every failed page, whether or not
+    /// the table shows its rows (the first page, the next page, evicted
+    /// pages), or reopens the history readers. Runs from F5 and the Retry
+    /// button. The status line says what was retried and, once every read
+    /// ends, whether it succeeded. A focused Retry button goes away while
     /// the read runs, so focus moves to the history first.
     pub(super) fn retry_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.retry_focus.is_focused(window) {
             window.focus(&self.history_focus, cx);
         }
-        let retried = match self.browse.as_mut() {
+        let message = match self.browse.as_mut() {
             None if self.browse_error.is_some() && self.core.project_info().is_some() => {
                 self.start_browse(cx);
-                true
-            }
-            None => false,
-            Some(browse) => {
-                let any = browse.session.retry_failed_pages();
-                if any {
-                    let rows = browse.session.viewport();
-                    self.show_history_rows(rows, cx);
+                match (&self.browse_error, self.browse.as_mut()) {
+                    (Some(err), _) => format!("Retry failed. {err}"),
+                    (None, Some(browse)) if browse.session.page_loading() => {
+                        browse.retry_pages = vec![0];
+                        browse.retry_failures.clear();
+                        browse.retry_total = 1;
+                        "Reading the history again…".to_string()
+                    }
+                    (None, _) => "Reopened the history readers.".to_string(),
                 }
-                any
+            }
+            None => "No failed history read to retry.".to_string(),
+            Some(browse) => {
+                let requests = browse.session.retry_failed_pages();
+                if requests.is_empty() {
+                    "No failed history read to retry.".to_string()
+                } else {
+                    if browse.retry_pages.is_empty() {
+                        browse.retry_failures.clear();
+                        browse.retry_total = 0;
+                    }
+                    browse.retry_pages.extend(requests.iter().map(|r| r.page));
+                    browse.retry_total += requests.len();
+                    let count = requests.len();
+                    for request in requests {
+                        self.spawn_page(request, cx);
+                    }
+                    format!(
+                        "Reading {count} failed history page{} again…",
+                        if count == 1 { "" } else { "s" }
+                    )
+                }
             }
         };
-        self.report(
-            if retried {
-                "Reading the failed history again…"
-            } else {
-                "No failed history read to retry."
-            }
-            .to_string(),
-            cx,
-        );
+        self.report(message, cx);
+    }
+
+    /// Records the outcome of a page read an explicit retry issued and
+    /// reports the retry once its last read ends.
+    fn finish_retried_page(&mut self, page: usize, error: Option<String>, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        let Some(position) = browse.retry_pages.iter().position(|&p| p == page) else {
+            return;
+        };
+        browse.retry_pages.swap_remove(position);
+        browse.retry_failures.extend(error);
+        if !browse.retry_pages.is_empty() {
+            return;
+        }
+        let total = browse.retry_total;
+        let message = match browse.retry_failures.first() {
+            None => format!(
+                "Read {total} history page{} again.",
+                if total == 1 { "" } else { "s" }
+            ),
+            Some(err) => format!(
+                "Retry failed: {} of {total} history page read{} failed again: {err}",
+                browse.retry_failures.len(),
+                if total == 1 { "" } else { "s" }
+            ),
+        };
+        self.report(message, cx);
     }
 
     /// Failure banner above the history with a Retry button, while
@@ -273,7 +330,20 @@ impl WorkbenchView {
                     return;
                 }
                 browse.history_stats = stats;
-                browse.session.accept_page(request, result);
+                let appended = request.page >= browse.session.pages_loaded();
+                if browse.session.accept_page(request, result) == browse::Accepted::Applied {
+                    let session = &browse.session;
+                    let error = if appended {
+                        session.append_error()
+                    } else {
+                        session.row_error(request.page * session.page_size())
+                    };
+                    let error = error.map(str::to_string);
+                    this.finish_retried_page(request.page, error, cx);
+                }
+                let Some(browse) = this.browse.as_mut() else {
+                    return;
+                };
                 if let Some(row) = browse.pending_row
                     && browse.session.row(row).is_some()
                 {
@@ -333,7 +403,7 @@ impl WorkbenchView {
         }
         let next = match browse.session.selected_row() {
             Some(row) => (row as isize + delta).clamp(0, count as isize - 1) as usize,
-            None => top_row(&self.list_scroll).min(count - 1),
+            None => history_top_row(&self.list_scroll).min(count - 1),
         };
         self.select_row(next, cx);
     }
@@ -554,7 +624,7 @@ impl WorkbenchView {
                 // height. Away from the top that is not the visible range:
                 // reading for it would re-read an evicted page zero, which the
                 // next page read evicts again, on every frame.
-                let measuring = range == (0..1) && top_row(&this.list_scroll) > 0;
+                let measuring = range == (0..1) && history_top_row(&this.list_scroll) > 0;
                 if !measuring {
                     this.show_history_rows(range.clone(), cx);
                 }
@@ -578,7 +648,7 @@ impl WorkbenchView {
             .test_support()
             .w_full()
             .overflow_hidden()
-            .h(px(22.))
+            .h(px(HISTORY_ROW_HEIGHT))
             .flex()
             .items_center()
             .px_2()
@@ -1052,17 +1122,12 @@ fn body_state_text(loaded: &LoadedDetail, view: BodyView) -> String {
     }
 }
 
-/// Index of the first visible row of a uniform list, from its scroll offset.
-pub(super) fn top_row(handle: &UniformListScrollHandle) -> usize {
-    let state = handle.0.borrow();
-    let Some(size) = state.last_item_size else {
-        return 0;
-    };
-    let item_h = size.item.height.as_f32();
-    if item_h <= 0.0 {
-        return 0;
-    }
-    (-state.base_handle.offset().y.as_f32() / item_h).max(0.0) as usize
+/// Index of the first visible history row, from the table's scroll offset.
+/// The list's recorded item size is its viewport, not a row, so the row
+/// height comes from the layout constant.
+pub(super) fn history_top_row(handle: &UniformListScrollHandle) -> usize {
+    let offset = -handle.0.borrow().base_handle.offset().y.as_f32();
+    (offset / HISTORY_ROW_HEIGHT).max(0.0) as usize
 }
 
 // --- smoke evidence ------------------------------------------------------------

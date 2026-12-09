@@ -435,3 +435,205 @@ async fn f5_without_a_failure_reads_nothing(cx: &mut TestAppContext) {
         );
     });
 }
+
+fn status_line(view: &Entity<WorkbenchView>, cx: &mut TestAppContext) -> String {
+    view.read_with(cx, |this, _| this.snapshot.status_line.clone())
+}
+
+fn wait_idle(handle: AnyWindowHandle, view: &Entity<WorkbenchView>, cx: &mut TestAppContext) {
+    cx.run_until_parked();
+    let view = view.clone();
+    let deadline = std::time::Instant::now() + WAIT;
+    while view.read_with(cx, |this, _| {
+        this.browse
+            .as_ref()
+            .is_some_and(|b| b.session.page_loading())
+    }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "page reads did not end"
+        );
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+/// A failed append is retried after the table scrolled back to the top,
+/// where showing rows does not append: F5 reads the page again while it is
+/// still damaged and reports the failure, and after repair reads it and
+/// reports success.
+#[gpui_kit::test]
+async fn retry_reads_a_failed_append_after_scrolling_away(cx: &mut TestAppContext) {
+    let page = DEFAULT_PAGE_SIZE as u64;
+    let fixture = Fixture::new("append-away", page + 50);
+    let state = fixture.damage(page + 10);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() > 0)
+    })
+    .await;
+    press(handle, cx, "end");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).history_failure().is_some()
+    })
+    .await;
+    press(handle, cx, "home");
+    wait_idle(handle, &view, cx);
+    assert_eq!(repaint_reads(handle, &view, cx), 0, "repaint read a page");
+    view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        assert_eq!(session.selected_row(), Some(0));
+        assert!(session.viewport().end < DEFAULT_PAGE_SIZE / 2);
+    });
+
+    // Still damaged: F5 reads the page again and reports that it failed.
+    let before = summary_queries(&view, cx);
+    press(handle, cx, "f5");
+    wait_idle(handle, &view, cx);
+    assert_eq!(
+        summary_queries(&view, cx),
+        before + 1,
+        "F5 did not read the page"
+    );
+    assert!(
+        status_line(&view, cx).starts_with("Retry failed: 1 of 1 history page read failed again: "),
+        "{}",
+        status_line(&view, cx)
+    );
+    assert_banner(
+        handle,
+        cx,
+        &format!("Could not read history after row {page}: "),
+    );
+    assert_eq!(repaint_reads(handle, &view, cx), 0, "repaint read a page");
+
+    // Repaired: the retry button reads it and the history completes.
+    fixture.repair(page + 10, &state);
+    cx.update_window(handle, |_, window, cx| window.click("history-retry", cx))
+        .unwrap();
+    wait_idle(handle, &view, cx);
+    assert_eq!(status_line(&view, cx), "Read 1 history page again.");
+    view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        assert!(session.complete());
+        assert_eq!(session.row_count() as u64, page + 50);
+    });
+    assert_eq!(failure(&view, cx), None);
+    assert_no_banner(handle, cx);
+}
+
+/// A failed refill of an evicted page is retried while the table shows
+/// other rows: F5 reads it again without scrolling back to it.
+#[gpui_kit::test]
+async fn retry_reads_a_failed_refill_off_screen(cx: &mut TestAppContext) {
+    let pages = workbench_core::browse::DEFAULT_RESIDENT_PAGES + 2;
+    let rows = (pages * DEFAULT_PAGE_SIZE) as u64;
+    let fixture = Fixture::new("refill-away", rows);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() > 0)
+    })
+    .await;
+    for _ in 0..pages + 2 {
+        press(handle, cx, "end");
+        wait_idle(handle, &view, cx);
+    }
+    let state = fixture.damage(0);
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).history_failure().is_some()
+    })
+    .await;
+    // Scroll away from the failed page.
+    press(handle, cx, "end");
+    wait_idle(handle, &view, cx);
+    view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        assert_eq!(session.selected_row(), Some(rows as usize - 1));
+        assert!(session.row_error(0).is_some());
+        assert!(session.viewport().start > DEFAULT_PAGE_SIZE * 2);
+    });
+    assert_eq!(repaint_reads(handle, &view, cx), 0, "repaint read a page");
+
+    let before = summary_queries(&view, cx);
+    press(handle, cx, "f5");
+    wait_idle(handle, &view, cx);
+    assert_eq!(
+        summary_queries(&view, cx),
+        before + 1,
+        "F5 did not read the page"
+    );
+    assert!(
+        status_line(&view, cx).starts_with("Retry failed: 1 of 1 history page read failed again: "),
+        "{}",
+        status_line(&view, cx)
+    );
+    assert_banner(handle, cx, "Could not read some history rows again: ");
+
+    fixture.repair(0, &state);
+    press(handle, cx, "f5");
+    wait_idle(handle, &view, cx);
+    assert_eq!(
+        summary_queries(&view, cx),
+        before + 2,
+        "F5 did not read the page"
+    );
+    assert_eq!(status_line(&view, cx), "Read 1 history page again.");
+    assert_eq!(failure(&view, cx), None);
+    assert_no_banner(handle, cx);
+    view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        assert!(session.complete());
+        assert!(session.resident_pages() <= workbench_core::browse::DEFAULT_RESIDENT_PAGES);
+    });
+    assert_eq!(repaint_reads(handle, &view, cx), 0, "repaint read a page");
+}
+
+/// The first visible row follows the scroll offset in rows: one row down
+/// is row 1, and Down with no selection after scrolling to row 50 selects
+/// row 50.
+#[gpui_kit::test]
+async fn top_row_counts_rows_for_keyboard_selection(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("top-row", 250);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() > 0)
+    })
+    .await;
+    let scroll_to = |row: usize, cx: &mut TestAppContext| {
+        view.update(cx, |this, cx| {
+            this.list_scroll
+                .scroll_to_item_strict(row, ScrollStrategy::Top);
+            cx.notify();
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        wait_idle(handle, &view, cx);
+    };
+    scroll_to(1, cx);
+    view.read_with(cx, |this, _| {
+        assert_eq!(super::browse::history_top_row(&this.list_scroll), 1);
+    });
+    scroll_to(50, cx);
+    view.read_with(cx, |this, _| {
+        assert_eq!(super::browse::history_top_row(&this.list_scroll), 50);
+        assert_eq!(this.browse.as_ref().unwrap().session.selected_row(), None);
+    });
+    press(handle, cx, "down");
+    view.read_with(cx, |this, _| {
+        assert_eq!(
+            this.browse.as_ref().unwrap().session.selected_row(),
+            Some(50)
+        );
+    });
+}
