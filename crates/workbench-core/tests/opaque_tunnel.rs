@@ -342,6 +342,27 @@ fn close_tls_tunnel(tls: &mut TlsClient) {
     );
 }
 
+/// Waits until every recorded exchange has left `Active`. A client socket
+/// already half-closed by the relay reads EOF at once, so it cannot tell the
+/// test when the relay task has recorded the end; Stop sent before that would
+/// interrupt the still-open tunnel instead.
+fn wait_for_settled_exchanges(core: &WorkbenchCore, expected: usize) {
+    let deadline = Instant::now() + IO_TIMEOUT;
+    loop {
+        let rows = core
+            .list_exchanges(ListOrder::Ascending, Some(expected + 1), None)
+            .unwrap();
+        if rows.len() == expected && rows.iter().all(|r| r.state != ExchangeState::Active) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "exchanges did not settle: {rows:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn assert_rebinds(addr: SocketAddr) {
     let start = Instant::now();
     loop {
@@ -493,6 +514,7 @@ fn opaque_tunnel_passes_tls_end_to_end_and_keeps_metadata_only_after_reopen() {
     assert!(origin_request.starts_with(&format!("GET /{REQUEST_MARKER} HTTP/1.1\r\n")));
 
     let (sent, received) = (tls.sock.sent.clone(), tls.sock.received.clone());
+    wait_for_settled_exchanges(&core, 1);
     let stop = core.stop_capture().unwrap().expect("listener was running");
     assert!(stop.is_clean(), "{stop:?}");
     assert_eq!(stop.notice(), None);
@@ -575,6 +597,7 @@ fn failed_tunnels_return_errors_and_leave_diagnosable_metadata() {
     let mut buf = [0u8; 16];
     assert!(matches!(tcp.read(&mut buf), Ok(0) | Err(_)));
     drop(tcp);
+    wait_for_settled_exchanges(&core, 2);
 
     let stop = core.stop_capture().unwrap().unwrap();
     assert!(stop.is_clean(), "{stop:?}");
@@ -671,6 +694,7 @@ fn stop_during_tunnel_closes_it_promptly_and_the_same_port_serves_a_new_tunnel()
     close_tls_tunnel(&mut tls);
     origin_thread.join().unwrap();
     let fresh_wire = (tls.sock.sent.clone(), tls.sock.received.clone());
+    wait_for_settled_exchanges(&core, 2);
     let stop = core.stop_capture().unwrap().unwrap();
     assert!(stop.is_clean(), "{stop:?}");
     assert_rebinds(listener);
