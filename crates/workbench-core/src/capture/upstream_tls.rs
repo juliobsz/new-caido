@@ -23,8 +23,14 @@
 use std::fmt;
 use std::sync::Arc;
 
+use rustls::pki_types::pem::{PemObject, SectionKind};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{CertificateError, ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+
+use crate::trust::ca::sha256_hex;
 
 /// Trust decision for one upstream TLS handshake. Stored as its stable
 /// [`as_str`](Self::as_str) value in terminal reasons and diagnostics.
@@ -168,8 +174,50 @@ impl UpstreamRoots {
     /// input without certificates, private key blocks, or certificates
     /// rustls cannot use as trust anchors. Never echoes input bytes.
     pub fn from_pem(pem: &[u8]) -> Result<Self, UpstreamRootsError> {
-        let _ = pem;
-        todo!("upstream TLS adapter: implemented by the adapter writer")
+        // The PEM section iterator silently skips labels it does not know
+        // (for example `ENCRYPTED PRIVATE KEY`), so any private key label is
+        // refused before parsing.
+        if contains_private_key_label(pem) {
+            return Err(roots_error(PRIVATE_KEY_REFUSED));
+        }
+        let mut store = RootCertStore::empty();
+        let mut fingerprints = Vec::new();
+        for (index, section) in PemSection::pem_slice_iter(pem).enumerate() {
+            let block = index + 1;
+            let PemSection(kind, der) = section.map_err(|_| {
+                roots_error(&format!("upstream roots PEM block {block} is malformed"))
+            })?;
+            match kind {
+                SectionKind::Certificate => {}
+                SectionKind::PrivateKey
+                | SectionKind::RsaPrivateKey
+                | SectionKind::EcPrivateKey => {
+                    return Err(roots_error(PRIVATE_KEY_REFUSED));
+                }
+                _ => {
+                    return Err(roots_error(&format!(
+                        "upstream roots PEM block {block} is not a CERTIFICATE"
+                    )));
+                }
+            }
+            store
+                .add(CertificateDer::from(der.as_slice()))
+                .map_err(|_| {
+                    roots_error(&format!(
+                        "upstream roots certificate {block} cannot be used as a trust anchor"
+                    ))
+                })?;
+            fingerprints.push(sha256_hex(&der));
+        }
+        if fingerprints.is_empty() {
+            return Err(roots_error(
+                "upstream roots contain no PEM CERTIFICATE block",
+            ));
+        }
+        Ok(Self {
+            roots: Arc::new(store),
+            fingerprints,
+        })
     }
 
     /// Number of configured roots (at least one).
@@ -216,8 +264,18 @@ impl fmt::Debug for UpstreamTlsConnector {
 
 impl UpstreamTlsConnector {
     pub fn new(roots: &UpstreamRoots) -> Self {
-        let _ = roots.store();
-        todo!("upstream TLS adapter: implemented by the adapter writer")
+        // Only the configured anchors: no platform or bundled roots, and
+        // rustls' default WebPKI verifier performs the chain, name and time
+        // checks.
+        let mut config = ClientConfig::builder_with_provider(ring_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .expect("the ring provider supports TLS 1.2 and TLS 1.3")
+            .with_root_certificates(roots.store())
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Self {
+            config: Arc::new(config),
+        }
     }
 
     /// Handshakes over `tcp`, verifying the origin against the configured
@@ -228,8 +286,140 @@ impl UpstreamTlsConnector {
         tcp: TcpStream,
         server_name: &str,
     ) -> Result<TlsStream<TcpStream>, UpstreamTlsError> {
-        let _ = (tcp, server_name, &self.config);
-        todo!("upstream TLS adapter: implemented by the adapter writer")
+        let name = ServerName::try_from(server_name)
+            .map_err(|_| handshake_failed("invalid server name"))?
+            .to_owned();
+        let connector = TlsConnector::from(Arc::clone(&self.config));
+        match tokio::time::timeout(UPSTREAM_TLS_HANDSHAKE_TIMEOUT, connector.connect(name, tcp))
+            .await
+        {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(err)) => Err(classify_io_error(&err)),
+            Err(_elapsed) => Err(handshake_failed("timeout")),
+        }
+    }
+}
+
+const PRIVATE_KEY_REFUSED: &str =
+    "upstream roots must not contain a private key; supply only CERTIFICATE blocks";
+
+/// The ring crypto provider. rustls 0.23.48 deprecates
+/// `ring::default_provider` only because it lacks post-quantum key exchange;
+/// its classical suites are what local origins negotiate.
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Any recognised PEM section, so non-certificate blocks are refused rather
+/// than skipped.
+struct PemSection(SectionKind, Vec<u8>);
+
+impl PemObject for PemSection {
+    fn from_pem(kind: SectionKind, der: Vec<u8>) -> Option<Self> {
+        Some(Self(kind, der))
+    }
+}
+
+/// True when any `-----BEGIN <label>-----` line names a private key.
+fn contains_private_key_label(pem: &[u8]) -> bool {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    let mut rest = pem;
+    while let Some(start) = find(rest, BEGIN) {
+        rest = &rest[start + BEGIN.len()..];
+        let label_end = find(rest, b"-----").unwrap_or(rest.len());
+        let label = &rest[..label_end];
+        if !label.contains(&b'\n') && find(label, b"PRIVATE KEY").is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn roots_error(reason: &str) -> UpstreamRootsError {
+    UpstreamRootsError {
+        reason: reason.to_owned(),
+    }
+}
+
+fn handshake_failed(detail: &str) -> UpstreamTlsError {
+    UpstreamTlsError {
+        category: UpstreamTrustCategory::HandshakeFailed,
+        detail: detail.to_owned(),
+    }
+}
+
+/// Classifies a tokio-rustls handshake error. rustls errors arrive wrapped
+/// in an `io::Error`; anything else is an I/O failure.
+fn classify_io_error(err: &std::io::Error) -> UpstreamTlsError {
+    match err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        Some(tls) => classify_rustls_error(tls),
+        None => handshake_failed(&format!("io: {:?}", err.kind())),
+    }
+}
+
+/// Maps a rustls error to a trust category and a fixed, secret-free label.
+/// The contextual variants carry presented names and validity times; only
+/// the variant name is kept.
+fn classify_rustls_error(err: &rustls::Error) -> UpstreamTlsError {
+    use UpstreamTrustCategory as C;
+    let (category, label): (C, &str) = match err {
+        rustls::Error::InvalidCertificate(cert) => match cert {
+            CertificateError::UnknownIssuer => (C::UnknownIssuer, "UnknownIssuer"),
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
+                (C::HostnameMismatch, "NotValidForName")
+            }
+            CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
+                (C::Expired, "Expired")
+            }
+            CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
+                (C::NotYetValid, "NotValidYet")
+            }
+            CertificateError::BadEncoding => (C::InvalidCertificate, "BadEncoding"),
+            CertificateError::BadSignature => (C::InvalidCertificate, "BadSignature"),
+            CertificateError::Revoked => (C::InvalidCertificate, "Revoked"),
+            CertificateError::InvalidPurpose | CertificateError::InvalidPurposeContext { .. } => {
+                (C::InvalidCertificate, "InvalidPurpose")
+            }
+            CertificateError::UnhandledCriticalExtension => {
+                (C::InvalidCertificate, "UnhandledCriticalExtension")
+            }
+            // The unit variant is deprecated in favour of the context variants but
+            // still part of the enum; classify it the same way.
+            #[allow(deprecated)]
+            CertificateError::UnsupportedSignatureAlgorithm
+            | CertificateError::UnsupportedSignatureAlgorithmContext { .. }
+            | CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => {
+                (C::InvalidCertificate, "UnsupportedSignatureAlgorithm")
+            }
+            _ => (C::InvalidCertificate, "InvalidCertificate"),
+        },
+        rustls::Error::AlertReceived(alert) => {
+            return handshake_failed(&format!("rustls: AlertReceived({alert:?})"));
+        }
+        rustls::Error::NoApplicationProtocol => (C::HandshakeFailed, "NoApplicationProtocol"),
+        rustls::Error::PeerIncompatible(_) => (C::HandshakeFailed, "PeerIncompatible"),
+        rustls::Error::PeerMisbehaved(_) => (C::HandshakeFailed, "PeerMisbehaved"),
+        rustls::Error::InappropriateMessage { .. } => (C::HandshakeFailed, "InappropriateMessage"),
+        rustls::Error::InappropriateHandshakeMessage { .. } => {
+            (C::HandshakeFailed, "InappropriateHandshakeMessage")
+        }
+        rustls::Error::InvalidMessage(_) => (C::HandshakeFailed, "InvalidMessage"),
+        rustls::Error::DecryptError => (C::HandshakeFailed, "DecryptError"),
+        _ => (C::HandshakeFailed, "TlsError"),
+    };
+    UpstreamTlsError {
+        category,
+        detail: format!("rustls: {label}"),
     }
 }
 
