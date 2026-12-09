@@ -495,6 +495,7 @@ impl WorkbenchView {
                 | CoreNotification::ProjectClosed { .. }
                 | CoreNotification::ExchangeRecorded { .. }
                 | CoreNotification::ExchangeUpdated { .. }
+                | CoreNotification::AnnotationUpdated { .. }
                 | CoreNotification::ListenerStarted { .. }
                 | CoreNotification::ListenerStopped { .. }
                 | CoreNotification::ListenerFailed { .. }
