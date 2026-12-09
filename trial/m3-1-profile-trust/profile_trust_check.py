@@ -107,9 +107,48 @@ def find_openssl(explicit: str | None) -> str:
 # ---------------------------------------------------------------- certificates
 
 
+def _sanitize_subprocess_error(text: str, limit: int = 600) -> str:
+    """Return a single-line bounded diagnostic snippet with any PEM blocks stripped."""
+    cleaned: list[str] = []
+    in_pem = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("-----BEGIN "):
+            in_pem = True
+            cleaned.append("[redacted PEM block]")
+            continue
+        if in_pem:
+            if s.startswith("-----END "):
+                in_pem = False
+            continue
+        if s:
+            cleaned.append(s)
+    msg = " | ".join(cleaned)
+    if len(msg) > limit:
+        msg = msg[: limit - 3] + "..."
+    return msg
+
+
+def openssl_version(openssl: str) -> str:
+    try:
+        r = subprocess.run([openssl, "version"], capture_output=True, text=True, errors="replace", timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip().splitlines()[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
 def make_pki(openssl: str, d: Path, nonce: str) -> dict:
     def run(*args: str) -> None:
-        subprocess.run([openssl, *args], check=True, capture_output=True)
+        r = subprocess.run([openssl, *args], capture_output=True, text=True, errors="replace")
+        if r.returncode != 0:
+            detail = _sanitize_subprocess_error(r.stderr or r.stdout)
+            subcmd = args[0] if args else ""
+            raise RuntimeError(
+                f"openssl {subcmd} failed with exit {r.returncode}"
+                + (f": {detail}" if detail else "")
+            )
 
     ca_cn = f"new-caido M3.1 synthetic test CA {nonce}"
     (d / "ca.ext").write_text(
@@ -127,11 +166,12 @@ def make_pki(openssl: str, d: Path, nonce: str) -> dict:
     )
     common = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
     run("req", "-new", *common, "-keyout", str(d / "ca.key"), "-out", str(d / "ca.csr"), "-subj", f"/CN={ca_cn}")
-    run("x509", "-req", "-in", str(d / "ca.csr"), "-key", str(d / "ca.key"), "-days", "2",
+    # Use -signkey (not OpenSSL 3+-only -key) so OpenSSL 1.1.1 (macOS CI), 3.x, 4.x, and LibreSSL all work.
+    run("x509", "-req", "-in", str(d / "ca.csr"), "-signkey", str(d / "ca.key"), "-sha256", "-days", "2",
         "-set_serial", "0x" + secrets.token_hex(12), "-extfile", str(d / "ca.ext"), "-out", str(d / "ca.pem"))
     run("req", "-new", *common, "-keyout", str(d / "leaf.key"), "-out", str(d / "leaf.csr"), "-subj", "/CN=127.0.0.1")
     run("x509", "-req", "-in", str(d / "leaf.csr"), "-CA", str(d / "ca.pem"), "-CAkey", str(d / "ca.key"),
-        "-days", "2", "-set_serial", "0x" + secrets.token_hex(12), "-extfile", str(d / "leaf.ext"),
+        "-sha256", "-days", "2", "-set_serial", "0x" + secrets.token_hex(12), "-extfile", str(d / "leaf.ext"),
         "-out", str(d / "leaf.pem"))
     ca_der = pem_to_der((d / "ca.pem").read_text())
     leaf_der = pem_to_der((d / "leaf.pem").read_text())
@@ -662,6 +702,9 @@ def main() -> int:
     stage = "init"
     try:
         stage = "pki-and-fixture"
+        ossl_ver = openssl_version(openssl)
+        record["openssl_version"] = ossl_ver
+        log(f"openssl {ossl_ver}")
         (work / "pki").mkdir()
         pki = make_pki(openssl, work / "pki", nonce)
         record["pki"] = {k: pki[k] for k in ("ca_cn", "ca_fp", "leaf_fp")}
