@@ -91,6 +91,23 @@ Performance: `evidence/ab-16f364c-vs-2011450/` holds two interleaved full runs p
 
 Harness fix: P6 originally decided whether backup #1 had finished from the child's `DONE` line. A kill can land after the product's atomic publish but before that line is printed (seen once at +90 ms), so the check now treats the destination on disk as authoritative.
 
+### Candidate `71b32e3` (two forward scans)
+
+Built in a separate detached checkout (`m42-pr14-71b32e3`) with worktree-local target and build directories. Evidence: `evidence/windows-product-pr14-71b32e3.{json,log}`. All 50 checks pass, and the oracle accepts all 8 artifacts.
+
+- **P1:** each `backup_to` takes 95–202 ms for 9.4–17.4 MB, with 20–57 writer commits during the copy and a longest writer gap of ≤ 15 ms.
+- **P2:** a restore takes 63 ms.
+- **P5:** the racer was refused once the backup published first (+80 ms), which is also correct.
+
+Same-file range check (`range_check_timing.py` on the retained 2011450 backups, Python SQLite 3.53.4, best of 3):
+
+| File | Chunks | `16f364c` window | `2011450` correlated | `71b32e3` two scans |
+|---|---|---|---|---|
+| 9.5 MB | 2,000 | 11.9 ms | 103.6 ms | 3.6 ms |
+| 14.5 MB | 3,273 | 11.6 ms | 173.9 ms | 3.2 ms |
+
+The two-scan check is a Python port of the Rust loop. Stale stage leftovers still appear in 10 of 10 kills, so finding 1 is unchanged.
+
 **Product findings on #14:**
 1. A crash or kill leaves `.wb-snapshot-<pid>-<n>.tmp/` next to the destination, holding a partial or complete plaintext copy of the captures, and nothing removes it later. The directory is owner-only and never published, but it is never cleaned up either, and on Windows the dot prefix does not hide it. Suggested fix: sweep stage directories whose PID is not alive (or that are older than N) on the next `backup_to` or `restore_backup` into that folder, and document the name.
 2. A restore keeps the source project ID and `credential_ref`, as on main. Decide whether that is intended, and keep the user-facing rebind guidance.
