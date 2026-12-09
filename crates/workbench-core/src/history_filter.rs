@@ -42,7 +42,7 @@ impl HistoryFilter {
                 return Err(error(at, "Expected '='"));
             }
             let (at, value) = input.required("Expected a filter value")?;
-            if value == "=" || value.eq_ignore_ascii_case("and") {
+            if value == "=" {
                 return Err(error(at, "Expected a filter value"));
             }
             filter.impossible |= match name.as_str() {
