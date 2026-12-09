@@ -1557,3 +1557,168 @@ fn hollow_v2_database_missing_exchange_tables_is_refused_before_write() {
     );
     assert_eq!(after, before);
 }
+
+// --- M1.2–M2.2 schema v2 upgrade fixtures & schema v3 validation ------------
+
+/// Builds a genuine schema v2 project (from M1.2–M2.2, before `project_ca`)
+/// with one stored exchange so v2 → v3 migration preserves existing evidence.
+fn create_v2_fixture_with_exchange(path: &Path) -> String {
+    let mut project = Project::create(path).unwrap();
+    let started = project
+        .begin_exchange(&workbench_core::NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "GET".into(),
+            authority: "127.0.0.1:8080".into(),
+            path: "/v2-preserved".into(),
+            protocol_version: "HTTP/1.1".into(),
+            started_at_ms: 1_700_000_000_000,
+            fidelity: workbench_core::HeaderFidelity::ParsedFields,
+            headers: vec![workbench_core::HeaderField {
+                name: "X-Fixture".into(),
+                value: "v2-record".into(),
+            }],
+            body: None,
+        })
+        .unwrap();
+    project
+        .finish_message(
+            started.request_revision_id,
+            &workbench_core::FinishMessage {
+                outcome: workbench_core::TerminalOutcome::Complete,
+                error_category: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    project
+        .finish_exchange(
+            started.exchange_id,
+            &workbench_core::FinishExchange {
+                ended_at_ms: Some(1_700_000_000_010),
+                duration_ms: Some(10),
+                outcome: workbench_core::TerminalOutcome::Complete,
+                error_category: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+    let id = project.info().id.as_str().to_string();
+    project.close().unwrap();
+
+    // Downgrade the freshly created database back to genuine schema v2 by
+    // dropping `project_ca` and setting `user_version = 2`.
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE project_ca;
+         PRAGMA user_version = 2;
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn schema_v2_fixture_upgrades_to_v3_with_recoverable_snapshot_and_preserves_exchanges() {
+    let dir = TempDir::new("v2-upgrade");
+    let path = dir.join("legacy-v2.wbproj");
+    let v2_id = create_v2_fixture_with_exchange(&path);
+    assert_eq!(header_u32(&path, 60), 2, "fixture starts at schema v2");
+
+    let store = std::sync::Arc::new(workbench_core::MemoryCredentialStore::new());
+    let mut core = WorkbenchCore::with_credential_store(store);
+    let opened = core.open_project(&path).unwrap();
+    assert_eq!(opened.id.as_str(), v2_id);
+    assert_eq!(opened.format_version, PROJECT_FORMAT_VERSION);
+    assert_eq!(core.exchange_count().unwrap(), 1);
+    assert_eq!(
+        core.trust_status(),
+        &workbench_core::TrustStatus::NotConfigured
+    );
+
+    let backup = core
+        .pre_upgrade_backup()
+        .expect("v2 → v3 upgrade must create a recoverable snapshot")
+        .to_path_buf();
+    assert!(backup.exists());
+    assert!(backup.to_string_lossy().ends_with(".v2.backup"));
+    assert!(is_user_private(&backup).unwrap());
+    assert_eq!(
+        header_u32(&backup, 60),
+        2,
+        "recoverable snapshot remains a valid schema v2 database"
+    );
+
+    // Creating a local CA on the upgraded v3 project works immediately while
+    // keeping stored exchanges intact.
+    let ca = core.create_project_ca().unwrap();
+    assert_eq!(ca.generation, 1);
+    assert_eq!(core.exchange_count().unwrap(), 1);
+    core.close_project().unwrap();
+
+    // Restoring the v2 backup to a new destination yields a valid upgradeable project.
+    let restore_dir = TempDir::new("v2-restore");
+    let restored_path = restore_dir.join("restored.wbproj");
+    fs::copy(&backup, &restored_path).unwrap();
+    let restored = Project::open(&restored_path).unwrap();
+    assert_eq!(restored.info().id.as_str(), v2_id);
+    assert_eq!(restored.info().format_version, PROJECT_FORMAT_VERSION);
+    assert_eq!(restored.exchange_count().unwrap(), 1);
+    assert_eq!(restored.read_ca_identity().unwrap(), None);
+}
+
+#[test]
+fn failed_v2_migration_rolls_back_and_preserves_recoverable_snapshot() {
+    let dir = TempDir::new("v2-migration-fail");
+    let path = dir.join("conflict-v2.wbproj");
+    let _v2_id = create_v2_fixture_with_exchange(&path);
+
+    // Inject a conflicting `project_ca` table so the v2 → v3 DDL fails atomically.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE project_ca (legacy_marker TEXT NOT NULL);
+             INSERT INTO project_ca VALUES ('keep-me');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+
+    let err = Project::open(&path).unwrap_err();
+    let backup = match err {
+        ProjectError::MigrationFailed {
+            from,
+            to,
+            backup_path: Some(backup),
+            ..
+        } => {
+            assert_eq!(from, 2);
+            assert_eq!(to, PROJECT_FORMAT_VERSION);
+            backup
+        }
+        other => panic!("expected MigrationFailed from v2, got {other:?}"),
+    };
+    assert!(backup.exists());
+    assert!(is_user_private(&backup).unwrap());
+    assert_eq!(sqlite_user_version(&path, None).unwrap(), 2);
+}
+
+#[test]
+fn hollow_v3_database_missing_project_ca_is_refused_before_write() {
+    let dir = TempDir::new("hollow-v3");
+    let path = dir.join("hollow-v3.wbproj");
+    let _id = create_v2_fixture_with_exchange(&path);
+    // Bump user_version to 3 without creating `project_ca`.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA user_version = {PROJECT_FORMAT_VERSION};
+             PRAGMA wal_checkpoint(TRUNCATE);"
+        ))
+        .unwrap();
+    }
+    let before = snapshot(&dir.0);
+    assert_not_a_project(Project::open(&path));
+    let after = snapshot(&dir.0);
+    assert_eq!(after, before);
+}

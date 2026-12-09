@@ -6,6 +6,7 @@ mod browse;
 mod capture;
 #[cfg(test)]
 mod tests;
+pub(crate) mod trust;
 
 use crate::StartupProject;
 use browse::{BodyView, Browse};
@@ -14,11 +15,12 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use workbench_core::project::PROJECT_FILE_EXTENSION;
 use workbench_core::{
-    CoreNotification, DEFAULT_LISTEN_ADDR, ExchangeId, ProjectAction, ProjectState, WorkbenchCore,
-    WorkbenchSnapshot,
+    CoreNotification, CredentialStore, DEFAULT_LISTEN_ADDR, ExchangeId, ProjectAction,
+    ProjectState, WorkbenchCore, WorkbenchSnapshot,
 };
 
 actions!(
@@ -51,6 +53,7 @@ actions!(
         PrevWindow,
         CopyBytes,
         RetryHistory,
+        ToggleTrustPanel,
     ]
 );
 
@@ -100,6 +103,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f5", RetryHistory, None),
         KeyBinding::new("enter", RetryHistory, Some("RetryButton")),
         KeyBinding::new("space", RetryHistory, Some("RetryButton")),
+        KeyBinding::new("ctrl-shift-t", ToggleTrustPanel, None),
     ]);
 }
 
@@ -135,9 +139,14 @@ pub struct WorkbenchView {
     body_anchor: Option<usize>,
     smoke_launch: bool,
     smoke_capture: CaptureSmoke,
+    smoke_trust: trust::TrustSmoke,
     /// History row the smoke launch selects after paging the history.
     smoke_row: usize,
     smoke_completed: Rc<Cell<bool>>,
+    /// Whether the project CA trust panel is expanded.
+    trust_panel_open: bool,
+    /// Whether explicit two-step CA regeneration confirmation is active.
+    trust_confirm_regen: bool,
     /// The running project job is the startup `--create`/`--open`.
     startup_pending: bool,
     /// Startup `--create`/`--open` failed; a smoke launch then exits 1.
@@ -163,12 +172,58 @@ impl WorkbenchView {
     pub fn new(
         smoke_launch: bool,
         smoke_capture: CaptureSmoke,
+        smoke_trust: trust::TrustSmoke,
         smoke_row: usize,
         startup: Option<StartupProject>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let core = WorkbenchCore::new();
+        Self::new_with_core(
+            WorkbenchCore::new(),
+            smoke_launch,
+            smoke_capture,
+            smoke_trust,
+            smoke_row,
+            startup,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_store(
+        store: Arc<dyn CredentialStore>,
+        smoke_launch: bool,
+        smoke_capture: CaptureSmoke,
+        smoke_trust: trust::TrustSmoke,
+        smoke_row: usize,
+        startup: Option<StartupProject>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_core(
+            WorkbenchCore::with_credential_store(store),
+            smoke_launch,
+            smoke_capture,
+            smoke_trust,
+            smoke_row,
+            startup,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_core(
+        core: WorkbenchCore,
+        smoke_launch: bool,
+        smoke_capture: CaptureSmoke,
+        smoke_trust: trust::TrustSmoke,
+        smoke_row: usize,
+        startup: Option<StartupProject>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let snapshot = core.snapshot();
         // Keep `retry_focus` immediately before `history_focus` in Tab order.
         let listener_addr_focus = cx.focus_handle().tab_index(0).tab_stop(true);
@@ -202,8 +257,11 @@ impl WorkbenchView {
             body_anchor: None,
             smoke_launch,
             smoke_capture,
+            smoke_trust,
             smoke_row,
             smoke_completed: Rc::new(Cell::new(false)),
+            trust_panel_open: false,
+            trust_confirm_regen: false,
             startup_pending: false,
             startup_failed: false,
             quit_requested: false,
@@ -313,6 +371,7 @@ impl WorkbenchView {
     fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.core.project_busy()
             && !self.core.listener_busy()
+            && !self.core.trust_busy()
             && self.core.project_info().is_none()
         {
             return true;
@@ -324,14 +383,14 @@ impl WorkbenchView {
         false
     }
 
-    /// Advances a deferred quit after each finished project or listener action.
+    /// Advances a deferred quit after each finished project, trust or listener action.
     pub(super) fn continue_quit(&mut self, cx: &mut Context<Self>) {
         if !self.quit_requested {
             return;
         }
-        if self.core.project_busy() || self.core.listener_busy() {
+        if self.core.project_busy() || self.core.listener_busy() || self.core.trust_busy() {
             self.report(
-                "Closing the window after the running project/listener action finishes…"
+                "Closing the window after the running project/trust/listener action finishes…"
                     .to_string(),
                 cx,
             );
@@ -360,6 +419,8 @@ impl WorkbenchView {
         self.capture_wake_task = None;
         self.live_refresh_needed = false;
         self.pending_updated_ids.clear();
+        self.trust_panel_open = false;
+        self.trust_confirm_regen = false;
         let readers = self.browse.take().map(|b| b.readers()).unwrap_or_default();
         self.browse_error = None;
         let work = cx.background_executor().spawn(async move {
@@ -436,7 +497,8 @@ impl WorkbenchView {
                 | CoreNotification::ExchangeUpdated { .. }
                 | CoreNotification::ListenerStarted { .. }
                 | CoreNotification::ListenerStopped { .. }
-                | CoreNotification::ListenerFailed { .. } => {}
+                | CoreNotification::ListenerFailed { .. }
+                | CoreNotification::TrustUpdated { .. } => {}
             }
         }
         if batch.dropped > 0 {
@@ -469,11 +531,14 @@ impl Render for WorkbenchView {
             ""
         };
         let status_text = format!(
-            "{}{retry_hint} · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle · Up/Down select",
+            "{}{retry_hint} · Ctrl+Shift+T trust · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle · Up/Down select",
             self.snapshot.status_line
         );
         let listener_controls = self.render_listener_controls(window, cx);
         let listener_error = self.render_listener_error();
+        let trust_button = self.render_trust_toolbar_button(cx);
+        let trust_alert = self.render_trust_alert(cx);
+        let trust_panel = self.render_trust_panel(cx);
         let history_failure = self.render_history_failure(window, cx);
         let project_open = matches!(self.snapshot.project, ProjectState::Open(_));
         let project_label = self.snapshot.project.label();
@@ -510,6 +575,9 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &NextWindow, _w, cx| this.step_window(1, cx)))
             .on_action(cx.listener(|this, _: &PrevWindow, _w, cx| this.step_window(-1, cx)))
             .on_action(cx.listener(|this, _: &RetryHistory, w, cx| this.retry_history(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleTrustPanel, _w, cx| this.toggle_trust_panel(cx)),
+            )
             .size_full()
             .flex()
             .flex_col()
@@ -552,6 +620,7 @@ impl Render for WorkbenchView {
                             .on_click(cx.listener(|this, _, _w, cx| this.close_project(cx))),
                         )
                     })
+                    .children(trust_button)
                     .child(listener_controls)
                     .child(div().text_color(rgb(0x9399b2)).child(match &self.browse {
                         Some(b) if !b.session.exhausted() => format!(
@@ -563,6 +632,8 @@ impl Render for WorkbenchView {
                     })),
             )
             .children(listener_error)
+            .children(trust_alert)
+            .children(trust_panel)
             .child(
                 div()
                     .flex()
@@ -811,22 +882,30 @@ impl Render for WorkbenchView {
                                 }
                                 let smoke_mode = view
                                     .read_with(cx, |this, _| {
-                                        this.core
-                                            .project_info()
-                                            .map(|_| (this.smoke_capture, this.smoke_row))
+                                        this.core.project_info().map(|_| {
+                                            (
+                                                this.smoke_capture,
+                                                this.smoke_trust.clone(),
+                                                this.smoke_row,
+                                            )
+                                        })
                                     })
                                     .ok()
                                     .flatten();
-                                if let Some((do_capture, row)) = smoke_mode {
-                                    let (lines, ok) = match do_capture {
-                                        CaptureSmoke::Exchange => {
-                                            capture::smoke_capture(view.clone(), cx).await
-                                        }
-                                        CaptureSmoke::Interrupt => {
-                                            capture::smoke_interrupt(view.clone(), cx).await
-                                        }
-                                        CaptureSmoke::Off => {
-                                            browse::smoke_browse(view.clone(), row, cx).await
+                                if let Some((do_capture, do_trust, row)) = smoke_mode {
+                                    let (lines, ok) = if do_trust != trust::TrustSmoke::Off {
+                                        trust::smoke_trust(view.clone(), do_trust, cx).await
+                                    } else {
+                                        match do_capture {
+                                            CaptureSmoke::Exchange => {
+                                                capture::smoke_capture(view.clone(), cx).await
+                                            }
+                                            CaptureSmoke::Interrupt => {
+                                                capture::smoke_interrupt(view.clone(), cx).await
+                                            }
+                                            CaptureSmoke::Off => {
+                                                browse::smoke_browse(view.clone(), row, cx).await
+                                            }
                                         }
                                     };
                                     for line in lines {
