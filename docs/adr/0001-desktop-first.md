@@ -1,6 +1,19 @@
 # 0001. Ship a native desktop application first
 
-**Status** — Desktop-first direction agreed. GPUI adoption is subject to the M0 desktop trial.
+**Status** — Accepted. After the M0 desktop trial, pinned GPUI and GPUI Kit are adopted for the M0.2 build baseline.
+
+**M0 decision.** Pin GPUI Kit `=0.12.0`, which pins GPUI as `gpui-pre =0.3.15`, and keep the lockfile. The [trial report](../../trial/m0-desktop/REPORT.md) records the evidence:
+- **Physical Windows machine:** every proposed budget passed.
+- **Hosted macOS VM:** the budgets passed.
+- **Software-rendered Linux and Windows VMs:** these missed the scroll budget. Those timings apply only to the environments measured.
+
+Keyboard and screen-reader results:
+- On Linux, Orca voiced the history-to-detail keyboard path.
+- On Windows, screen-reader focus was intermittent. NVDA voiced the path in one of three hosted runs.
+- On the hosted macOS runner, VoiceOver did not follow focus inside the window.
+- macOS HiDPI could not be tested because the runner offered no scaled display mode.
+
+The suspected causes in the report remain hypotheses. This decision does not extend any release support claim. Revisit the renderer if the keyboard and screen-reader path cannot meet the release contract on a target desktop.
 
 The everyday interaction is selecting traffic in a live history and inspecting bytes, often with two views open. A browser client at launch would give the team a second interaction environment to qualify before this workflow is proven.
 

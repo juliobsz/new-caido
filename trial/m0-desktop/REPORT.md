@@ -16,12 +16,12 @@ The evidence falls into three kinds, kept separate below:
   - Real screen readers voiced the history-to-detail keyboard path through Orca on Linux and, in one of three runs, NVDA on Windows.
   - The real window scaled to 1.5x and 2x on Linux, and to 1.25x, 1.5x and 1.75x on Windows.
 - **Gaps.**
-  - On macOS, VoiceOver ran but GPUI never exposed in-window focus.
-  - Windows focus events reached screen readers only intermittently.
-  - The macOS runner offers no HiDPI display mode.
+  - On the hosted macOS runner, VoiceOver ran but did not follow focus inside the window.
+  - Windows screen-reader focus is intermittent.
+  - macOS HiDPI was unavailable on the hosted runner.
   - Wayland was not exercised.
 
-Main owns the renderer disposition for M0.2.
+**Decision (main):** adopt pinned GPUI and GPUI Kit for the M0.2 build baseline, recorded in [ADR 0001](../../docs/adr/0001-desktop-first.md). The decision does not extend any release support claim. Revisit the renderer if the keyboard and screen-reader path cannot meet the release contract on a target desktop.
 
 ## Machines
 
@@ -81,8 +81,8 @@ Three kinds of evidence are kept distinct. **Reader output** is text a running s
 ## Findings
 
 1. **AccessKit's Windows adapter does not expose selection on table rows.** The adapter source says `TODO: tables (#29)`, so a `Role::Row` with `aria_selected` was never reported as selected. The trial models history and hex rows as a listbox of options with `aria_active_descendant`. UI Automation, NVDA and Orca then report and voice the selected row. Orca says "List with 35 items" because it counts realized rows, not the virtual total.
-2. **Windows focus reporting to screen readers is intermittent.** GPUI seeds AccessKit's window-focus state once, from `GetForegroundWindow` in `a11y_init`, and then updates it only on `WM_ACTIVATE`. When activation and adapter creation race, AccessKit treats the window as unfocused and raises no focus-changed events, even though polled UI Automation focus stays correct. NVDA voiced the path in one runner session out of three. The reference machine produced the events. This is an upstream GPUI/AccessKit integration issue, not trial code.
-3. **macOS VoiceOver does not follow focus inside the window.** The macOS accessibility API reports the window as the focused element at every step, and re-activating the window does not change that. VoiceOver can only read what its own cursor lands on. It is not yet known whether GPUI's macOS adapter integration or the VM causes this. Checking it needs a physical Mac or a GPUI example on the same runner.
+2. **Windows screen-reader focus is intermittent.** NVDA voiced the path in one hosted runner session out of three. In the silent sessions, NVDA's debug log shows no UI Automation focus-changed events from inside the window, although polled focus was correct. The reference machine produced the events. *Hypothesis, not demonstrated:* GPUI seeds AccessKit's window-focus state once, in `a11y_init`, and later updates it only on `WM_ACTIVATE`. A race between activation and adapter creation would leave the window marked unfocused.
+3. **macOS VoiceOver did not follow focus inside the window on the hosted runner.** The macOS accessibility API reported the window as the focused element at every step, before and after re-activating it. Whether GPUI's macOS integration or the VM causes this is undetermined.
 4. **GPUI reports Windows WARP as `software_emulated=false`.** On the Windows runner the Microsoft Basic Render Driver ran on the CPU. A software-rendering fallback needs its own detection.
 5. **Software renderers miss the frame target on 2-vCPU VMs.** This is expected behavior for the VMs. It does not reflect on GPUI.
 6. **The trial's history columns do not fit narrow logical widths.** At 2x on a 1920 px screen (about 960 logical px), the fixed-width "Status" header wraps and long paths overlap the status and size columns. The cause is the trial's fixed column widths, not a scaling defect. Text and layout scale correctly.
@@ -103,10 +103,10 @@ Three kinds of evidence are kept distinct. **Reader output** is text a running s
 
 ## Open items
 
-These remain open after the runner and reference-machine work above. Main decides how each one bears on the renderer disposition.
+These remain open after the adoption decision. They carry into the release accessibility contract and do not gate M0.2.
 
 - **macOS screen reader focus (Finding 3).** Attributing it needs either a run of GPUI's own `a11y` example on the same runner or a physical Mac. Both are outside what this trial can change.
-- **Windows focus-event race (Finding 2).** Report it upstream, or have M0.2 re-assert the window focus state after the adapter is created. Either fix sits in GPUI's platform crate, not in trial code.
+- **Windows intermittent focus (Finding 2).** The cause is a hypothesis. Confirm it before choosing an upstream report or an M0.2 workaround.
 - **macOS HiDPI.** The hosted VM exposes no scaled display mode. It needs a Retina display or a virtual-display tool on a host that permits one.
 - **Wayland and fractional scaling on Linux.** These are optional for M0.
 - **Narrator speech.** Narrator offers no transcript, so its speech is unverifiable without a listener.
