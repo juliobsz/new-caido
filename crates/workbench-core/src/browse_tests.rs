@@ -1115,7 +1115,16 @@ fn opening_existing_project_installs_host_index_without_format_change() {
 
     let project = Project::open(&path).unwrap();
     assert_eq!(project.info().format_version, format);
-    let reader = project.open_reader().unwrap();
+    let mut reader = project.open_reader().unwrap();
+    let index_exists: bool = reader
+        .connection_mut()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'idx_exchanges_host_seq')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(index_exists);
     let filter = HistoryFilter::parse("host=PROBE.TEST").unwrap();
     let mut browse = BrowseSession::with_filter(1, project.info().id.clone(), 25, filter);
     page_all(&mut browse, &reader, |_| {});

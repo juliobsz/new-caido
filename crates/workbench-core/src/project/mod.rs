@@ -1183,6 +1183,8 @@ fn attach(
         pre_upgrade_backup = Some(backup);
     }
 
+    // This optional index can be rebuilt from existing summaries. Install it
+    // under the writer claim without changing the project format.
     exchange::ensure_history_host_index(&conn, display)?;
     let recovery_report = exchange::recover_orphaned_records(&mut conn, display)?;
     set_checkpoint_on_close(&conn, true, display)?;
@@ -1472,9 +1474,9 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
         [created_at_ms],
     )
     .map_err(sql)?;
+    exchange::ensure_history_host_index(&tx, display)?;
     tx.commit().map_err(sql)?;
 
-    exchange::ensure_history_host_index(&conn, display)?;
     storage::create_private_sidecars(target, display)?;
     let mode: String = conn
         .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
