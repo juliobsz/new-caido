@@ -5,6 +5,7 @@
 mod browse;
 mod capture;
 mod inspect;
+mod inspect_smoke;
 #[cfg(test)]
 mod tests;
 pub(crate) mod trust;
@@ -183,6 +184,8 @@ pub enum CaptureSmoke {
     Exchange,
     /// `--smoke-interrupt`: Stop the listener mid-stream (M2.2).
     Interrupt,
+    /// `--smoke-inspect`: inspect an explicitly selected local HTTPS host (M3.2).
+    Inspect,
 }
 
 impl WorkbenchView {
@@ -931,6 +934,10 @@ impl Render for WorkbenchView {
                                             }
                                             CaptureSmoke::Interrupt => {
                                                 capture::smoke_interrupt(view.clone(), cx).await
+                                            }
+                                            CaptureSmoke::Inspect => {
+                                                inspect_smoke::smoke_inspect(view.clone(), cx)
+                                                    .await
                                             }
                                             CaptureSmoke::Off => {
                                                 browse::smoke_browse(view.clone(), row, cx).await

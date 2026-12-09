@@ -9,6 +9,7 @@
 pub mod browse;
 pub mod capture;
 pub mod fixture;
+pub mod https_fixture;
 pub mod project;
 pub mod trust;
 
