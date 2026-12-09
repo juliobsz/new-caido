@@ -136,6 +136,9 @@ jobs:
       - name: Smoke desktop history browse
         timeout-minutes: 10
         run: |
+          # Keep the desktop exit status through `tee` explicitly, independent
+          # of the step's default shell options.
+          set -euo pipefail
           exe=./target/debug/workbench-desktop
           launch() {
             if [ "$RUNNER_OS" = "Linux" ]; then
@@ -152,7 +155,26 @@ jobs:
           # interrupted on open; row 1090 is fixture row 110, whose response
           # body is truncated.
           for row in 0 1090; do
-            launch --smoke-launch --open "$project" --smoke-row "$row" 2>&1 | tee "$dir/browse-$row.log"
+            status=0
+            launch --smoke-launch --open "$project" --smoke-row "$row" 2>&1 | tee "$dir/browse-$row.log" || status=$?
+            if [ "$status" -ne 0 ]; then
+              echo "healthy browse of row $row exited $status" >&2
+              exit 1
+            fi
+            grep -q 'history paged: pages=6 rows=1200 ' "$dir/browse-$row.log"
             grep -q 'history connection after paging: .* body_range_reads=0 body_chunk_rows=0' "$dir/browse-$row.log"
             grep -q '^workbench-desktop: check: paging read 0 body chunks' "$dir/browse-$row.log"
           done
+          # A history page after page zero that cannot be read must fail the
+          # smoke even though a page-zero row is still selectable.
+          corrupt="$dir/corrupt.wbproj"
+          cargo run --locked -q -p workbench-core --example generate_history --             "$corrupt" --rows 1200 --corrupt-row 300
+          status=0
+          launch --smoke-launch --open "$corrupt" --smoke-row 0 2>&1 | tee "$dir/corrupt.log" || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "browse with a corrupt second page exited 0" >&2
+            exit 1
+          fi
+          grep -q "history paged: pages=1 rows=200 .* error=.*unknown exchange state 'corrupt'" "$dir/corrupt.log"
+          grep -q 'CHECK FAILED: paging did not read the whole history' "$dir/corrupt.log"
+          echo "corrupt second page exited $status as required"

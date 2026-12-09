@@ -634,3 +634,151 @@ fn scrolling_keeps_pages_bounded_and_refetches_them_below_the_high_water() {
     );
     assert_eq!(reader.read_stats().body_chunk_rows, 0);
 }
+
+fn read_failure(reason: &str) -> ProjectError {
+    ProjectError::Integrity {
+        path: PathBuf::from("history.wbproj"),
+        reason: reason.to_string(),
+    }
+}
+
+#[test]
+fn failed_append_stays_visible_and_is_not_reissued_on_repaint() {
+    let dir = TempDir::new("append-fail");
+    let mut project = Project::create(dir.0.join("append-fail.wbproj")).unwrap();
+    let options = StoreOptions {
+        seed: DEFAULT_SEED,
+        rows: 50,
+        large_bodies: false,
+        leave_last_active: false,
+    };
+    fixture::store_history(&mut project, &options).unwrap();
+    let reader = project.open_reader().unwrap();
+    let mut session = BrowseSession::with_residency(4, project.info().id.clone(), 20, 3);
+
+    let first = session.next_page_request().unwrap();
+    let result = first.run(&reader);
+    session.accept_page(first, result);
+    assert_eq!(session.row_count(), 20);
+
+    // The table nears the end: page 1 is appended and its read fails.
+    let requests = session.show_rows(5..20);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].page, 1);
+    assert_eq!(
+        session.accept_page(requests[0], Err(read_failure("page 1 is corrupt"))),
+        Accepted::Applied
+    );
+    let shown = session.append_error().map(str::to_string);
+    assert!(shown.as_deref().unwrap().contains("page 1 is corrupt"));
+
+    // Every repaint of the same rows, and of the failure row itself, keeps
+    // the failure and issues no read.
+    for _ in 0..5 {
+        assert_eq!(session.show_rows(5..20), Vec::new());
+        assert_eq!(session.show_rows(19..21), Vec::new());
+        assert_eq!(session.append_error().map(str::to_string), shown);
+        assert_eq!(session.page_error().map(str::to_string), shown);
+        assert!(!session.page_loading());
+        assert!(!session.complete());
+    }
+    assert_eq!(session.next_page_request(), None);
+    assert_eq!(session.row_count(), 20);
+    assert_eq!(session.row_error(19), None, "loaded rows are not failed");
+
+    // An explicit retry reads the page again and the history completes.
+    assert!(session.retry_failed_pages());
+    loop {
+        let requests =
+            session.show_rows(session.row_count().saturating_sub(5)..session.row_count());
+        if requests.is_empty() {
+            break;
+        }
+        for request in requests {
+            let result = request.run(&reader);
+            session.accept_page(request, result);
+        }
+    }
+    assert_eq!(session.row_count(), 50);
+    assert!(session.complete());
+    assert_eq!(session.page_error(), None);
+}
+
+#[test]
+fn failed_refill_stays_visible_at_its_rows_and_is_not_reissued_on_repaint() {
+    let dir = TempDir::new("refill-fail");
+    let mut project = Project::create(dir.0.join("refill-fail.wbproj")).unwrap();
+    let options = StoreOptions {
+        seed: DEFAULT_SEED,
+        rows: 200,
+        large_bodies: false,
+        leave_last_active: false,
+    };
+    fixture::store_history(&mut project, &options).unwrap();
+    let reader = project.open_reader().unwrap();
+    let mut session = BrowseSession::with_residency(5, project.info().id.clone(), 20, 3);
+
+    // Page to the end, which evicts the top pages.
+    let mut top = 0;
+    while !session.complete() {
+        for request in session.show_rows(top..top + 20) {
+            let result = request.run(&reader);
+            session.accept_page(request, result);
+        }
+        top += 20;
+    }
+    assert_eq!(session.row(0), None, "page 0 was evicted");
+
+    // Scrolling back reads pages 0 and 1 again; page 0's read fails.
+    let requests = session.show_rows(0..15);
+    let pages: Vec<usize> = requests.iter().map(|r| r.page).collect();
+    assert_eq!(pages, [0, 1]);
+    for request in requests {
+        if request.page == 0 {
+            session.accept_page(request, Err(read_failure("page 0 is corrupt")));
+        } else {
+            let result = request.run(&reader);
+            session.accept_page(request, result);
+        }
+    }
+    let shown = session.row_error(0).map(str::to_string);
+    assert!(shown.as_deref().unwrap().contains("page 0 is corrupt"));
+    assert_eq!(session.row_error(19).map(str::to_string), shown);
+    assert_eq!(session.row_error(20), None);
+    assert_eq!(session.row(0), None);
+    assert!(session.row(20).is_some());
+
+    // Repainting the same rows keeps the failure at them and issues no read.
+    for _ in 0..5 {
+        assert_eq!(session.show_rows(0..15), Vec::new());
+        assert_eq!(session.row_error(3).map(str::to_string), shown);
+        assert_eq!(session.page_error().map(str::to_string), shown);
+        assert!(!session.page_loading());
+        assert!(!session.complete());
+    }
+
+    // A refill whose rows changed between reads fails the same stable way.
+    assert!(session.retry_failed_pages());
+    let requests = session.show_rows(0..15);
+    assert_eq!(requests.iter().map(|r| r.page).collect::<Vec<_>>(), [0]);
+    let mut changed = requests[0].run(&reader).unwrap();
+    changed.pop();
+    session.accept_page(requests[0], Ok(changed));
+    assert!(
+        session
+            .row_error(0)
+            .unwrap()
+            .contains("changed between reads")
+    );
+    assert_eq!(session.show_rows(0..15), Vec::new());
+
+    // After a retry the page is read again and shown.
+    assert!(session.retry_failed_pages());
+    let requests = session.show_rows(0..15);
+    assert_eq!(requests.iter().map(|r| r.page).collect::<Vec<_>>(), [0]);
+    let result = requests[0].run(&reader);
+    session.accept_page(requests[0], result);
+    assert_eq!(session.row_error(0), None);
+    assert_eq!(session.row(0).map(|r| r.seq), Some(200));
+    assert!(session.complete());
+}

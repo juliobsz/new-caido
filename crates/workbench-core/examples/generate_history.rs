@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! cargo run -p workbench-core --example generate_history -- <new.wbproj> \
-//!     [--rows N] [--seed S] [--large-bodies] [--leave-last-active]
+//!     [--rows N] [--seed S] [--large-bodies] [--leave-last-active] \
+//!     [--corrupt-row R]
 //! ```
 //!
 //! Rows are stored through the core write path (`fixture::store_history`):
@@ -11,17 +12,21 @@
 //! bodies and, with `--leave-last-active`, an exchange left streaming that the
 //! next open recovers as interrupted. `--large-bodies` stores the 16 MiB
 //! binary and 4 MiB single-line text bodies when `--rows` reaches their rows.
+//! `--corrupt-row R` then damages history row `R` (0 = newest) so reading its
+//! summary fails, for checking that a failed history page fails the browse
+//! smoke.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use workbench_core::Project;
 use workbench_core::fixture::{self, DEFAULT_SEED, StoreOptions};
 
-fn parse() -> Result<(PathBuf, StoreOptions), String> {
+fn parse() -> Result<(PathBuf, StoreOptions, Option<u64>), String> {
     let mut args = std::env::args_os().skip(1);
     let mut path = None;
+    let mut corrupt_row = None;
     let mut options = StoreOptions {
         seed: DEFAULT_SEED,
         rows: 10_000,
@@ -45,6 +50,13 @@ fn parse() -> Result<(PathBuf, StoreOptions), String> {
                 }
                 .map_err(|_| "--seed needs a decimal or 0x-prefixed number")?;
             }
+            "--corrupt-row" => {
+                corrupt_row = Some(
+                    args.next()
+                        .and_then(|v| v.to_string_lossy().parse().ok())
+                        .ok_or("--corrupt-row needs a row number")?,
+                );
+            }
             "--large-bodies" => options.large_bodies = true,
             "--leave-last-active" => options.leave_last_active = true,
             other if other.starts_with("--") => return Err(format!("unknown flag {other}")),
@@ -52,15 +64,35 @@ fn parse() -> Result<(PathBuf, StoreOptions), String> {
             other => return Err(format!("unexpected argument {other}")),
         }
     }
-    Ok((path.ok_or("missing project path")?, options))
+    Ok((path.ok_or("missing project path")?, options, corrupt_row))
+}
+
+/// Stores a state outside the schema's set on history row `row` (0 = newest)
+/// of the closed project, bypassing the CHECK constraint, so reading that
+/// row's summary fails.
+fn corrupt_row(path: &Path, row: u64) -> Result<(), String> {
+    let conn = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "ignore_check_constraints", true)
+        .map_err(|e| e.to_string())?;
+    let changed = conn
+        .execute(
+            "UPDATE exchanges SET state = 'corrupt' WHERE seq =
+                 (SELECT seq FROM exchanges ORDER BY seq DESC LIMIT 1 OFFSET ?1)",
+            [i64::try_from(row).map_err(|e| e.to_string())?],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed != 1 {
+        return Err(format!("no history row {row}"));
+    }
+    conn.close().map_err(|(_, e)| e.to_string())
 }
 
 fn main() -> ExitCode {
-    let (path, options) = match parse() {
+    let (path, options, corrupt) = match parse() {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!(
-                "{err}\nusage: generate_history <new.wbproj> [--rows N] [--seed S] [--large-bodies] [--leave-last-active]"
+                "{err}\nusage: generate_history <new.wbproj> [--rows N] [--seed S] [--large-bodies] [--leave-last-active] [--corrupt-row R]"
             );
             return ExitCode::from(2);
         }
@@ -72,6 +104,19 @@ fn main() -> ExitCode {
         project.close()?;
         Ok((id, report))
     });
+    let result = match (result, corrupt) {
+        (Ok(done), Some(row)) => match corrupt_row(&path, row) {
+            Ok(()) => {
+                println!("corrupted history row={row}");
+                Ok(done)
+            }
+            Err(err) => {
+                eprintln!("could not corrupt row {row} of {}: {err}", path.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        (result, _) => result,
+    };
     match result {
         Ok((id, report)) => {
             println!(

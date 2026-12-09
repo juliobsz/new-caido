@@ -247,6 +247,9 @@ struct PageSlot {
     len: usize,
     last_seq: i64,
     rows: Option<Vec<ExchangeSummary>>,
+    /// Why the last refill of this evicted page failed. A failed page is not
+    /// read again until [`BrowseSession::retry_failed_pages`].
+    error: Option<String>,
 }
 
 /// History and detail browsing state of one open project.
@@ -264,7 +267,9 @@ pub struct BrowseSession {
     exhausted: bool,
     appending: Option<PageRequest>,
     refilling: Vec<PageRequest>,
-    page_error: Option<String>,
+    /// Why the last append failed. No further page is appended until
+    /// [`BrowseSession::retry_failed_pages`].
+    append_error: Option<String>,
     viewport: Range<usize>,
     selected: Option<ExchangeId>,
     selected_row: Option<usize>,
@@ -302,7 +307,7 @@ impl BrowseSession {
             exhausted: false,
             appending: None,
             refilling: Vec::new(),
-            page_error: None,
+            append_error: None,
             viewport: 0..0,
             selected: None,
             selected_row: None,
@@ -328,10 +333,10 @@ impl BrowseSession {
     // --- history ---------------------------------------------------------
 
     /// Next page to append below the oldest loaded row, or `None` when the
-    /// history is exhausted or an append is in flight. Pass the result to
-    /// [`accept_page`](Self::accept_page).
+    /// history is exhausted, an append is in flight or the last append
+    /// failed. Pass the result to [`accept_page`](Self::accept_page).
     pub fn next_page_request(&mut self) -> Option<PageRequest> {
-        if self.exhausted || self.appending.is_some() {
+        if self.exhausted || self.appending.is_some() || self.append_error.is_some() {
             return None;
         }
         let request = PageRequest {
@@ -341,13 +346,15 @@ impl BrowseSession {
             limit: self.page_size,
         };
         self.appending = Some(request);
-        self.page_error = None;
         Some(request)
     }
 
     /// Records the rows the table shows and returns the page reads they need:
     /// evicted pages under or next to the viewport, and the next page once
-    /// the viewport nears the end of the loaded history.
+    /// the viewport nears the end of the loaded history. A page whose read
+    /// failed is not requested again: the failure stays shown at its rows
+    /// until [`retry_failed_pages`](Self::retry_failed_pages), so repainting
+    /// the same rows issues no reads.
     pub fn show_rows(&mut self, rows: Range<usize>) -> Vec<PageRequest> {
         self.viewport = rows.clone();
         let mut requests = Vec::new();
@@ -356,7 +363,10 @@ impl BrowseSession {
             let last = (rows.end / self.page_size + 1).min(self.pages.len() - 1);
             for page in first..=last {
                 let slot = &self.pages[page];
-                if slot.rows.is_none() && !self.refilling.iter().any(|r| r.page == page) {
+                if slot.rows.is_none()
+                    && slot.error.is_none()
+                    && !self.refilling.iter().any(|r| r.page == page)
+                {
                     let request = PageRequest {
                         session: self.session,
                         page,
@@ -374,6 +384,30 @@ impl BrowseSession {
             requests.push(request);
         }
         requests
+    }
+
+    /// Rows last reported by [`show_rows`](Self::show_rows).
+    pub fn viewport(&self) -> Range<usize> {
+        self.viewport.clone()
+    }
+
+    /// Clears every recorded page failure, so the next
+    /// [`show_rows`](Self::show_rows) reads the failed pages again. Returns
+    /// whether there was any.
+    pub fn retry_failed_pages(&mut self) -> bool {
+        let mut any = self.append_error.take().is_some();
+        for slot in &mut self.pages {
+            any |= slot.error.take().is_some();
+        }
+        any
+    }
+
+    fn fail_page(&mut self, request: PageRequest, appended: bool, error: String) {
+        if appended {
+            self.append_error = Some(error);
+        } else {
+            self.pages[request.page].error = Some(error);
+        }
     }
 
     /// Applies a history page read for `request`.
@@ -397,19 +431,19 @@ impl BrowseSession {
         let page = match result {
             Ok(page) => page,
             Err(err) => {
-                self.page_error = Some(err.to_string());
+                self.fail_page(request, appended, err.to_string());
                 return Accepted::Applied;
             }
         };
         let mut bound = request.before_seq;
         for row in &page {
             if bound.is_some_and(|b| row.seq >= b) {
-                self.page_error = Some(format!(
+                let error = format!(
                     "history page out of order at sequence {} (expected below {})",
                     row.seq,
                     bound.unwrap_or_default()
-                ));
-                self.exhausted = true;
+                );
+                self.fail_page(request, appended, error);
                 return Accepted::Applied;
             }
             bound = Some(row.seq);
@@ -434,6 +468,7 @@ impl BrowseSession {
                 len: page.len(),
                 last_seq: last.seq,
                 rows: None,
+                error: None,
             });
             self.fill(request.page, start, page);
         } else {
@@ -442,14 +477,15 @@ impl BrowseSession {
                 return Accepted::Applied;
             }
             if page.len() != slot.len || page.last().map(|r| r.seq) != Some(slot.last_seq) {
-                self.page_error = Some(format!(
+                let error = format!(
                     "history page {} changed between reads ({} rows ending at sequence {:?}, expected {} ending at {})",
                     request.page,
                     page.len(),
                     page.last().map(|r| r.seq),
                     slot.len,
                     slot.last_seq
-                ));
+                );
+                self.fail_page(request, false, error);
                 return Accepted::Applied;
             }
             self.fill(request.page, request.page * self.page_size, page);
@@ -527,8 +563,29 @@ impl BrowseSession {
         self.index.len()
     }
 
+    /// Why the last append failed: no further page is read below the
+    /// loaded rows until [`retry_failed_pages`](Self::retry_failed_pages).
+    pub fn append_error(&self) -> Option<&str> {
+        self.append_error.as_deref()
+    }
+
+    /// Why the evicted page holding row `index` could not be read again.
+    pub fn row_error(&self, index: usize) -> Option<&str> {
+        self.pages.get(index / self.page_size)?.error.as_deref()
+    }
+
+    /// First paging failure, if any: the append failure, else the failure of
+    /// the lowest failed page.
     pub fn page_error(&self) -> Option<&str> {
-        self.page_error.as_deref()
+        self.append_error
+            .as_deref()
+            .or_else(|| self.pages.iter().find_map(|p| p.error.as_deref()))
+    }
+
+    /// Whether every page of the history was read: the end was reached and
+    /// no page read is failed.
+    pub fn complete(&self) -> bool {
+        self.exhausted && self.page_error().is_none()
     }
 
     /// Rows paged so far, resident or not.

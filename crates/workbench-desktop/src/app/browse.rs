@@ -143,6 +143,18 @@ impl WorkbenchView {
         }
     }
 
+    /// Reads failed history pages again, for the rows the table shows.
+    pub(super) fn retry_history_pages(&mut self, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        if browse.session.retry_failed_pages() {
+            let rows = browse.session.viewport();
+            self.show_history_rows(rows, cx);
+            cx.notify();
+        }
+    }
+
     fn spawn_page(&mut self, request: PageRequest, cx: &mut Context<Self>) {
         let Some(browse) = self.browse.as_ref() else {
             return;
@@ -432,7 +444,7 @@ impl WorkbenchView {
             };
             return status_note("history-empty", message);
         }
-        let tail = usize::from(!session.exhausted() || session.page_error().is_some());
+        let tail = usize::from(!session.exhausted());
         let count = session.row_count() + tail;
         uniform_list(
             "history-rows",
@@ -465,15 +477,32 @@ impl WorkbenchView {
             .gap_2()
             .font_family(MONO)
             .text_xs();
-        if row >= session.row_count() {
-            let text = match session.page_error() {
-                Some(err) => format!("Could not read more history: {err}"),
-                None => "Reading more history…".to_string(),
-            };
+        let failure = if row >= session.row_count() {
+            match session.append_error() {
+                Some(err) => Some(format!("Could not read more history: {err}")),
+                None => {
+                    let text = "Reading more history…".to_string();
+                    return base
+                        .role(Role::Status)
+                        .aria_label(text.clone())
+                        .text_color(rgb(0x9399b2))
+                        .child(text);
+                }
+            }
+        } else {
+            session
+                .row_error(row)
+                .map(|err| format!("Could not read row {}: {err}", row + 1))
+        };
+        if let Some(text) = failure {
+            // Stays until retried; repainting does not read the page again.
+            let text = format!("{text} (click to retry)");
             return base
-                .role(Role::Status)
+                .role(Role::ListBoxOption)
                 .aria_label(text.clone())
-                .text_color(rgb(0x9399b2))
+                .cursor_pointer()
+                .text_color(rgb(0xf38ba8))
+                .on_click(cx.listener(|this, _, _window, cx| this.retry_history_pages(cx)))
                 .child(text);
         }
         let Some(summary) = session.row(row) else {
@@ -990,6 +1019,8 @@ pub(super) async fn smoke_browse(
                     b.session.exhausted() || b.session.page_error().is_some(),
                     b.session.page_loading(),
                 )
+                // A failed page is never read again without a retry, so a
+                // failure ends paging; it fails the smoke below.
             })
         });
         let Ok(Some((rows, done, loading))) = state else {
@@ -1054,6 +1085,18 @@ pub(super) async fn smoke_browse(
         lines.push("CHECK FAILED: paging read body data or touched the detail connection".into());
         ok = false;
     }
+    let complete = view
+        .read_with(cx, |this, _| {
+            this.browse.as_ref().is_some_and(|b| b.session.complete())
+        })
+        .unwrap_or(false);
+    if !complete {
+        lines.push(
+            "CHECK FAILED: paging did not read the whole history (a page failed or the end was not reached)"
+                .into(),
+        );
+        return (lines, false);
+    }
     if rows == 0 {
         lines.push("no exchanges to select".to_string());
         return (lines, ok);
@@ -1070,7 +1113,8 @@ pub(super) async fn smoke_browse(
             .is_some_and(|b| match b.session.detail() {
                 DetailPane::Loaded(d) => !matches!(d.body, BodyPane::Loading { .. }),
                 DetailPane::Failed { .. } => true,
-                _ => false,
+                // The row's evicted page failed to read again.
+                _ => b.session.row_error(row).is_some(),
             })
     })
     .await;
