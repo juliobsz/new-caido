@@ -1094,3 +1094,438 @@ async fn desktop_storage_failure_stops_listener_and_stays_visible(cx: &mut TestA
         1
     );
 }
+
+// --- Diagnostic privacy regression (docs/specs/capture.md) -------------------
+
+fn empty_project(name: &str) -> Fixture {
+    let dir = std::env::temp_dir().join(format!(
+        "workbench-desktop-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("privacy.wbproj");
+    let project = Project::create(&path).unwrap();
+    project.close().unwrap();
+    Fixture { dir, path }
+}
+
+/// Runs a smoke coroutine inside the headless desktop window while pumping
+/// frames and background tasks until it finishes.
+async fn run_smoke<F, Fut>(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    view: &Entity<WorkbenchView>,
+    f: F,
+) -> (Vec<String>, bool)
+where
+    F: FnOnce(gpui_kit::WeakEntity<WorkbenchView>, gpui_kit::AsyncApp) -> Fut + 'static,
+    Fut: std::future::Future<Output = (Vec<String>, bool)> + 'static,
+{
+    let result = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let out = result.clone();
+    let weak = view.downgrade();
+    cx.spawn(async move |cx| {
+        let res = f(weak, cx.clone()).await;
+        *out.borrow_mut() = Some(res);
+    })
+    .detach();
+    cx.wait_for(handle, WAIT, |_, _| result.borrow().is_some())
+        .await;
+    result.borrow_mut().take().expect("smoke result")
+}
+
+/// Normal-entry browse smoke regression: diagnostic output must omit captured
+/// request targets (authority, path, query), headers and first-16-byte body
+/// previews (ASCII and hex) while keeping IDs, sizes, state and read counters.
+/// Both the stored project evidence and the interactive inspection view must
+/// continue showing the original content unchanged.
+#[gpui_kit::test]
+async fn smoke_browse_omits_targets_and_body_preview_but_preserves_evidence_and_view(
+    cx: &mut TestAppContext,
+) {
+    use workbench_core::{
+        BodyCaptureLayer, ErrorCategory, FinishExchange, FinishMessage, HeaderFidelity,
+        HeaderField, NewBody, NewRequest, NewResponse, TerminalOutcome,
+    };
+
+    const SYNTH_AUTHORITY: &str = "synth-target-9182.invalid:8443";
+    const SYNTH_QUERY_MARKER: &str = "SYNTH_QUERY_MARKER_4821";
+    const SYNTH_PATH: &str = "/v1/synthetic/items?token=SYNTH_QUERY_MARKER_4821&view=raw";
+    const SYNTH_REQ_HEADER: &str = "Bearer SYNTH_REQ_HDR_7319";
+    const SYNTH_RESP_HEADER: &str = "SYNTH_RESP_HDR_6042";
+    const SYNTH_BODY_HEAD_16: &[u8; 16] = b"SYNTH_BODY_16B!!";
+    const SYNTH_BODY_TAIL: &[u8] = b"\x00\x01\xfftrailing-body-marker-9910";
+
+    let mut full_body = Vec::with_capacity(SYNTH_BODY_HEAD_16.len() + SYNTH_BODY_TAIL.len());
+    full_body.extend_from_slice(SYNTH_BODY_HEAD_16);
+    full_body.extend_from_slice(SYNTH_BODY_TAIL);
+
+    let fixture = empty_project("diag-privacy-browse");
+    let mut project = Project::open(&fixture.path).unwrap();
+    let started = project
+        .begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "POST".to_string(),
+            authority: SYNTH_AUTHORITY.to_string(),
+            path: SYNTH_PATH.to_string(),
+            protocol_version: "HTTP/1.1".to_string(),
+            headers: vec![
+                HeaderField::text("Host", SYNTH_AUTHORITY),
+                HeaderField::text("Authorization", SYNTH_REQ_HEADER),
+            ],
+            fidelity: HeaderFidelity::WireObserved,
+            started_at_ms: 1_700_000_000_000,
+            body: None,
+        })
+        .unwrap();
+    project
+        .finish_message(started.request_revision_id, &FinishMessage::complete())
+        .unwrap();
+    let resp = project
+        .begin_response(
+            started.exchange_id,
+            &NewResponse {
+                status_code: 200,
+                reason_phrase: Some("OK".to_string()),
+                protocol_version: "HTTP/1.1".to_string(),
+                headers: vec![
+                    HeaderField::text("Content-Type", "application/octet-stream"),
+                    HeaderField::text("X-Synth-Session", SYNTH_RESP_HEADER),
+                ],
+                fidelity: HeaderFidelity::WireObserved,
+                recorded_at_ms: 1_700_000_000_050,
+                body: Some(NewBody {
+                    capture_layer: BodyCaptureLayer::PostTransferPreContentDecode,
+                    expected_len: Some(4096),
+                    chunk_limit: None,
+                }),
+            },
+        )
+        .unwrap();
+    project
+        .append_body_bytes(resp.body_id.unwrap(), &full_body)
+        .unwrap();
+    project
+        .finish_message(
+            resp.revision_id,
+            &FinishMessage {
+                outcome: TerminalOutcome::Interrupted,
+                error_category: Some(ErrorCategory::UpstreamDisconnected),
+                reason: Some(format!(
+                    "upstream closed while streaming {SYNTH_AUTHORITY}{SYNTH_PATH}"
+                )),
+            },
+        )
+        .unwrap();
+    project
+        .finish_exchange(
+            started.exchange_id,
+            &FinishExchange {
+                outcome: TerminalOutcome::Interrupted,
+                ended_at_ms: Some(1_700_000_000_100),
+                duration_ms: Some(100),
+                error_category: Some(ErrorCategory::UpstreamDisconnected),
+                reason: Some(format!(
+                    "upstream closed while streaming {SYNTH_AUTHORITY}{SYNTH_PATH}"
+                )),
+            },
+        )
+        .unwrap();
+    project.close().unwrap();
+
+    // Open through the normal desktop startup path and run the normal browse smoke.
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_some() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    let (smoke_lines, ok) = run_smoke(cx, handle, &view, |weak, mut cx| async move {
+        super::browse::smoke_browse(weak, 0, &mut cx).await
+    })
+    .await;
+    assert!(ok, "smoke_browse failed:\n{}", smoke_lines.join("\n"));
+
+    let mut all_diag = view.read_with(cx, |this, _| {
+        let mut lines = vec![
+            super::smoke_project_line(&this.snapshot.project),
+            format!("status: {}", this.snapshot.status_line),
+        ];
+        if let Some(alert) = this.snapshot.listener_error.as_ref() {
+            lines.push(format!("alert: {alert}"));
+        }
+        lines
+    });
+    all_diag.extend(smoke_lines.clone());
+    let diag = all_diag.join("\n");
+    let diag_lower = diag.to_ascii_lowercase();
+
+    // Useful diagnostic metadata remains present.
+    assert!(
+        diag.contains(&format!(
+            "selected row=0 seq=1 exchange={} method=POST authority_bytes={} path_bytes={} status=200 state=interrupted",
+            started.exchange_id,
+            SYNTH_AUTHORITY.len(),
+            SYNTH_PATH.len()
+        )),
+        "missing expected selected metadata in:\n{diag}"
+    );
+    assert!(
+        diag.contains("detail: request_headers=2 response_headers=2 "),
+        "missing header counts in:\n{diag}"
+    );
+    assert!(
+        diag.contains(&format!(
+            "body: direction=response body_id={} completeness=interrupted committed_len={} expected_len=4096 ",
+            resp.body_id.unwrap(),
+            full_body.len()
+        )),
+        "missing body metadata in:\n{diag}"
+    );
+    assert!(
+        diag.contains(&format!(
+            "body window: offset=0x0 len={} (bound {}) hex_rows=3 ",
+            full_body.len(),
+            workbench_core::browse::BODY_WINDOW_LEN
+        )),
+        "missing body window metadata in:\n{diag}"
+    );
+    assert!(
+        diag.contains("check: paging read 0 body chunks; selection read headers, then 1 bounded body window(s)"),
+        "missing read-counter check in:\n{diag}"
+    );
+
+    // Build exact hex encodings of the first 16 body bytes to verify none leak.
+    let head_hex_spaced: String = SYNTH_BODY_HEAD_16
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let head_hex_first_8: String = SYNTH_BODY_HEAD_16[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let head_hex_second_8: String = SYNTH_BODY_HEAD_16[8..]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let head_hex_compact: String = SYNTH_BODY_HEAD_16
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let head_ascii = std::str::from_utf8(SYNTH_BODY_HEAD_16).unwrap();
+
+    for forbidden in [
+        SYNTH_AUTHORITY,
+        "/v1/synthetic/items",
+        SYNTH_QUERY_MARKER,
+        SYNTH_REQ_HEADER,
+        SYNTH_RESP_HEADER,
+        head_ascii,
+        "trailing-body-marker-9910",
+        head_hex_spaced.as_str(),
+        head_hex_first_8.as_str(),
+        head_hex_second_8.as_str(),
+        head_hex_compact.as_str(),
+        "first hex row",
+    ] {
+        assert!(
+            !diag_lower.contains(&forbidden.to_ascii_lowercase()),
+            "diagnostic output leaked forbidden marker {forbidden:?}:\n{diag}"
+        );
+    }
+
+    // Intended interactive inspection view STILL displays the original target,
+    // headers and body bytes (hex and decoded text).
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let row_label = window
+            .find(("history-row", 0usize))
+            .label()
+            .expect("history row label")
+            .to_string();
+        assert!(
+            row_label.contains(SYNTH_AUTHORITY) && row_label.contains(SYNTH_PATH),
+            "history row missing original target: {row_label:?}"
+        );
+        let title_label = window
+            .find("detail-title")
+            .label()
+            .expect("detail title label")
+            .to_string();
+        assert!(
+            title_label.contains(SYNTH_AUTHORITY) && title_label.contains(SYNTH_PATH),
+            "detail title missing original target: {title_label:?}"
+        );
+        let hex_row_label = window
+            .find(("body-row", 0usize))
+            .label()
+            .expect("body hex row 0 label")
+            .to_string();
+        assert!(
+            hex_row_label.contains(&head_hex_first_8)
+                && hex_row_label.contains(&head_hex_second_8)
+                && hex_row_label.contains(head_ascii),
+            "body hex row 0 missing original bytes: {hex_row_label:?}"
+        );
+    })
+    .unwrap();
+
+    // Switch body view to Text (Ctrl+T) and confirm decoded text shows original bytes.
+    press(handle, cx, "ctrl-t");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let text_row_label = window
+            .find(("body-row", 0usize))
+            .label()
+            .expect("body text row 0 label")
+            .to_string();
+        assert!(
+            text_row_label.contains(head_ascii),
+            "body text row 0 missing original content: {text_row_label:?}"
+        );
+    })
+    .unwrap();
+
+    view.read_with(cx, |this, _| {
+        let workbench_core::browse::DetailPane::Loaded(loaded) =
+            this.browse.as_ref().unwrap().session.detail()
+        else {
+            panic!("detail should be loaded");
+        };
+        assert!(
+            loaded
+                .detail
+                .request
+                .headers
+                .iter()
+                .any(|h| h.name == "Authorization" && h.value == SYNTH_REQ_HEADER.as_bytes())
+        );
+        assert!(
+            loaded
+                .detail
+                .response
+                .as_ref()
+                .unwrap()
+                .headers
+                .iter()
+                .any(|h| h.name == "X-Synth-Session" && h.value == SYNTH_RESP_HEADER.as_bytes())
+        );
+    });
+
+    // Close and reopen through core to confirm stored project evidence is intact.
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_none() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    let mut reopened = workbench_core::WorkbenchCore::new();
+    reopened.open_project(&fixture.path).unwrap();
+    let stored = reopened.read_exchange(started.exchange_id).unwrap();
+    assert_eq!(stored.summary.authority, SYNTH_AUTHORITY);
+    assert_eq!(stored.summary.path, SYNTH_PATH);
+    assert_eq!(
+        stored.summary.state,
+        workbench_core::ExchangeState::Interrupted
+    );
+    let stored_body = stored.response.unwrap().body.unwrap();
+    let range = reopened
+        .read_body_range(stored_body.id, 0, full_body.len())
+        .unwrap();
+    assert_eq!(range.bytes, full_body);
+}
+
+/// Adjacent capture smokes (`--smoke-capture` and `--smoke-interrupt`) must
+/// omit captured request targets and body previews while keeping listener,
+/// exchange IDs, sizes, status/state and port-rebind diagnostics useful.
+#[gpui_kit::test]
+async fn smoke_capture_and_interrupt_omit_request_targets_and_body_previews(
+    cx: &mut TestAppContext,
+) {
+    // 1. Complete capture smoke.
+    let cap_fixture = empty_project("diag-privacy-capture");
+    let (handle, view) = open(cx, &cap_fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_some() && !view.read(cx).core.project_busy()
+    })
+    .await;
+    let (cap_lines, cap_ok) = run_smoke(cx, handle, &view, |weak, mut cx| async move {
+        super::capture::smoke_capture(weak, &mut cx).await
+    })
+    .await;
+    assert!(cap_ok, "smoke_capture failed:\n{}", cap_lines.join("\n"));
+    let cap_diag = cap_lines.join("\n");
+    let cap_lower = cap_diag.to_ascii_lowercase();
+    assert!(cap_diag.contains("capture: listening on http://127.0.0.1:"));
+    assert!(cap_diag.contains("capture: live history row=0 seq=1 id="));
+    assert!(cap_diag.contains("method=POST authority_bytes="));
+    assert!(cap_diag.contains("status=201 "));
+    assert!(cap_diag.contains("bytes=256 history_body_chunks=0"));
+    assert!(cap_diag.contains("capture: check: Stop while project open released 127.0.0.1:"));
+    for forbidden in [
+        "/m2.1/echo",
+        "case=binary",
+        "x-fixture-request",
+        "x-fixture-origin",
+        "x-not-a-header",
+        "00 01 02 03 04 05 06 07",
+        "6d 32 2e 31",
+        "first hex row",
+    ] {
+        assert!(
+            !cap_lower.contains(forbidden),
+            "smoke_capture leaked {forbidden:?}:\n{cap_diag}"
+        );
+    }
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_none() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    // 2. Interruption capture smoke.
+    let int_fixture = empty_project("diag-privacy-interrupt");
+    let (handle, view) = open(cx, &int_fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_some() && !view.read(cx).core.project_busy()
+    })
+    .await;
+    let (int_lines, int_ok) = run_smoke(cx, handle, &view, |weak, mut cx| async move {
+        super::capture::smoke_interrupt(weak, &mut cx).await
+    })
+    .await;
+    assert!(int_ok, "smoke_interrupt failed:\n{}", int_lines.join("\n"));
+    let int_diag = int_lines.join("\n");
+    let int_lower = int_diag.to_ascii_lowercase();
+    assert!(int_diag.contains("interrupt: listening on http://127.0.0.1:"));
+    assert!(int_diag.contains(
+        "interrupt: streaming exchange active method=GET committed=4096 declared=1048576"
+    ));
+    assert!(int_diag.contains(
+        "interrupt: stopped mid-stream: row=0 state=interrupted category=shutdown committed=4096 seq=1 id="
+    ));
+    assert!(
+        int_diag
+            .contains("interrupt: alert: Listener stopped without a clean drain: 1 connection(s)")
+    );
+    assert!(int_diag.contains("interrupt: check: Stop mid-stream released 127.0.0.1:"));
+    for forbidden in ["/m2.2/stream", "00 01 02 03 04 05 06 07", "first hex row"] {
+        assert!(
+            !int_lower.contains(forbidden),
+            "smoke_interrupt leaked {forbidden:?}:\n{int_diag}"
+        );
+    }
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_none() && !view.read(cx).core.project_busy()
+    })
+    .await;
+}

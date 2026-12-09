@@ -16,8 +16,8 @@ use workbench_core::browse::{
     DetailRequest, LoadedDetail, PageRequest,
 };
 use workbench_core::{
-    ExchangeState, ExchangeSummary, HeaderFidelity, MessageDirection, MessageRevision,
-    ProjectReader, ReadStats,
+    BodyCompleteness, ExchangeState, ExchangeSummary, HeaderFidelity, MessageDirection,
+    MessageRevision, ProjectReader, ReadStats,
 };
 
 /// Height of one history row. The table lays every row out at this height,
@@ -844,6 +844,7 @@ impl WorkbenchView {
             .child(
                 div()
                     .id("detail-title")
+                    .test_support()
                     .role(Role::Heading)
                     .aria_label(title.clone())
                     .px_2()
@@ -935,7 +936,7 @@ impl WorkbenchView {
             .into_any_element()
     }
 
-    fn render_body_rows(&self, range: Range<usize>) -> Vec<Stateful<Div>> {
+    fn render_body_rows(&self, range: Range<usize>) -> Vec<AnyElement> {
         let Some(window) = self.ready_window() else {
             return Vec::new();
         };
@@ -951,6 +952,7 @@ impl WorkbenchView {
                 let cursor = row == self.body_cursor;
                 div()
                     .id(("body-row", row))
+                    .test_support()
                     .role(Role::ListBoxOption)
                     .aria_label(line.clone())
                     .aria_selected(in_selection)
@@ -961,6 +963,7 @@ impl WorkbenchView {
                     .when(in_selection, |d| d.bg(rgb(0x313244)))
                     .when(cursor, |d| d.border_l_2().border_color(rgb(0xf5c2e7)))
                     .child(line)
+                    .into_any_element()
             })
             .collect()
     }
@@ -1155,6 +1158,49 @@ pub(super) async fn wait_until(
     }
 }
 
+const fn completeness_tag(completeness: BodyCompleteness) -> &'static str {
+    match completeness {
+        BodyCompleteness::InProgress => "in_progress",
+        BodyCompleteness::Complete => "complete",
+        BodyCompleteness::Interrupted => "interrupted",
+        BodyCompleteness::Truncated => "truncated",
+        BodyCompleteness::Failed => "failed",
+    }
+}
+
+/// One diagnostic line for the selected body's metadata, without body bytes or
+/// raw terminal reasons that could include request targets.
+fn smoke_body_line(loaded: &LoadedDetail) -> String {
+    let direction = browse::direction_label(loaded.direction);
+    match &loaded.body {
+        BodyPane::Absent(reason) => format!("direction={direction} state=absent ({reason})"),
+        BodyPane::Empty => {
+            let completeness = loaded
+                .body_meta()
+                .map_or("unknown", |meta| completeness_tag(meta.completeness));
+            format!("direction={direction} state=empty completeness={completeness}")
+        }
+        BodyPane::Loading { offset } => {
+            format!("direction={direction} state=loading offset={offset:#x}")
+        }
+        BodyPane::Failed(err) => format!("direction={direction} state=failed error={err}"),
+        BodyPane::Ready(window) => {
+            let body_id = loaded
+                .body_meta()
+                .map_or_else(|| "none".to_string(), |meta| meta.id.to_string());
+            let completeness = completeness_tag(window.completeness);
+            let layer = browse::capture_layer_label(window.capture_layer);
+            let expected = window
+                .expected_len
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+            format!(
+                "direction={direction} body_id={body_id} completeness={completeness} committed_len={} expected_len={expected} layer={layer:?}",
+                window.committed_len
+            )
+        }
+    }
+}
+
 fn stats_text(stats: &ReadStats) -> String {
     format!(
         "summary_queries={} summary_rows={} detail_reads={} body_range_reads={} body_chunk_rows={} body_bytes={}",
@@ -1311,12 +1357,12 @@ pub(super) async fn smoke_browse(
         let s = &d.detail.summary;
         let mut out = vec![
             format!(
-                "selected row={row} seq={} exchange={} {} {}{} status={} state={}",
+                "selected row={row} seq={} exchange={} method={} authority_bytes={} path_bytes={} status={} state={}",
                 s.seq,
                 s.id,
                 s.method,
-                s.authority,
-                s.path,
+                s.authority.len(),
+                s.path.len(),
                 s.status_code.map_or_else(|| "none".to_string(), |c| c.to_string()),
                 state_text(s)
             ),
@@ -1329,16 +1375,16 @@ pub(super) async fn smoke_browse(
                     .map_or_else(|| "none".to_string(), |r| r.headers.len().to_string()),
                 b.headers_ms.unwrap_or(f64::NAN)
             ),
-            format!("body: {}", body_state_text(d, BodyView::Hex)),
+            format!("body: {}", smoke_body_line(d)),
         ];
         if let BodyPane::Ready(w) = &d.body {
             out.push(format!(
-                "body window: offset={:#x} len={} (bound {}) window_ms={:.1} first hex row: {}",
+                "body window: offset={:#x} len={} (bound {}) hex_rows={} window_ms={:.1}",
                 w.offset,
                 w.bytes.len(),
                 browse::BODY_WINDOW_LEN,
+                w.hex_row_count(),
                 b.window_ms.unwrap_or(f64::NAN),
-                w.hex_row(0)
             ));
         }
         out.push(format!(
