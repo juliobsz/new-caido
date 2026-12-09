@@ -1,0 +1,106 @@
+# M0.2 build baseline CI: formatting, Clippy, headless core tests, locked
+# workspace build/tests and normal-window launch smoke across native platforms.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify pinned toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version --verbose
+          cargo fmt --version
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  native:
+    name: Build and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build and display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
+            libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers \
+            xvfb fonts-dejavu-core
+
+      - name: Check the Metal shader compiler (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          xcodebuild -version
+          if xcrun -f metal && xcrun metal --version; then
+            echo "metal toolchain present"
+          else
+            echo "metal toolchain missing; downloading"
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Verify pinned toolchain
+        run: |
+          rustup show active-toolchain
+          rustc --version --verbose
+          cargo clippy --version
+
+      - name: Verify headless core dependency boundary
+        run: |
+          tree=$(cargo tree -p workbench-core --locked)
+          printf '%s\n' "$tree"
+          if printf '%s\n' "$tree" | grep -qiE 'gpui|accesskit|wgpu|wayland|xcb'; then
+            echo "workbench-core must stay headless and free of GUI dependencies" >&2
+            exit 1
+          fi
+
+      - name: Run headless core tests (no display)
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY
+          cargo test -p workbench-core --locked
+
+      - name: Run workspace Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build workspace
+        run: cargo build --workspace --locked
+
+      - name: Smoke launch desktop window
+        timeout-minutes: 5
+        run: |
+          exe=./target/debug/workbench-desktop
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a -s "-screen 0 1920x1080x24" "$exe" --smoke-launch
+          else
+            "$exe" --smoke-launch
+          fi

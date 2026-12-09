@@ -1,0 +1,341 @@
+//! Headless core library for the HTTP inspection workbench.
+//!
+//! This crate owns UI-independent domain state and notifications and must stay
+//! runnable in test and future CLI processes with no windowing or display
+//! server. Project persistence and HTTP/HTTPS capture are added in later slices.
+
+use std::collections::VecDeque;
+
+/// Product working title, kept independent of repository slug per `CONTEXT.md`.
+pub const APP_TITLE: &str = "HTTP inspection workbench";
+
+/// Default upper bound on queued notifications awaiting UI consumption.
+pub const DEFAULT_NOTIFICATION_CAPACITY: usize = 64;
+
+/// Lifecycle state of the active project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectState {
+    Closed,
+}
+
+impl ProjectState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Closed => "No project open",
+        }
+    }
+}
+
+/// Lifecycle state of the local capture listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListenerState {
+    Stopped,
+}
+
+impl ListenerState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stopped => "Listener stopped",
+        }
+    }
+}
+
+/// Reason the history table has no visible rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmptyHistoryReason {
+    NoCapture,
+    NoMatches,
+}
+
+impl EmptyHistoryReason {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::NoCapture => "No capture yet.",
+            Self::NoMatches => "No exchanges match the filter.",
+        }
+    }
+}
+
+/// Visible state of the request/response detail surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailStatus {
+    Empty(EmptyHistoryReason),
+}
+
+impl DetailStatus {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Empty(EmptyHistoryReason::NoCapture) => {
+                "No capture yet. Recorded exchanges will appear here."
+            }
+            Self::Empty(EmptyHistoryReason::NoMatches) => {
+                "No exchanges match the filter. Clear the filter to return to all exchanges."
+            }
+        }
+    }
+}
+
+/// Bounded notifications emitted by the core when workbench state changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreNotification {
+    FilterUpdated { query: String },
+    FilterCleared,
+}
+
+/// Result of draining queued notifications from the core.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotificationBatch {
+    pub notifications: Vec<CoreNotification>,
+    pub dropped: usize,
+}
+
+/// Immutable snapshot of baseline workbench state consumed by a UI shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkbenchSnapshot {
+    pub window_title: &'static str,
+    pub project: ProjectState,
+    pub listener: ListenerState,
+    pub filter_query: String,
+    pub exchange_count: usize,
+    pub empty_history: EmptyHistoryReason,
+    pub detail: DetailStatus,
+    pub status_line: String,
+}
+
+/// Headless workbench core state machine for the M0.2 build baseline.
+#[derive(Debug)]
+pub struct WorkbenchCore {
+    project: ProjectState,
+    listener: ListenerState,
+    filter_query: String,
+    status_line: String,
+    notification_capacity: usize,
+    notifications: VecDeque<CoreNotification>,
+    dropped_notifications: usize,
+}
+
+impl Default for WorkbenchCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkbenchCore {
+    /// Creates a new headless workbench core with default bounded notification
+    /// capacity.
+    pub fn new() -> Self {
+        Self::with_notification_capacity(DEFAULT_NOTIFICATION_CAPACITY)
+    }
+
+    /// Creates a new headless workbench core with a bounded notification queue.
+    /// A requested capacity of `0` is clamped to `1`.
+    pub fn with_notification_capacity(capacity: usize) -> Self {
+        let notification_capacity = capacity.max(1);
+        Self {
+            project: ProjectState::Closed,
+            listener: ListenerState::Stopped,
+            filter_query: String::new(),
+            status_line: "Ready. No project open; listener stopped.".to_string(),
+            notification_capacity,
+            notifications: VecDeque::with_capacity(notification_capacity),
+            dropped_notifications: 0,
+        }
+    }
+
+    /// Returns the configured notification queue capacity.
+    pub const fn notification_capacity(&self) -> usize {
+        self.notification_capacity
+    }
+
+    /// Returns a point-in-time snapshot of workbench state for rendering.
+    pub fn snapshot(&self) -> WorkbenchSnapshot {
+        let empty_history = if self.filter_query.trim().is_empty() {
+            EmptyHistoryReason::NoCapture
+        } else {
+            EmptyHistoryReason::NoMatches
+        };
+        WorkbenchSnapshot {
+            window_title: APP_TITLE,
+            project: self.project,
+            listener: self.listener,
+            filter_query: self.filter_query.clone(),
+            exchange_count: 0,
+            empty_history,
+            detail: DetailStatus::Empty(empty_history),
+            status_line: self.status_line.clone(),
+        }
+    }
+
+    /// Updates the history filter text and returns the resulting snapshot.
+    pub fn set_filter(&mut self, query: impl Into<String>) -> WorkbenchSnapshot {
+        let query = query.into();
+        if query == self.filter_query {
+            return self.snapshot();
+        }
+        self.filter_query = query;
+        let trimmed = self.filter_query.trim();
+        if trimmed.is_empty() {
+            self.status_line = "Filter cleared. No capture yet.".to_string();
+            self.push_notification(CoreNotification::FilterCleared);
+        } else {
+            self.status_line = format!("Filter active: {trimmed} (0 matching exchanges)");
+            self.push_notification(CoreNotification::FilterUpdated {
+                query: trimmed.to_string(),
+            });
+        }
+        self.snapshot()
+    }
+
+    /// Clears the history filter and returns the resulting snapshot.
+    pub fn clear_filter(&mut self) -> WorkbenchSnapshot {
+        self.set_filter("")
+    }
+
+    /// Drains pending notifications and returns the count of any older events
+    /// evicted while the bounded queue was full.
+    pub fn drain_notifications(&mut self) -> NotificationBatch {
+        let notifications = self.notifications.drain(..).collect();
+        let dropped = std::mem::take(&mut self.dropped_notifications);
+        NotificationBatch {
+            notifications,
+            dropped,
+        }
+    }
+
+    fn push_notification(&mut self, notification: CoreNotification) {
+        if self.notifications.len() == self.notification_capacity {
+            self.notifications.pop_front();
+            self.dropped_notifications += 1;
+        }
+        self.notifications.push_back(notification);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_snapshot_reports_idle_headless_baseline() {
+        let mut core = WorkbenchCore::new();
+        let snap = core.snapshot();
+
+        assert_eq!(snap.window_title, APP_TITLE);
+        assert_eq!(snap.project, ProjectState::Closed);
+        assert_eq!(snap.project.label(), "No project open");
+        assert_eq!(snap.listener, ListenerState::Stopped);
+        assert_eq!(snap.listener.label(), "Listener stopped");
+        assert!(snap.filter_query.is_empty());
+        assert_eq!(snap.exchange_count, 0);
+        assert_eq!(snap.empty_history, EmptyHistoryReason::NoCapture);
+        assert_eq!(snap.empty_history.message(), "No capture yet.");
+        assert_eq!(
+            snap.detail,
+            DetailStatus::Empty(EmptyHistoryReason::NoCapture)
+        );
+        assert!(!snap.status_line.is_empty());
+
+        let batch = core.drain_notifications();
+        assert!(batch.notifications.is_empty());
+        assert_eq!(batch.dropped, 0);
+    }
+
+    #[test]
+    fn filter_transitions_distinguish_no_capture_from_no_matches() {
+        let mut core = WorkbenchCore::new();
+
+        let filtered = core.set_filter("method:GET status:200");
+        assert_eq!(filtered.filter_query, "method:GET status:200");
+        assert_eq!(filtered.empty_history, EmptyHistoryReason::NoMatches);
+        assert_eq!(
+            filtered.empty_history.message(),
+            "No exchanges match the filter."
+        );
+        assert_eq!(
+            filtered.detail,
+            DetailStatus::Empty(EmptyHistoryReason::NoMatches)
+        );
+        assert!(filtered.status_line.contains("method:GET status:200"));
+
+        let whitespace = core.set_filter("   ");
+        assert_eq!(whitespace.empty_history, EmptyHistoryReason::NoCapture);
+        assert_eq!(
+            whitespace.detail,
+            DetailStatus::Empty(EmptyHistoryReason::NoCapture)
+        );
+
+        let cleared = core.clear_filter();
+        assert!(cleared.filter_query.is_empty());
+        assert_eq!(cleared.empty_history, EmptyHistoryReason::NoCapture);
+
+        let batch = core.drain_notifications();
+        assert_eq!(batch.dropped, 0);
+        assert_eq!(
+            batch.notifications,
+            vec![
+                CoreNotification::FilterUpdated {
+                    query: "method:GET status:200".to_string(),
+                },
+                CoreNotification::FilterCleared,
+                CoreNotification::FilterCleared,
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_filter_update_emits_no_extra_notification() {
+        let mut core = WorkbenchCore::new();
+        core.set_filter("host:localhost");
+        let _ = core.drain_notifications();
+
+        let snap = core.set_filter("host:localhost");
+        assert_eq!(snap.filter_query, "host:localhost");
+        assert!(core.drain_notifications().notifications.is_empty());
+    }
+
+    #[test]
+    fn notification_queue_is_bounded_and_tracks_dropped_events() {
+        let mut core = WorkbenchCore::with_notification_capacity(2);
+        assert_eq!(core.notification_capacity(), 2);
+
+        core.set_filter("one");
+        core.set_filter("two");
+        core.set_filter("three");
+        core.set_filter("four");
+
+        let batch = core.drain_notifications();
+        assert_eq!(batch.dropped, 2);
+        assert_eq!(
+            batch.notifications,
+            vec![
+                CoreNotification::FilterUpdated {
+                    query: "three".to_string(),
+                },
+                CoreNotification::FilterUpdated {
+                    query: "four".to_string(),
+                },
+            ]
+        );
+
+        let empty = core.drain_notifications();
+        assert!(empty.notifications.is_empty());
+        assert_eq!(empty.dropped, 0);
+    }
+
+    #[test]
+    fn zero_notification_capacity_clamps_to_at_least_one() {
+        let mut core = WorkbenchCore::with_notification_capacity(0);
+        assert_eq!(core.notification_capacity(), 1);
+        core.set_filter("alpha");
+        core.set_filter("beta");
+
+        let batch = core.drain_notifications();
+        assert_eq!(batch.dropped, 1);
+        assert_eq!(
+            batch.notifications,
+            vec![CoreNotification::FilterUpdated {
+                query: "beta".to_string(),
+            }]
+        );
+    }
+}

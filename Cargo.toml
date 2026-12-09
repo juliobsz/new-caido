@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/workbench-core",
+    "crates/workbench-desktop",
+]
+# Keep the M0.1 desktop trial independent so its measured revision (0565ebf),
+# synthetic fixture and lockfile remain reproducible for M4 regression checks.
+exclude = [
+    "trial/m0-desktop",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+workbench-core = { path = "crates/workbench-core" }
+# Pin GPUI Kit and its matching gpui-pre 0.3.15 stack per ADR 0001.
+# Preserves the M0.1 trial feature set (X11 on Linux; Wayland stays unverified).
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "x11"] }
