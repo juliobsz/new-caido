@@ -4,11 +4,6 @@ members = [
     "crates/workbench-core",
     "crates/workbench-desktop",
 ]
-# Keep the M0.1 desktop trial independent so its measured revision (0565ebf),
-# synthetic fixture and lockfile remain reproducible for M4 regression checks.
-exclude = [
-    "trial/m0-desktop",
-]
 
 [workspace.package]
 version = "0.0.0"

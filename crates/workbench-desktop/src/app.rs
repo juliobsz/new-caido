@@ -325,7 +325,15 @@ impl Render for WorkbenchView {
                                 viewport.width.as_f32(),
                                 viewport.height.as_f32(),
                             );
-                            cx.defer(|cx| cx.quit());
+                            // Quit from a foreground task rather than `cx.defer`: `open_window`
+                            // paints the first frame synchronously inside `on_finish_launching`,
+                            // before Linux's `calloop::EventLoop::run` starts and clears its
+                            // `stop` flag. A foreground task runs once the event loop is active
+                            // on every platform.
+                            cx.spawn(async move |cx| {
+                                cx.update(|cx| cx.quit());
+                            })
+                            .detach();
                         }
                     },
                 )

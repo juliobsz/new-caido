@@ -2,7 +2,7 @@
 
 Slice **M0.1 Desktop trial** from the [implementation plan](../../docs/implementation-plan.md), measured against the [M0 qualification](../../docs/specs/desktop.md#m0-qualification). Builder: Opus 5.5 (dispatch `m01-trial-36f6396-opus-01`), base `main@36f6396`.
 
-**Measured code:** `trial/m0-desktop/src`, `Cargo.toml` and `Cargo.lock` are unchanged since `0565ebf5ecf7e9134b9ef31063c249c7cf04570f`. Every 600 s run and every interaction run below used a binary built from that source. Later commits change only scripts, workflows, this report and evidence. Any change to measured code requires rerunning the 600 s qualification. The `M0.1 desktop trial` workflow repeats it automatically on such a push.
+**Measured code:** Every 600 s run and every interaction run below used a binary built from the M0.1 trial crate at commit `0565ebf5ecf7e9134b9ef31063c249c7cf04570f` (`trial/m0-desktop/src`, `Cargo.toml` and `Cargo.lock`, preserved in Git history at merge commit `47bee6d`). In M0.2, the throwaway trial crate, interaction scripts and `M0.1 desktop trial` / `M0.1 interaction evidence` workflows were retired; this report and [`evidence/`](evidence) remain as [ADR 0001](../../docs/adr/0001-desktop-first.md) evidence, and the deterministic synthetic fixture was carried forward into [`crates/workbench-core/src/fixture.rs`](../../crates/workbench-core/src/fixture.rs).
 
 **Stack:** GPUI Kit `=0.12.0`, which pins GPUI as `gpui-pre =0.3.15` and `gpui_platform =0.3.15`, with AccessKit 0.25, `accesskit_windows` 0.35 and `accesskit_macos` 0.27. Rust 1.100.1. All runs use release builds.
 
@@ -141,6 +141,4 @@ These remain open after the adoption decision. They carry into the release acces
 | [`evidence/interaction/windows/`](evidence/interaction/windows) | The same run: NVDA speech, NVDA and Narrator smoke results, scale screenshots and reports. Also an excerpt of a silent NVDA run, [48177532941](https://github.com/juliobsz/new-caido/actions/runs/48177532941). |
 | [`evidence/interaction/macos/`](evidence/interaction/macos) | Run [48188271494](https://github.com/juliobsz/new-caido/actions/runs/48188271494) at `a705aff`, code `0565ebf`: VoiceOver phrases with AX focus per step, and display modes |
 
-The interaction scripts are [`linux-orca-hidpi.sh`](scripts/linux-orca-hidpi.sh), [`windows-nvda-hidpi.ps1`](scripts/windows-nvda-hidpi.ps1), [`windows-keyboard-uia-smoke.ps1`](scripts/windows-keyboard-uia-smoke.ps1), [`macos-voiceover.mjs`](scripts/macos-voiceover.mjs) and [`macos-hidpi.sh`](scripts/macos-hidpi.sh). The [interaction workflow](../../.github/workflows/m0-desktop-interaction.yml) runs them.
-
-Reproduce with the commands in the [README](README.md).
+The retired M0.1 trial crate, interaction scripts (`linux-orca-hidpi.sh`, `windows-nvda-hidpi.ps1`, `windows-keyboard-uia-smoke.ps1`, `macos-voiceover.mjs`, `macos-hidpi.sh`) and trial workflows remain in Git history at `47bee6d` (measured source `0565ebf`). The deterministic release fixture is maintained in [`crates/workbench-core/src/fixture.rs`](../../crates/workbench-core/src/fixture.rs).

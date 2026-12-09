@@ -1,8 +1,11 @@
 //! Headless core library for the HTTP inspection workbench.
 //!
-//! This crate owns UI-independent domain state and notifications and must stay
+//! This crate owns UI-independent domain state, notifications and the
+//! deterministic synthetic release fixture ([`fixture`]), and must stay
 //! runnable in test and future CLI processes with no windowing or display
 //! server. Project persistence and HTTP/HTTPS capture are added in later slices.
+
+pub mod fixture;
 
 use std::collections::VecDeque;
 
