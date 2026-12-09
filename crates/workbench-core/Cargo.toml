@@ -10,6 +10,15 @@ description = "Headless core library for the HTTP inspection workbench."
 # (ADR 0002). Default features are off: no statement cache or wasm backend.
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup"] }
 
+# Async socket/task runtime and standard HTTP/1.1 handling (docs/specs/capture.md).
+bytes = "1.12.2"
+http = "1.6.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", default-features = false, features = ["http1", "client", "server"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+
 # Process-owned record locks and `statfs` mount flags (see `project::storage`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

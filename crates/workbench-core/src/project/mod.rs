@@ -370,6 +370,15 @@ impl ProjectReader {
         )
     }
 
+    /// Reads summaries for specific exchange IDs without loading headers or
+    /// body chunks.
+    pub fn read_exchange_summaries(
+        &self,
+        ids: &[ExchangeId],
+    ) -> Result<Vec<ExchangeSummary>, ProjectError> {
+        exchange::read_exchange_summaries(&self.conn, &self.info.path, ids, &self.counters)
+    }
+
     pub fn read_exchange(&self, exchange_id: ExchangeId) -> Result<ExchangeDetail, ProjectError> {
         exchange::read_exchange(&self.conn, &self.info.path, exchange_id, &self.counters)
     }
@@ -540,22 +549,26 @@ impl Project {
     ///
     /// [`close`]: Self::close
     pub fn open_reader(&self) -> Result<ProjectReader, ProjectError> {
+        Self::open_reader_for_info(&self.info)
+    }
+
+    pub(crate) fn open_reader_for_info(info: &ProjectInfo) -> Result<ProjectReader, ProjectError> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_EXRESCODE;
-        let conn = Connection::open_with_flags(&self.info.path, flags)
-            .map_err(|err| ProjectError::sqlite(&self.info.path, err))?;
-        persist_wal(&conn, &self.info.path)?;
-        set_checkpoint_on_close(&conn, false, &self.info.path)?;
+        let conn = Connection::open_with_flags(&info.path, flags)
+            .map_err(|err| ProjectError::sqlite(&info.path, err))?;
+        persist_wal(&conn, &info.path)?;
+        set_checkpoint_on_close(&conn, false, &info.path)?;
         conn.execute_batch(
             "PRAGMA query_only = ON;
              PRAGMA temp_store = MEMORY;
              PRAGMA busy_timeout = 5000;",
         )
-        .map_err(|err| ProjectError::sqlite(&self.info.path, err))?;
+        .map_err(|err| ProjectError::sqlite(&info.path, err))?;
         Ok(ProjectReader {
             conn,
-            info: self.info.clone(),
+            info: info.clone(),
             counters: ReadCounters::default(),
         })
     }
@@ -655,6 +668,15 @@ impl Project {
             cursor_seq,
             &self.counters,
         )
+    }
+
+    /// Reads summaries for specific exchange IDs without loading headers or
+    /// body chunks.
+    pub fn read_exchange_summaries(
+        &self,
+        ids: &[ExchangeId],
+    ) -> Result<Vec<ExchangeSummary>, ProjectError> {
+        exchange::read_exchange_summaries(&self.conn, &self.info.path, ids, &self.counters)
     }
 
     /// Reads exchange metadata, request revision and optional response revision

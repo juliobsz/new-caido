@@ -53,7 +53,7 @@ pub(super) enum BodyView {
 /// Browse state of the open project.
 pub(super) struct Browse {
     pub(super) session: BrowseSession,
-    history_reader: SharedReader,
+    pub(super) history_reader: SharedReader,
     detail_reader: SharedReader,
     detail_task: Option<Task<()>>,
     window_task: Option<Task<()>>,
@@ -81,7 +81,7 @@ impl Browse {
 
 /// Runs `read` on `reader` off the UI thread, returning `None` if the reader
 /// was closed first.
-async fn run_read<T: Send + 'static>(
+pub(super) async fn run_read<T: Send + 'static>(
     executor: BackgroundExecutor,
     reader: SharedReader,
     read: impl FnOnce(&ProjectReader) -> T + Send + 'static,
@@ -350,6 +350,9 @@ impl WorkbenchView {
                     browse.pending_row = None;
                     this.select_row(row, cx);
                 }
+                if request.page == 0 {
+                    this.maybe_spawn_live_refresh(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -417,7 +420,7 @@ impl WorkbenchView {
         }
     }
 
-    fn spawn_detail(&mut self, request: DetailRequest, cx: &mut Context<Self>) {
+    pub(super) fn spawn_detail(&mut self, request: DetailRequest, cx: &mut Context<Self>) {
         let Some(browse) = self.browse.as_mut() else {
             return;
         };
@@ -1133,7 +1136,7 @@ pub(super) fn history_top_row(handle: &UniformListScrollHandle) -> usize {
 // --- smoke evidence ------------------------------------------------------------
 
 /// Polls `view` every few milliseconds until `done` holds or `limit` passes.
-async fn wait_until(
+pub(super) async fn wait_until(
     view: &WeakEntity<WorkbenchView>,
     cx: &mut AsyncApp,
     limit: Duration,

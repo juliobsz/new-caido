@@ -1,7 +1,9 @@
 //! GPUI workbench window backed by `workbench-core`: project lifecycle,
-//! paged history table and request/response inspector.
+//! explicit loopback HTTP/1.1 capture, paged history table and request/response
+//! inspector.
 
 mod browse;
+mod capture;
 #[cfg(test)]
 mod tests;
 
@@ -9,12 +11,14 @@ use crate::StartupProject;
 use browse::{BodyView, Browse};
 use gpui_kit::{prelude::*, *};
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 use workbench_core::project::PROJECT_FILE_EXTENSION;
 use workbench_core::{
-    CoreNotification, ProjectAction, ProjectState, WorkbenchCore, WorkbenchSnapshot,
+    CoreNotification, DEFAULT_LISTEN_ADDR, ExchangeId, ProjectAction, ProjectState, WorkbenchCore,
+    WorkbenchSnapshot,
 };
 
 actions!(
@@ -23,10 +27,13 @@ actions!(
         FocusFilter,
         FocusHistory,
         FocusDetail,
+        FocusListenerAddr,
         CycleFocus,
         CycleFocusBack,
         ClearFilter,
         FilterBackspace,
+        ListenerAddrBackspace,
+        ToggleCapture,
         NewProject,
         OpenProject,
         CloseProject,
@@ -66,6 +73,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", CycleFocusBack, None),
         KeyBinding::new("escape", ClearFilter, Some("Filter")),
         KeyBinding::new("backspace", FilterBackspace, Some("Filter")),
+        KeyBinding::new("backspace", ListenerAddrBackspace, Some("ListenerAddr")),
+        KeyBinding::new("enter", ToggleCapture, Some("ListenerAddr")),
+        KeyBinding::new("enter", ToggleCapture, Some("ListenerButton")),
+        KeyBinding::new("space", ToggleCapture, Some("ListenerButton")),
+        KeyBinding::new("ctrl-shift-c", ToggleCapture, None),
+        KeyBinding::new("ctrl-shift-l", FocusListenerAddr, None),
         KeyBinding::new("ctrl-n", NewProject, None),
         KeyBinding::new("ctrl-o", OpenProject, None),
         KeyBinding::new("ctrl-shift-w", CloseProject, None),
@@ -93,12 +106,21 @@ pub fn bind_keys(cx: &mut App) {
 pub struct WorkbenchView {
     core: WorkbenchCore,
     snapshot: WorkbenchSnapshot,
+    listener_addr_focus: FocusHandle,
+    listener_btn_focus: FocusHandle,
     filter_focus: FocusHandle,
     /// Retry button of the history failure banner, between the filter and
     /// the history in the Tab order while a page read has failed.
     retry_focus: FocusHandle,
     history_focus: FocusHandle,
     detail_focus: FocusHandle,
+    /// Editable loopback bind address (`127.0.0.1:8080`, `[::1]:8080`, etc.).
+    listener_addr_input: String,
+    /// Foreground watcher waking on committed capture events.
+    capture_wake_task: Option<Task<()>>,
+    /// Coalesced live history refresh state.
+    live_refresh_needed: bool,
+    pending_updated_ids: HashSet<ExchangeId>,
     /// History and detail of the open project.
     browse: Option<Browse>,
     /// Why the open project's history cannot be read, if it cannot.
@@ -112,6 +134,7 @@ pub struct WorkbenchView {
     body_cursor: usize,
     body_anchor: Option<usize>,
     smoke_launch: bool,
+    smoke_capture: bool,
     /// History row the smoke launch selects after paging the history.
     smoke_row: usize,
     smoke_completed: Rc<Cell<bool>>,
@@ -127,6 +150,7 @@ pub struct WorkbenchView {
 impl WorkbenchView {
     pub fn new(
         smoke_launch: bool,
+        smoke_capture: bool,
         smoke_row: usize,
         startup: Option<StartupProject>,
         window: &mut Window,
@@ -134,19 +158,28 @@ impl WorkbenchView {
     ) -> Self {
         let core = WorkbenchCore::new();
         let snapshot = core.snapshot();
-        let filter_focus = cx.focus_handle().tab_index(0).tab_stop(true);
-        let retry_focus = cx.focus_handle().tab_index(1).tab_stop(true);
-        let history_focus = cx.focus_handle().tab_index(2).tab_stop(true);
-        let detail_focus = cx.focus_handle().tab_index(3).tab_stop(true);
+        // Keep `retry_focus` immediately before `history_focus` in Tab order.
+        let listener_addr_focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        let listener_btn_focus = cx.focus_handle().tab_index(1).tab_stop(true);
+        let filter_focus = cx.focus_handle().tab_index(2).tab_stop(true);
+        let retry_focus = cx.focus_handle().tab_index(3).tab_stop(true);
+        let history_focus = cx.focus_handle().tab_index(4).tab_stop(true);
+        let detail_focus = cx.focus_handle().tab_index(5).tab_stop(true);
         window.focus(&history_focus, cx);
 
         let mut this = Self {
             core,
             snapshot,
+            listener_addr_focus,
+            listener_btn_focus,
             filter_focus,
             retry_focus,
             history_focus,
             detail_focus,
+            listener_addr_input: DEFAULT_LISTEN_ADDR.to_string(),
+            capture_wake_task: None,
+            live_refresh_needed: false,
+            pending_updated_ids: HashSet::new(),
             browse: None,
             browse_error: None,
             next_session: 0,
@@ -156,6 +189,7 @@ impl WorkbenchView {
             body_cursor: 0,
             body_anchor: None,
             smoke_launch,
+            smoke_capture,
             smoke_row,
             smoke_completed: Rc::new(Cell::new(false)),
             startup_pending: false,
@@ -265,7 +299,10 @@ impl WorkbenchView {
     /// background executor, and then the app quits. A failed close still
     /// quits; dropping the handle has released the claim by then.
     fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.core.project_busy() && self.core.project_info().is_none() {
+        if !self.core.project_busy()
+            && !self.core.listener_busy()
+            && self.core.project_info().is_none()
+        {
             return true;
         }
         if !self.quit_requested {
@@ -275,14 +312,15 @@ impl WorkbenchView {
         false
     }
 
-    /// Advances a deferred quit after each finished project action.
-    fn continue_quit(&mut self, cx: &mut Context<Self>) {
+    /// Advances a deferred quit after each finished project or listener action.
+    pub(super) fn continue_quit(&mut self, cx: &mut Context<Self>) {
         if !self.quit_requested {
             return;
         }
-        if self.core.project_busy() {
+        if self.core.project_busy() || self.core.listener_busy() {
             self.report(
-                "Closing the window after the running project action finishes…".to_string(),
+                "Closing the window after the running project/listener action finishes…"
+                    .to_string(),
                 cx,
             );
         } else if self.core.project_info().is_some() {
@@ -297,14 +335,19 @@ impl WorkbenchView {
     /// project action until this one finishes, while the window keeps
     /// rendering and handling input.
     ///
-    /// The history and detail readers of the previous project are closed
-    /// first, on the same background task, after any read in flight ends.
+    /// Any active capture listener is stopped and flushed by `ProjectJob::run`
+    /// before closing the project. The history and detail readers of the
+    /// previous project are closed first, on the same background task, after
+    /// any read in flight ends.
     fn start_project_job(&mut self, action: ProjectAction, cx: &mut Context<Self>) {
         let job = self.core.begin_project_job(action);
         self.refresh(cx);
         let Ok(job) = job else {
             return;
         };
+        self.capture_wake_task = None;
+        self.live_refresh_needed = false;
+        self.pending_updated_ids.clear();
         let readers = self.browse.take().map(|b| b.readers()).unwrap_or_default();
         self.browse_error = None;
         let work = cx.background_executor().spawn(async move {
@@ -333,7 +376,7 @@ impl WorkbenchView {
         .detach();
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.snapshot = self.core.snapshot();
         self.consume_notifications();
         cx.notify();
@@ -358,17 +401,34 @@ impl WorkbenchView {
 
     fn consume_notifications(&mut self) {
         let batch = self.core.drain_notifications();
-        if let Some(last) = batch.notifications.last() {
-            match last {
+        let active_project = self.core.project_info().map(|info| info.id.clone());
+        for notification in &batch.notifications {
+            match notification {
+                CoreNotification::ExchangeRecorded { project_id, .. }
+                    if active_project.as_ref() == Some(project_id) =>
+                {
+                    self.live_refresh_needed = true;
+                }
+                CoreNotification::ExchangeUpdated {
+                    project_id,
+                    exchange_id,
+                } if active_project.as_ref() == Some(project_id) => {
+                    self.live_refresh_needed = true;
+                    self.pending_updated_ids.insert(*exchange_id);
+                }
                 CoreNotification::FilterUpdated { .. }
                 | CoreNotification::FilterCleared
                 | CoreNotification::ProjectOpened { .. }
                 | CoreNotification::ProjectClosed { .. }
                 | CoreNotification::ExchangeRecorded { .. }
-                | CoreNotification::ExchangeUpdated { .. } => {}
+                | CoreNotification::ExchangeUpdated { .. }
+                | CoreNotification::ListenerStarted { .. }
+                | CoreNotification::ListenerStopped { .. }
+                | CoreNotification::ListenerFailed { .. } => {}
             }
         }
         if batch.dropped > 0 {
+            self.live_refresh_needed = true;
             self.snapshot.status_line = format!(
                 "{} ({} earlier updates collapsed)",
                 self.snapshot.status_line, batch.dropped
@@ -397,9 +457,11 @@ impl Render for WorkbenchView {
             ""
         };
         let status_text = format!(
-            "{}{retry_hint} · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle · Up/Down select",
+            "{}{retry_hint} · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle · Up/Down select",
             self.snapshot.status_line
         );
+        let listener_controls = self.render_listener_controls(window, cx);
+        let listener_error = self.render_listener_error();
         let history_failure = self.render_history_failure(window, cx);
         let project_open = matches!(self.snapshot.project, ProjectState::Open(_));
         let project_label = self.snapshot.project.label();
@@ -419,6 +481,13 @@ impl Render for WorkbenchView {
                 cx.listener(|this, _: &FocusHistory, w, cx| w.focus(&this.history_focus, cx)),
             )
             .on_action(cx.listener(|this, _: &FocusDetail, w, cx| w.focus(&this.detail_focus, cx)))
+            .on_action(cx.listener(|this, _: &FocusListenerAddr, w, cx| {
+                w.focus(&this.listener_addr_focus, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ListenerAddrBackspace, _w, cx| {
+                this.listener_addr_backspace(cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCapture, _w, cx| this.toggle_capture(cx)))
             .on_action(cx.listener(|_, _: &CycleFocus, w, cx| w.focus_next(cx)))
             .on_action(cx.listener(|_, _: &CycleFocusBack, w, cx| w.focus_prev(cx)))
             .on_action(cx.listener(|this, _: &NewProject, _w, cx| this.prompt_new_project(cx)))
@@ -441,7 +510,8 @@ impl Render for WorkbenchView {
                     .role(Role::Toolbar)
                     .aria_label("Project and listener")
                     .flex()
-                    .gap_4()
+                    .items_center()
+                    .gap_3()
                     .px_3()
                     .py_1()
                     .bg(rgb(0x181825))
@@ -470,13 +540,7 @@ impl Render for WorkbenchView {
                             .on_click(cx.listener(|this, _, _w, cx| this.close_project(cx))),
                         )
                     })
-                    .child(
-                        div()
-                            .id("listener-status")
-                            .role(Role::Status)
-                            .aria_label(self.snapshot.listener.label())
-                            .child(self.snapshot.listener.label()),
-                    )
+                    .child(listener_controls)
                     .child(div().text_color(rgb(0x9399b2)).child(match &self.browse {
                         Some(b) if !b.session.exhausted() => format!(
                             "{} exchanges · {} paged",
@@ -486,6 +550,7 @@ impl Render for WorkbenchView {
                         _ => format!("{} exchanges", self.snapshot.exchange_count),
                     })),
             )
+            .children(listener_error)
             .child(
                 div()
                     .flex()
@@ -732,15 +797,20 @@ impl Render for WorkbenchView {
                                     // A failed startup action leaves nothing open.
                                     std::process::exit(1);
                                 }
-                                let browse_row = view
+                                let smoke_mode = view
                                     .read_with(cx, |this, _| {
-                                        this.core.project_info().map(|_| this.smoke_row)
+                                        this.core
+                                            .project_info()
+                                            .map(|_| (this.smoke_capture, this.smoke_row))
                                     })
                                     .ok()
                                     .flatten();
-                                if let Some(row) = browse_row {
-                                    let (lines, ok) =
-                                        browse::smoke_browse(view.clone(), row, cx).await;
+                                if let Some((do_capture, row)) = smoke_mode {
+                                    let (lines, ok) = if do_capture {
+                                        capture::smoke_capture(view.clone(), cx).await
+                                    } else {
+                                        browse::smoke_browse(view.clone(), row, cx).await
+                                    };
                                     for line in lines {
                                         eprintln!("workbench-desktop: {line}");
                                     }
