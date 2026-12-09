@@ -12,9 +12,9 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
 use super::{
-    ProjectError, ProjectInfo, ProjectReader, SCHEMA_V1, SCHEMA_V2_EXTENSIONS,
-    SCHEMA_V3_EXTENSIONS, check_format, read_info, sidecar, storage, validate_schema,
-    validation_connection,
+    PROJECT_FORMAT_VERSION, ProjectError, ProjectInfo, ProjectReader, SCHEMA_V1,
+    SCHEMA_V2_EXTENSIONS, SCHEMA_V3_EXTENSIONS, SCHEMA_V4_EXTENSIONS, check_format, read_info,
+    sidecar, storage, validate_schema, validation_connection,
 };
 
 const COMPANIONS: [&str; 4] = ["-wal", "-shm", "-journal", storage::LOCK_SUFFIX];
@@ -256,14 +256,15 @@ impl Drop for Stage {
 fn verify_columns(conn: &Connection, version: u32, display: &Path) -> Result<(), ProjectError> {
     let sql = |err| ProjectError::sqlite(display, err);
     let reference = Connection::open_in_memory().map_err(sql)?;
-    for (introduced, ddl) in [
-        (1, SCHEMA_V1),
-        (2, SCHEMA_V2_EXTENSIONS),
-        (3, SCHEMA_V3_EXTENSIONS),
-    ] {
-        if introduced <= version {
-            reference.execute_batch(ddl).map_err(sql)?;
-        }
+    // A format bump must also supply the corresponding snapshot reference.
+    const DDL: [&str; PROJECT_FORMAT_VERSION as usize] = [
+        SCHEMA_V1,
+        SCHEMA_V2_EXTENSIONS,
+        SCHEMA_V3_EXTENSIONS,
+        SCHEMA_V4_EXTENSIONS,
+    ];
+    for ddl in DDL.iter().take(version as usize) {
+        reference.execute_batch(ddl).map_err(sql)?;
     }
     let columns = |db: &Connection| -> rusqlite::Result<BTreeSet<(String, String, String, i64)>> {
         db.prepare(

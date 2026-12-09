@@ -2049,3 +2049,58 @@ fn restore_rejects_a_sqlite_valid_file_with_an_unusable_project_schema() {
     assert_eq!(fs::read(&backup).unwrap(), before);
     assert!(!target.exists());
 }
+
+#[test]
+fn v4_backup_and_restore_refuse_missing_or_malformed_annotation_tables() {
+    for (case, damage) in [
+        ("missing", "DROP TABLE exchange_annotations"),
+        (
+            "renamed-note",
+            "ALTER TABLE exchange_annotations RENAME COLUMN note TO lost_note",
+        ),
+        (
+            "missing-key",
+            "ALTER TABLE exchange_annotations RENAME TO old_annotations;
+                         CREATE TABLE exchange_annotations (exchange_id INTEGER, color TEXT,
+                             note TEXT NOT NULL, updated_at_ms INTEGER NOT NULL) STRICT;
+                         DROP TABLE old_annotations",
+        ),
+    ] {
+        let dir = TempDir::new(case);
+        let source = dir.join("source");
+        let project = Project::create(&source).unwrap();
+        let standalone = dir.join("standalone");
+        let reader = project.open_reader().unwrap();
+        reader.backup_to(&standalone).unwrap();
+
+        // Both files remain physically valid SQLite databases. One source
+        // stays open in WAL mode; the other is a standalone restore input.
+        for path in [&source, &standalone] {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch(damage).unwrap();
+            assert_eq!(
+                db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok"
+            );
+        }
+        let new_backup = dir.join("new-backup");
+        let restored = dir.join("restored");
+        let before = fs::read(&standalone).unwrap();
+        let backup_result = reader.backup_to(&new_backup);
+        let restore_result = workbench_core::restore_backup(&standalone, &restored);
+        assert!(
+            matches!(backup_result, Err(ProjectError::NotAProject { .. })),
+            "{case}: {backup_result:?}"
+        );
+        assert!(
+            matches!(restore_result, Err(ProjectError::NotAProject { .. })),
+            "{case}: {restore_result:?}"
+        );
+        assert!(
+            !new_backup.exists() && !restored.exists(),
+            "{case} was published"
+        );
+        assert_eq!(fs::read(&standalone).unwrap(), before);
+    }
+}
