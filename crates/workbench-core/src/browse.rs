@@ -62,6 +62,8 @@ pub struct PageRequest {
     pub limit: usize,
     pub filter: HistoryFilter,
     response_watermark: Option<i64>,
+    /// Paging epoch of the session; a requery discards older pages.
+    epoch: u64,
 }
 
 /// A page and the response revision bound used to determine its membership.
@@ -102,6 +104,8 @@ pub struct LiveRefreshRequest {
     pub refresh_ids: Vec<ExchangeId>,
     pub filter: HistoryFilter,
     checked_response: Option<i64>,
+    /// Paging epoch of the session; a requery discards older refreshes.
+    epoch: u64,
 }
 
 /// Summaries returned by [`LiveRefreshRequest::run`].
@@ -370,6 +374,9 @@ pub struct BrowseSession {
     high_water: Option<i64>,
     response_watermark: Option<i64>,
     checked_response: Option<i64>,
+    /// Incremented by [`BrowseSession::requery`] so page and live results
+    /// read before it are discarded while detail reads stay current.
+    page_epoch: u64,
     exhausted: bool,
     appending: Option<PageRequest>,
     refilling: Vec<PageRequest>,
@@ -405,6 +412,33 @@ impl BrowseSession {
         browse
     }
 
+    /// Reads the same filter's history again from the newest row, keeping
+    /// the selection, its loaded detail and body window, and any detail or
+    /// window read in flight. Used when an older exchange's late response
+    /// changes which rows match. Page and live results read before the
+    /// requery are discarded. Request the first page with
+    /// [`next_page_request`](Self::next_page_request).
+    pub fn requery(&mut self) {
+        self.page_epoch += 1;
+        self.live.clear();
+        self.live_seq.clear();
+        self.live_high_water = None;
+        self.live_in_flight = None;
+        self.pages.clear();
+        self.paged_row_count = 0;
+        self.paged_index.clear();
+        self.high_water = None;
+        self.response_watermark = None;
+        self.checked_response = None;
+        self.exhausted = false;
+        self.appending = None;
+        self.refilling.clear();
+        self.append_error = None;
+        self.viewport = 0..0;
+        // Found again when its page is read.
+        self.selected_row = None;
+    }
+
     /// Like [`new`](Self::new) with an explicit bound on resident pages
     /// (at least 2).
     pub fn with_residency(
@@ -429,6 +463,7 @@ impl BrowseSession {
             high_water: None,
             response_watermark: None,
             checked_response: None,
+            page_epoch: 0,
             exhausted: false,
             appending: None,
             refilling: Vec::new(),
@@ -472,6 +507,7 @@ impl BrowseSession {
             limit: self.page_size,
             filter: self.filter.clone(),
             response_watermark: self.response_watermark,
+            epoch: self.page_epoch,
         };
         self.appending = Some(request.clone());
         Some(request)
@@ -505,6 +541,7 @@ impl BrowseSession {
                         limit: self.page_size,
                         filter: self.filter.clone(),
                         response_watermark: self.response_watermark,
+                        epoch: self.page_epoch,
                     };
                     self.refilling.push(request.clone());
                     requests.push(request);
@@ -547,6 +584,7 @@ impl BrowseSession {
                 limit: self.page_size,
                 filter: self.filter.clone(),
                 response_watermark: self.response_watermark,
+                epoch: self.page_epoch,
             };
             self.refilling.push(request.clone());
             requests.push(request);
@@ -701,6 +739,7 @@ impl BrowseSession {
             filter: self.filter.clone(),
             refresh_ids,
             checked_response: self.checked_response,
+            epoch: self.page_epoch,
         };
         self.live_in_flight = Some(request.clone());
         Some(request)
@@ -846,6 +885,11 @@ impl BrowseSession {
     /// this session's pages, including refetches of page 0.
     pub const fn high_water(&self) -> Option<i64> {
         self.high_water
+    }
+
+    /// Number of [`requery`](Self::requery) calls in this session.
+    pub const fn page_epoch(&self) -> u64 {
+        self.page_epoch
     }
 
     /// Highest sequence seen across paged history and live arrivals.

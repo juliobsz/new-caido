@@ -67,6 +67,9 @@ pub(super) struct Browse {
     pub(super) detail_stats: ReadStats,
     /// Row to select once its page is read again.
     pending_row: Option<usize>,
+    /// Exchange at the top of the viewport before a membership requery, and
+    /// its row then; scrolled back to once its page is read again.
+    scroll_anchor: Option<(ExchangeId, usize)>,
     /// Pages an explicit retry is reading, and the failures among those
     /// already read; the status line reports the outcome once all are read.
     retry_pages: Vec<usize>,
@@ -138,6 +141,7 @@ impl WorkbenchView {
             history_stats: ReadStats::default(),
             detail_stats: ReadStats::default(),
             pending_row: None,
+            scroll_anchor: None,
             retry_pages: Vec::new(),
             retry_failures: Vec::new(),
             retry_total: 0,
@@ -168,6 +172,7 @@ impl WorkbenchView {
             self.history_filter.clone(),
         );
         browse.pending_row = None;
+        browse.scroll_anchor = None;
         browse.retry_pages.clear();
         browse.retry_failures.clear();
         browse.detail_task = None;
@@ -191,6 +196,63 @@ impl WorkbenchView {
             self.spawn_page(request, cx);
         }
         self.check_filtered_selection(cx);
+    }
+
+    /// Reads the filtered history again after a late response changed which
+    /// rows match. Unlike a filter change, the selection, its detail and body
+    /// window (with any read in flight), the body cursor and the exchange at
+    /// the top of the viewport are kept; pages are read down to that exchange
+    /// to restore the scroll position.
+    pub(super) fn requery_filtered_history(&mut self, cx: &mut Context<Self>) {
+        let top = history_top_row(&self.list_scroll);
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        browse.scroll_anchor = (top > 0)
+            .then(|| browse.session.row(top).map(|row| (row.id, top)))
+            .flatten();
+        browse.session.requery();
+        browse.pending_row = None;
+        browse.retry_pages.clear();
+        browse.retry_failures.clear();
+        browse.retry_total = 0;
+        // An old refresh may already have consumed capture notifications.
+        self.live_refresh_needed = true;
+        if let Some(request) = self
+            .browse
+            .as_mut()
+            .and_then(|b| b.session.next_page_request())
+        {
+            self.spawn_page(request, cx);
+        }
+        self.check_filtered_selection(cx);
+    }
+
+    /// Scrolls back to the requery anchor once its row is read, reading the
+    /// next page while it is still below the loaded rows.
+    fn restore_scroll_anchor(&mut self, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        let Some((id, fallback)) = browse.scroll_anchor else {
+            return;
+        };
+        let session = &mut browse.session;
+        if let Some(row) = session.row_of(id) {
+            browse.scroll_anchor = None;
+            self.list_scroll
+                .scroll_to_item_strict(row, ScrollStrategy::Top);
+        } else if session.exhausted() || session.append_error().is_some() {
+            // The anchor no longer matches; keep the same depth instead.
+            browse.scroll_anchor = None;
+            let count = session.row_count();
+            if count > 0 {
+                self.list_scroll
+                    .scroll_to_item_strict(fallback.min(count - 1), ScrollStrategy::Top);
+            }
+        } else if let Some(request) = session.next_page_request() {
+            self.spawn_page(request, cx);
+        }
     }
 
     pub(super) fn check_filtered_selection(&mut self, cx: &mut Context<Self>) {
@@ -460,6 +522,7 @@ impl WorkbenchView {
                     browse.pending_row = None;
                     this.select_row(row, cx);
                 }
+                this.restore_scroll_anchor(cx);
                 if page == 0 {
                     this.maybe_spawn_live_refresh(cx);
                 }
