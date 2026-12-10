@@ -33,9 +33,10 @@ use tokio::task::JoinSet;
 use crate::project::{
     BodyCaptureLayer, BodyId, ConnectionId, ConnectionState, ErrorCategory, ExchangeId,
     FinishExchange, FinishMessage, HeaderFidelity, HeaderField, NewBody, NewConnection, NewRequest,
-    NewResponse, RevisionId, TerminalOutcome,
+    NewResponse, RevisionId, StartedExchange, TerminalOutcome,
 };
 
+use super::client::{ClientConn, HalfCloseIo, PendingExchange, SharedTcp};
 use super::writer::CaptureWriter;
 
 pub(super) const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -296,7 +297,9 @@ async fn handle_client_connection(
         Err(_) => return,
     };
 
-    let io = TokioIo::new(stream);
+    let (shared, tcp) = SharedTcp::new(stream);
+    let client = ClientConn::new(tcp);
+    let io = TokioIo::new(HalfCloseIo::new(shared, Arc::clone(&client)));
     // Set once a CONNECT hands this connection to an opaque tunnel, which then
     // owns finishing the connection record.
     let tunneled = Arc::new(AtomicBool::new(false));
@@ -305,11 +308,12 @@ async fn handle_client_connection(
     let service = service_fn(move |req: Request<Incoming>| {
         let req_ctx = Arc::clone(&svc_ctx);
         let req_tunneled = Arc::clone(&svc_tunneled);
-        async move {
-            Ok::<_, std::convert::Infallible>(
-                handle_request(req, conn_id, peer_addr, &req_tunneled, req_ctx).await,
-            )
-        }
+        let req_client = Arc::clone(&client);
+        let method = req.method().clone();
+        let served = serve_request(&client, &method, async move {
+            handle_request(req, conn_id, peer_addr, &req_tunneled, req_ctx, &req_client).await
+        });
+        async move { Ok::<_, std::convert::Infallible>(served.await) }
     });
 
     let mut conn = Box::pin(
@@ -510,6 +514,7 @@ async fn handle_request(
     peer: SocketAddr,
     tunneled: &AtomicBool,
     ctx: Arc<ServerContext>,
+    client: &Arc<ClientConn>,
 ) -> Response<CaptureBody> {
     if *ctx.shutdown_rx.borrow() || ctx.writer.is_failed() {
         return plain_response(
@@ -519,7 +524,7 @@ async fn handle_request(
     }
 
     if *req.method() == Method::CONNECT {
-        return super::tunnel::handle_connect(req, conn_id, peer, tunneled, ctx).await;
+        return super::tunnel::handle_connect(req, conn_id, peer, tunneled, ctx, client).await;
     }
 
     let target = match resolve_target(req.method(), req.uri(), req.headers(), ctx.listener_addr) {
@@ -534,7 +539,7 @@ async fn handle_request(
             return plain_response(StatusCode::BAD_GATEWAY, msg);
         }
     };
-    forward_exchange(req, conn_id, target, Route::Plain, ctx).await
+    forward_exchange(req, conn_id, target, Route::Plain, ctx, client).await
 }
 
 /// Records one exchange and forwards it to its origin over `route`,
@@ -545,6 +550,7 @@ pub(super) async fn forward_exchange(
     target: Target,
     route: Route<'_>,
     ctx: Arc<ServerContext>,
+    client: &Arc<ClientConn>,
 ) -> Response<CaptureBody> {
     let started_instant = Instant::now();
     let started_at_ms = now_ms();
@@ -559,35 +565,102 @@ pub(super) async fn forward_exchange(
     };
     let req_has_body = !req.body().is_end_stream() || req_content_length.is_some();
 
-    let started = match ctx
-        .writer
-        .begin_exchange(NewRequest {
-            connection_id: Some(conn_id),
-            stream_id: None,
-            method: method.as_str().to_string(),
-            authority: target.authority_display.clone(),
-            path: target.origin_path_and_query.clone(),
-            protocol_version: format_http_version(req_version),
-            headers: req_headers_raw,
-            fidelity: HeaderFidelity::ParsedFields,
-            started_at_ms,
-            body: req_has_body.then_some(NewBody {
-                capture_layer: BodyCaptureLayer::PostTransferPreContentDecode,
-                expected_len: req_content_length,
-                chunk_limit: None,
-            }),
-        })
-        .await
-    {
-        Ok(started) => started,
-        Err(_) => {
+    let request = NewRequest {
+        connection_id: Some(conn_id),
+        stream_id: None,
+        method: method.as_str().to_string(),
+        authority: target.authority_display.clone(),
+        path: target.origin_path_and_query.clone(),
+        protocol_version: format_http_version(req_version),
+        headers: req_headers_raw,
+        fidelity: HeaderFidelity::ParsedFields,
+        started_at_ms,
+        body: req_has_body.then_some(NewBody {
+            capture_layer: BodyCaptureLayer::PostTransferPreContentDecode,
+            expected_len: req_content_length,
+            chunk_limit: None,
+        }),
+    };
+
+    let work = async {
+        // From the begin on, an exchange whose serving future is dropped
+        // (hyper observed the client end the connection) is recorded as a
+        // client cancellation, even while storage is backpressured.
+        let Some((started, pending)) = PendingExchange::begin(&ctx, request, started_instant).await
+        else {
             return plain_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Capture storage failed; listener stopped accepting traffic.\n",
             );
+        };
+        let response = forward_started(
+            req,
+            started,
+            target,
+            route,
+            Arc::clone(&ctx),
+            started_instant,
+            method,
+            req_has_te,
+            req_content_length,
+            Arc::clone(client),
+        )
+        .await;
+        pending.disarm();
+        response
+    };
+    let response = tokio::select! {
+        biased;
+        response = work => response,
+        // Dropping `work` above records the cancellation.
+        () = client.reset_after_half_close() => {
+            plain_response(StatusCode::BAD_REQUEST, "Client connection reset.\n")
         }
     };
+    response
+}
 
+/// Serves one request of a client connection. The request is marked in
+/// service before hyper polls its future (hyper may read the client's next
+/// bytes, or its EOF, first); a client that half-closed while it was served
+/// gets its response with `Connection: close`. `CONNECT` is excluded: its
+/// connection becomes a tunnel that must see the client's EOF.
+pub(super) fn serve_request<F>(
+    client: &Arc<ClientConn>,
+    method: &Method,
+    serve: F,
+) -> impl Future<Output = Response<CaptureBody>> + use<F>
+where
+    F: Future<Output = Response<CaptureBody>>,
+{
+    let in_service = (*method != Method::CONNECT).then(|| client.begin_request());
+    let client = Arc::clone(client);
+    async move {
+        let mut response = serve.await;
+        drop(in_service);
+        if client.half_closed() {
+            response
+                .headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+        }
+        response
+    }
+}
+
+/// Second half of [`forward_exchange`], run once the exchange is recorded.
+#[allow(clippy::too_many_arguments)]
+async fn forward_started(
+    req: Request<Incoming>,
+    started: StartedExchange,
+    target: Target,
+    route: Route<'_>,
+    ctx: Arc<ServerContext>,
+    started_instant: Instant,
+    method: Method,
+    req_has_te: bool,
+    req_content_length: Option<u64>,
+    client: Arc<ClientConn>,
+) -> Response<CaptureBody> {
     let (req_parts, req_incoming) = req.into_parts();
     let origin_uri: Uri = match target.origin_path_and_query.parse() {
         Ok(uri) => uri,
@@ -670,7 +743,7 @@ pub(super) async fn forward_exchange(
         let writer = ctx.writer.clone();
         let rev_id = started.request_revision_id;
         let handle = tokio::spawn(async move {
-            pump_request_body(req_incoming, req_body_id, rev_id, writer, tx).await
+            pump_request_body(req_incoming, req_body_id, rev_id, writer, tx, client).await
         });
         (CaptureBody::streaming(rx, req_content_length), Some(handle))
     } else {
@@ -884,8 +957,35 @@ async fn pump_request_body(
     revision_id: RevisionId,
     writer: CaptureWriter,
     tx: mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
+    client: Arc<ClientConn>,
 ) -> PumpResult {
-    while let Some(frame_res) = incoming.frame().await {
+    // An EOF the client sent while this request is in service is held back
+    // (see `client::HalfCloseIo`). Once held, take every frame hyper already
+    // decoded: the body either ends (a half-close after a complete request)
+    // or it is truncated, and then hyper must see the EOF to report it.
+    let mut eof_released = false;
+    loop {
+        let next = if eof_released {
+            incoming.frame().await
+        } else {
+            tokio::select! {
+                biased;
+                frame = incoming.frame() => frame,
+                () = client.eof_held() => {
+                    match tokio::time::timeout(Duration::ZERO, incoming.frame()).await {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            client.release_eof();
+                            eof_released = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+        let Some(frame_res) = next else {
+            break;
+        };
         if writer.health().is_cancelled() {
             return PumpResult::Cancelled;
         }
