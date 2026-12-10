@@ -21,18 +21,84 @@ use crate::scope::{ScopeKind, ScopePattern, ScopePatternError, ScopeRule, ScopeR
 pub const SCOPE_WRITE_BUSY_WAIT: Duration = Duration::from_millis(50);
 
 /// Additive table; `pattern` holds the canonical text form, so one pattern
-/// has exactly one kind.
+/// has exactly one kind. `AUTOINCREMENT` keeps a high-water mark in
+/// `sqlite_sequence`, so a rule ID is never issued twice: a caller still
+/// holding the ID of a removed rule gets [`ScopeError::Missing`] instead of
+/// reaching a newer rule.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS scope_rules (
-    id            INTEGER PRIMARY KEY,
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
     kind          TEXT    NOT NULL CHECK (kind IN ('in', 'out')),
     pattern       TEXT    NOT NULL UNIQUE CHECK (length(pattern) BETWEEN 1 AND 2048),
     created_at_ms INTEGER NOT NULL
 ) STRICT;";
 
+/// Same columns under a temporary name, for upgrading a table created before
+/// rule IDs were made non-reusable.
+const REBUILD: &str = "
+CREATE TABLE scope_rules_rebuild (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind          TEXT    NOT NULL CHECK (kind IN ('in', 'out')),
+    pattern       TEXT    NOT NULL UNIQUE CHECK (length(pattern) BETWEEN 1 AND 2048),
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+INSERT INTO scope_rules_rebuild (id, kind, pattern, created_at_ms)
+    SELECT id, kind, pattern, created_at_ms FROM scope_rules ORDER BY id;";
+
+/// Creates the table, or upgrades one from before rule IDs were made
+/// non-reusable. The upgrade copies every row with its ID into an
+/// `AUTOINCREMENT` table, which records the highest live ID as the
+/// high-water mark, verifies the copy and swaps the tables inside one
+/// savepoint; on any failure nothing changes and the open fails. IDs removed
+/// before the upgrade left no record and cannot be reconstructed, so new
+/// rules continue after the highest live ID.
 pub(super) fn ensure_table(conn: &Connection, path: &Path) -> Result<(), ProjectError> {
-    conn.execute_batch(SCHEMA)
-        .map_err(|err| ProjectError::sqlite(path, err))
+    let sql = |err| ProjectError::sqlite(path, err);
+    conn.execute_batch(SCHEMA).map_err(sql)?;
+    let ddl: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'scope_rules'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if ddl.to_ascii_uppercase().contains("AUTOINCREMENT") {
+        return Ok(());
+    }
+    conn.execute_batch("SAVEPOINT scope_rules_upgrade;")
+        .map_err(sql)?;
+    let upgraded = (|| -> Result<(), ProjectError> {
+        conn.execute_batch(REBUILD).map_err(sql)?;
+        let count = |table: &str| -> Result<(i64, i64), ProjectError> {
+            conn.query_row(
+                &format!("SELECT count(*), coalesce(total(id), 0) FROM {table}"),
+                [],
+                |row| Ok((row.get(0)?, row.get::<_, f64>(1)? as i64)),
+            )
+            .map_err(sql)
+        };
+        if count("scope_rules")? != count("scope_rules_rebuild")? {
+            return Err(ProjectError::Integrity {
+                path: path.to_path_buf(),
+                reason: "scope rules did not copy completely while upgrading their table".into(),
+            });
+        }
+        conn.execute_batch(
+            "DROP TABLE scope_rules;
+             ALTER TABLE scope_rules_rebuild RENAME TO scope_rules;",
+        )
+        .map_err(sql)
+    })();
+    match upgraded {
+        Ok(()) => conn
+            .execute_batch("RELEASE scope_rules_upgrade;")
+            .map_err(sql),
+        Err(err) => {
+            let _ =
+                conn.execute_batch("ROLLBACK TO scope_rules_upgrade; RELEASE scope_rules_upgrade;");
+            Err(err)
+        }
+    }
 }
 
 /// Why a scope change was not saved. Nothing was written.
