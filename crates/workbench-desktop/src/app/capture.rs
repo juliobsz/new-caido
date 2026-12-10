@@ -202,7 +202,7 @@ impl WorkbenchView {
                 let (accepted, outcome) = browse.session.accept_live_refresh(request, result);
                 if accepted == browse::Accepted::Applied {
                     if outcome.requery {
-                        this.reload_filtered_history(false, cx);
+                        this.requery_filtered_history(cx);
                         cx.notify();
                         return;
                     }

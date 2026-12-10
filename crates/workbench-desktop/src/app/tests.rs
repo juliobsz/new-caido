@@ -2666,3 +2666,193 @@ async fn desktop_inspect_valid_selection_shows_inspecting_indicator(cx: &mut Tes
     .await;
     assert!(view.read_with(cx, |this, _| this.core.inspected_hosts().is_empty()));
 }
+
+/// Review blocker B1 on #15: pending exchanges answered with 200 in reverse
+/// order make older rows match `status = 200`, so live refresh requeries the
+/// filtered history. The selected exchange, its loaded detail and body window,
+/// the body cursor and the exchange at the top of a scrolled-away viewport
+/// must survive every requery, with no transient deselection.
+#[gpui_kit::test]
+async fn late_status_requery_keeps_selection_body_and_scroll_position(cx: &mut TestAppContext) {
+    use workbench_core::browse::{BodyPane, DetailPane, HistoryFilter};
+    use workbench_core::{FinishExchange, FinishMessage, HeaderFidelity, NewRequest, NewResponse};
+
+    const PENDING: usize = 20;
+    let fixture = Fixture::new("late-status-requery", 1200);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() > 0 && !b.session.page_loading())
+    })
+    .await;
+
+    // Exchanges newer than every stored row, still waiting for a response.
+    let pending = view.update(cx, |this, cx| {
+        let ids = (0..PENDING)
+            .map(|n| {
+                let started = this
+                    .core
+                    .begin_exchange(&NewRequest {
+                        connection_id: None,
+                        stream_id: None,
+                        method: "GET".into(),
+                        authority: "late.test".into(),
+                        path: format!("/late/{n}"),
+                        protocol_version: "HTTP/1.1".into(),
+                        headers: Vec::new(),
+                        fidelity: HeaderFidelity::ParsedFields,
+                        started_at_ms: 1_800_000_000_000 + n as i64,
+                        body: None,
+                    })
+                    .unwrap();
+                this.core
+                    .finish_message(started.request_revision_id, &FinishMessage::complete())
+                    .unwrap();
+                started.exchange_id
+            })
+            .collect::<Vec<_>>();
+        this.refresh(cx);
+        this.maybe_spawn_live_refresh(cx);
+        ids
+    });
+
+    view.update(cx, |this, cx| this.update_filter("status = 200".into(), cx));
+    let filter = HistoryFilter::parse("status = 200").unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        this.history_filter == filter
+            && this
+                .browse
+                .as_ref()
+                .is_some_and(|b| b.session.row_count() > 0 && !b.session.page_loading())
+    })
+    .await;
+    // Read past page zero and scroll away from the top.
+    for _ in 0..4 {
+        view.update(cx, |this, cx| this.show_history_rows(240..280, cx));
+        cx.wait_for(handle, WAIT, |_, cx| {
+            view.read(cx)
+                .browse
+                .as_ref()
+                .is_some_and(|b| !b.session.page_loading())
+        })
+        .await;
+    }
+    assert!(
+        view.read_with(cx, |this, _| this
+            .browse
+            .as_ref()
+            .unwrap()
+            .session
+            .row_count())
+            >= 280,
+        "fixture needs more than one page of status 200 rows"
+    );
+    view.update(cx, |this, cx| {
+        this.list_scroll
+            .scroll_to_item_strict(240, ScrollStrategy::Top);
+        this.select_row(250, cx);
+    });
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            matches!(b.session.detail(), DetailPane::Loaded(l) if matches!(l.body, BodyPane::Ready(_)))
+        })
+    })
+    .await;
+    view.update(cx, |this, _| this.body_cursor = 2);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    let (selected, anchor) = view.read_with(cx, |this, _| {
+        let browse = this.browse.as_ref().unwrap();
+        let top = super::browse::history_top_row(&this.list_scroll);
+        assert!(
+            top >= DEFAULT_PAGE_SIZE,
+            "viewport top {top} is still on page zero"
+        );
+        (
+            browse.session.selected().unwrap(),
+            browse.session.row(top).unwrap().id,
+        )
+    });
+    let shown = |this: &WorkbenchView| {
+        let browse = this.browse.as_ref().unwrap();
+        match browse.session.detail() {
+            DetailPane::Loaded(loaded) => match &loaded.body {
+                BodyPane::Ready(window) => Some((loaded.detail.summary.id, window.offset)),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+
+    // Answer the pending exchanges newest first.
+    for (done, &id) in pending.iter().rev().enumerate() {
+        view.update(cx, |this, cx| {
+            let response = this
+                .core
+                .begin_response(
+                    id,
+                    &NewResponse {
+                        status_code: 200,
+                        reason_phrase: Some("OK".into()),
+                        protocol_version: "HTTP/1.1".into(),
+                        headers: Vec::new(),
+                        fidelity: HeaderFidelity::ParsedFields,
+                        recorded_at_ms: 1_800_000_001_000,
+                        body: None,
+                    },
+                )
+                .unwrap();
+            this.core
+                .finish_message(response.revision_id, &FinishMessage::complete())
+                .unwrap();
+            this.core
+                .finish_exchange(id, &FinishExchange::complete(None, None))
+                .unwrap();
+            this.refresh(cx);
+            this.maybe_spawn_live_refresh(cx);
+        });
+        cx.wait_for(handle, WAIT, |_, cx| {
+            let this = view.read(cx);
+            let browse = this.browse.as_ref().unwrap();
+            // Never deselected, never reloaded, cursor kept, while settling.
+            assert_eq!(browse.selection, Some(selected));
+            assert_eq!(browse.session.selected(), Some(selected));
+            assert_eq!(shown(this), Some((selected, 0)));
+            assert_eq!(this.body_cursor, 2);
+            !this.live_refresh_needed
+                && !browse.session.page_loading()
+                && !browse.session.live_loading()
+                && browse.session.row_of(anchor).is_some()
+                && browse.session.row_of(id).is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            let top = super::browse::history_top_row(&this.list_scroll);
+            assert_eq!(
+                session.row(top).map(|row| row.id),
+                Some(anchor),
+                "top row moved after completion {done}"
+            );
+            assert_eq!(session.selected_row(), Some(250 + done + 1));
+        });
+    }
+
+    view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        // The first completion arrives above the high water; each older one
+        // is a late match behind it and requeries.
+        assert_eq!(session.page_epoch(), (PENDING - 1) as u64);
+        let top: Vec<_> = (0..PENDING)
+            .map(|row| session.row(row).unwrap().id)
+            .collect();
+        let mut newest_first = pending.clone();
+        newest_first.reverse();
+        assert_eq!(top, newest_first);
+    });
+}

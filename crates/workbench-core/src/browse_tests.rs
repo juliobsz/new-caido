@@ -378,6 +378,7 @@ fn stale_results_are_discarded_and_empty_bodies_stay_distinct() {
         limit: 10,
         filter: HistoryFilter::default(),
         response_watermark: None,
+        epoch: 0,
     };
     let result = foreign.run(&reader);
     assert_eq!(session.accept_page(foreign, result), Accepted::Stale);
@@ -1098,6 +1099,116 @@ fn status_membership_stays_pinned_until_live_requery() {
     assert_eq!(fresh.row_count(), 3);
     assert_eq!(fresh.row(1).unwrap().id, pending.exchange_id);
     assert_eq!(probe.counts().2, 0);
+}
+
+/// A membership requery rereads pages but keeps the selection, its loaded
+/// detail and body window, and detail reads already in flight. Pages and
+/// live refreshes requested before the requery are discarded.
+#[test]
+fn requery_keeps_selection_detail_and_body_window() {
+    let dir = TempDir::new("requery-keeps-selection");
+    let mut project = Project::create(dir.0.join("history.wbproj")).unwrap();
+    let oldest = store_exchange(&mut project, "/oldest", Some(b"old"), None);
+    let pending = project
+        .begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "POST".into(),
+            authority: "probe.test".into(),
+            path: "/pending".into(),
+            protocol_version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            fidelity: HeaderFidelity::ParsedFields,
+            started_at_ms: 1,
+            body: None,
+        })
+        .unwrap();
+    let newest = store_exchange(&mut project, "/newest", Some(b"new"), None);
+    let reader = project.open_reader().unwrap();
+    let filter = HistoryFilter::parse("host=probe.test and status=200").unwrap();
+    let mut browse = BrowseSession::with_filter(1, project.info().id.clone(), 1, filter);
+    page_all(&mut browse, &reader, |_| {});
+    assert_eq!(browse.row_count(), 2);
+
+    // Select the older match and load its detail and body window.
+    let detail = browse.select(Some(oldest.exchange_id)).unwrap();
+    let result = detail.run(&reader);
+    let (_, window) = browse.accept_detail(detail, result);
+    let window = window.unwrap();
+    let result = window.run(&reader);
+    assert_eq!(browse.accept_window(window, result), Accepted::Applied);
+    let shown = |browse: &BrowseSession| match browse.detail() {
+        DetailPane::Loaded(loaded) => match &loaded.body {
+            BodyPane::Ready(window) => Some((loaded.detail.summary.id, window.offset)),
+            _ => None,
+        },
+        _ => None,
+    };
+    assert_eq!(shown(&browse), Some((oldest.exchange_id, 0)));
+
+    // A late response makes the pending exchange match.
+    project
+        .begin_response(
+            pending.exchange_id,
+            &NewResponse {
+                status_code: 200,
+                reason_phrase: None,
+                protocol_version: "HTTP/1.1".into(),
+                headers: Vec::new(),
+                fidelity: HeaderFidelity::ParsedFields,
+                recorded_at_ms: 2,
+                body: None,
+            },
+        )
+        .unwrap();
+    let stale_live = browse.live_refresh_request(&[]).unwrap();
+    let refresh_detail = browse.refresh_selected_detail().unwrap();
+    let session = browse.session();
+
+    browse.requery();
+    assert_eq!(browse.page_epoch(), 1);
+    assert_eq!(browse.session(), session);
+    assert_eq!(browse.selected(), Some(oldest.exchange_id));
+    assert_eq!(
+        browse.selected_row(),
+        None,
+        "its row is found again by paging"
+    );
+    assert_eq!(shown(&browse), Some((oldest.exchange_id, 0)));
+    let changes = stale_live.run(&reader);
+    assert_eq!(
+        browse.accept_live_refresh(stale_live, changes).0,
+        Accepted::Stale
+    );
+    // The detail read issued before the requery is still current.
+    let result = refresh_detail.run(&reader);
+    assert_eq!(
+        browse.accept_detail(refresh_detail, result).0,
+        Accepted::Applied
+    );
+    assert_eq!(shown(&browse), Some((oldest.exchange_id, 0)));
+
+    // A page requested before the requery is discarded; new pages include the
+    // late match and locate the selection.
+    let mut before = BrowseSession::with_filter(
+        session,
+        project.info().id.clone(),
+        1,
+        HistoryFilter::parse("host=probe.test and status=200").unwrap(),
+    );
+    let old_page = before.next_page_request().unwrap();
+    let result = old_page.run(&reader);
+    assert_eq!(browse.accept_page(old_page, result), Accepted::Stale);
+    page_all(&mut browse, &reader, |_| {});
+    let ids: Vec<_> = (0..browse.row_count())
+        .map(|row| browse.row(row).unwrap().id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec![newest.exchange_id, pending.exchange_id, oldest.exchange_id]
+    );
+    assert_eq!(browse.selected_row(), Some(2));
+    assert_eq!(shown(&browse), Some((oldest.exchange_id, 0)));
 }
 
 #[test]
