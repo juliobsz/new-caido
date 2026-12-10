@@ -367,3 +367,151 @@ fn an_existing_project_gains_the_scope_table_without_a_format_change() {
     assert_eq!(core.scope_rules().unwrap().rules().len(), 1);
     core.close_project().unwrap();
 }
+
+fn rule_rows(core: &WorkbenchCore) -> Vec<(i64, ScopeKind, String, i64)> {
+    core.scope_rules()
+        .unwrap()
+        .rules()
+        .iter()
+        .map(|r| {
+            (
+                r.id.as_i64(),
+                r.kind,
+                r.pattern.to_string(),
+                r.created_at_ms,
+            )
+        })
+        .collect()
+}
+
+/// A caller holding the ID of a removed rule must not reach a newer rule:
+/// IDs are never issued twice, so a stale change or removal reports the rule
+/// as missing and leaves its replacement untouched, across reopen too.
+#[test]
+fn removed_rule_ids_are_never_reissued_and_stale_edits_report_missing() {
+    let dir = TempDir::new("stable-ids");
+    let path = dir.join("ids.wbproj");
+    let mut core = WorkbenchCore::new();
+    let info = core.create_project(&path).unwrap();
+    let a = core
+        .add_scope_rule(&info.id, ScopeKind::In, "a.test")
+        .unwrap();
+    let held = core
+        .add_scope_rule(&info.id, ScopeKind::Out, "b.test")
+        .unwrap();
+    // Remove the highest-numbered rule, then add a different one.
+    core.remove_scope_rule(&info.id, held.id).unwrap();
+    let replacement = core
+        .add_scope_rule(&info.id, ScopeKind::In, "c.test/api/")
+        .unwrap();
+    assert_ne!(
+        replacement.id, held.id,
+        "a removed rule ID was issued again"
+    );
+    assert!(replacement.id > held.id);
+
+    // Stale edit and removal through the held ID.
+    assert!(matches!(
+        core.update_scope_rule(&info.id, held.id, ScopeKind::Out, "b.test")
+            .unwrap_err(),
+        ScopeError::Missing(id) if id == held.id
+    ));
+    assert!(matches!(
+        core.remove_scope_rule(&info.id, held.id).unwrap_err(),
+        ScopeError::Missing(id) if id == held.id
+    ));
+    let expected = vec![
+        (
+            a.id.as_i64(),
+            ScopeKind::In,
+            "a.test".to_string(),
+            a.created_at_ms,
+        ),
+        (
+            replacement.id.as_i64(),
+            ScopeKind::In,
+            "c.test/api/".to_string(),
+            replacement.created_at_ms,
+        ),
+    ];
+    assert_eq!(rule_rows(&core), expected);
+
+    // Across reopen: live IDs and data stay, and the high-water mark too.
+    core.close_project().unwrap();
+    core.open_project(&path).unwrap();
+    assert_eq!(rule_rows(&core), expected);
+    core.remove_scope_rule(&info.id, replacement.id).unwrap();
+    core.close_project().unwrap();
+    core.open_project(&path).unwrap();
+    let next = core
+        .add_scope_rule(&info.id, ScopeKind::Out, "d.test")
+        .unwrap();
+    assert!(next.id > replacement.id, "{} reused after reopen", next.id);
+    assert!(matches!(
+        core.remove_scope_rule(&info.id, replacement.id)
+            .unwrap_err(),
+        ScopeError::Missing(_)
+    ));
+    core.close_project().unwrap();
+}
+
+/// The scope table as #22 created it before IDs were made non-reusable.
+const PRE_FIX_SCOPE_TABLE: &str = "
+CREATE TABLE scope_rules (
+    id            INTEGER PRIMARY KEY,
+    kind          TEXT    NOT NULL CHECK (kind IN ('in', 'out')),
+    pattern       TEXT    NOT NULL UNIQUE CHECK (length(pattern) BETWEEN 1 AND 2048),
+    created_at_ms INTEGER NOT NULL
+) STRICT;";
+
+/// A project whose scope table predates the fix keeps every live rule with
+/// its ID, kind, pattern and creation time when reopened, and from then on
+/// never issues an ID twice. IDs removed before the fix leave no record, so
+/// the first new rule continues after the highest live ID.
+#[test]
+fn pre_fix_scope_table_keeps_live_rules_and_stops_reusing_ids() {
+    let dir = TempDir::new("pre-fix");
+    let path = dir.join("pre-fix.wbproj");
+    let mut core = WorkbenchCore::new();
+    let info = core.create_project(&path).unwrap();
+    store(&mut core, "a.test", "/", b"\x00\xff");
+    core.close_project().unwrap();
+    let before = evidence(&path);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE scope_rules;
+             {PRE_FIX_SCOPE_TABLE}
+             INSERT INTO scope_rules (id, kind, pattern, created_at_ms) VALUES
+                 (1, 'in', '*.a.test', 11),
+                 (2, 'out', 'a.test/logout', 22),
+                 (4, 'in', '[::1]:8443/api/', 44);"
+        ))
+        .unwrap();
+    }
+    let live = vec![
+        (1, ScopeKind::In, "*.a.test".to_string(), 11),
+        (2, ScopeKind::Out, "a.test/logout".to_string(), 22),
+        (4, ScopeKind::In, "[::1]:8443/api/".to_string(), 44),
+    ];
+
+    core.open_project(&path).unwrap();
+    assert_eq!(rule_rows(&core), live);
+    let first = core
+        .add_scope_rule(&info.id, ScopeKind::Out, "b.test")
+        .unwrap();
+    assert_eq!(first.id.as_i64(), 5, "continues after the highest live ID");
+    core.remove_scope_rule(&info.id, first.id).unwrap();
+    let second = core
+        .add_scope_rule(&info.id, ScopeKind::In, "c.test")
+        .unwrap();
+    assert_eq!(second.id.as_i64(), 6, "the removed rule 5 is not reissued");
+    core.close_project().unwrap();
+    assert_eq!(evidence(&path), before);
+
+    core.open_project(&path).unwrap();
+    let mut expected = live.clone();
+    expected.push((6, ScopeKind::In, "c.test".to_string(), second.created_at_ms));
+    assert_eq!(rule_rows(&core), expected);
+    core.close_project().unwrap();
+}
