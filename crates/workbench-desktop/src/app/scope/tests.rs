@@ -571,3 +571,83 @@ async fn scope_buttons_new_project_and_stale_project_binding(cx: &mut TestAppCon
     assert_eq!(stored_rules(&view, cx), []);
     assert!(label(handle, cx, "scope-panel").is_none());
 }
+
+/// While another writer holds the project's SQLite write lock (as a long
+/// capture or trust transaction would), adding, changing or removing a rule
+/// from the panel's keys returns at once with an in-place "busy" message,
+/// keeps the typed pattern and the selected rule, and leaves the window
+/// interactive. Once the other writer finishes, pressing Enter again saves.
+#[gpui_kit::test]
+async fn scope_edits_stay_responsive_and_retry_under_writer_contention(cx: &mut TestAppContext) {
+    let a = Fixture::new("busy", TARGETS);
+    let (handle, view) = open(cx, &a.path);
+    wait_loaded(handle, &view, cx, &a.path, 4).await;
+
+    press(handle, cx, "ctrl-shift-s");
+    type_text(handle, cx, "cdn.example.com");
+    press(handle, cx, "enter");
+    assert_eq!(
+        stored_rules(&view, cx),
+        [(ScopeKind::In, "cdn.example.com".to_string())]
+    );
+
+    let lock = rusqlite::Connection::open(&a.path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    // Add under contention: prompt, refused in place, text kept.
+    type_text(handle, cx, "api.example.com");
+    let started = std::time::Instant::now();
+    press(handle, cx, "enter");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "Enter blocked for {elapsed:?}"
+    );
+    let error = view.read_with(cx, |this, _| this.scope.error.clone().unwrap());
+    assert!(
+        error.contains("busy") && error.contains("try again"),
+        "{error}"
+    );
+    assert_eq!(
+        view.read_with(cx, |this, _| this.scope.input.clone()),
+        "api.example.com"
+    );
+    assert_eq!(stored_rules(&view, cx).len(), 1);
+
+    // The window stays interactive: focus moves and the input still edits.
+    assert!(focused(handle, cx, "scope-pattern"));
+    press(handle, cx, "tab");
+    assert!(focused(handle, cx, "scope-kind"));
+    press(handle, cx, "shift-tab");
+    assert!(focused(handle, cx, "scope-pattern"));
+    type_text(handle, cx, "x");
+    press(handle, cx, "backspace");
+    assert_eq!(
+        view.read_with(cx, |this, _| this.scope.input.clone()),
+        "api.example.com"
+    );
+
+    // Remove under contention: refused, the rule and its selection stay.
+    let selected = view.read_with(cx, |this, _| this.scope.selected);
+    let started = std::time::Instant::now();
+    view.update(cx, |this, cx| this.scope_remove_selected(cx));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(stored_rules(&view, cx).len(), 1);
+    assert_eq!(view.read_with(cx, |this, _| this.scope.selected), selected);
+    assert_eq!(row_scopes(handle, cx, 4), [NONE, NONE, IN, NONE]);
+
+    // The other writer finishes; retrying the same Enter saves the edit.
+    lock.execute_batch("ROLLBACK;").unwrap();
+    drop(lock);
+    press(handle, cx, "enter");
+    assert_eq!(view.read_with(cx, |this, _| this.scope.error.clone()), None);
+    assert_eq!(view.read_with(cx, |this, _| this.scope.input.clone()), "");
+    assert_eq!(
+        stored_rules(&view, cx),
+        [
+            (ScopeKind::In, "cdn.example.com".to_string()),
+            (ScopeKind::In, "api.example.com".to_string()),
+        ]
+    );
+    assert_eq!(row_scopes(handle, cx, 4), [NONE, IN, IN, IN]);
+}

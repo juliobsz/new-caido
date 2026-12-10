@@ -7,12 +7,18 @@
 
 use std::fmt;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
 use super::{ProjectError, ProjectId};
 use crate::scope::{ScopeKind, ScopePattern, ScopePatternError, ScopeRule, ScopeRuleId};
+
+/// Longest a scope write waits for another writer's transaction (capture,
+/// trust or another short-lived write) before giving up with
+/// [`ScopeError::Busy`]. Scope edits run on the UI thread, so they must not
+/// inherit the 5 s busy timeout the project connections use for capture.
+pub const SCOPE_WRITE_BUSY_WAIT: Duration = Duration::from_millis(50);
 
 /// Additive table; `pattern` holds the canonical text form, so one pattern
 /// has exactly one kind.
@@ -45,6 +51,10 @@ pub enum ScopeError {
     ProjectChanged {
         expected: ProjectId,
     },
+    /// Another write held the project for longer than
+    /// [`SCOPE_WRITE_BUSY_WAIT`]. Nothing was written; retrying the same
+    /// change is safe.
+    Busy,
 }
 
 impl fmt::Display for ScopeError {
@@ -58,6 +68,10 @@ impl fmt::Display for ScopeError {
                 kind.label()
             ),
             Self::Missing(_) => f.write_str("That scope rule no longer exists."),
+            Self::Busy => f.write_str(
+                "The project is busy saving other changes, so the scope change was not saved. \
+                 Your input is kept; try again.",
+            ),
             Self::ProjectChanged { expected } => write!(
                 f,
                 "Project {} is no longer open, so the scope change was not saved to it.",
@@ -151,7 +165,13 @@ pub(crate) fn apply_change(
         }
         ScopeChange::Remove { .. } => None,
     };
-    let sql = |err| ScopeError::Project(ProjectError::sqlite(path, err));
+    let sql = |err: rusqlite::Error| {
+        if err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
+            ScopeError::Busy
+        } else {
+            ScopeError::Project(ProjectError::sqlite(path, err))
+        }
+    };
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql)?;
@@ -255,8 +275,98 @@ mod tests {
 
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-    use crate::WorkbenchCore;
+    use std::time::{Duration, Instant};
+
+    use rusqlite::Connection;
+
+    use super::ScopeError;
     use crate::scope::ScopeKind;
+    use crate::{CaptureConfig, WorkbenchCore};
+
+    /// Well under the 5 s busy timeout a scope write used to inherit.
+    const RESPONSIVE: Duration = Duration::from_secs(1);
+
+    /// Holds the project's SQLite write lock from another connection, as a
+    /// long capture or trust transaction would.
+    fn hold_writer(path: &std::path::Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        conn
+    }
+
+    fn assert_busy<T: std::fmt::Debug>(result: Result<T, ScopeError>, started: Instant) {
+        let elapsed = started.elapsed();
+        assert!(matches!(result, Err(ScopeError::Busy)), "{result:?}");
+        assert!(elapsed < RESPONSIVE, "scope write blocked for {elapsed:?}");
+    }
+
+    /// A scope edit under writer contention returns `Busy` promptly,
+    /// writes nothing, leaves the main connection's busy timeout unchanged
+    /// and succeeds when retried after the other writer finishes, both on
+    /// the project's main connection and while capture holds the project.
+    #[test]
+    fn contended_scope_writes_return_busy_promptly_and_retry_cleanly() {
+        let dir = env::temp_dir().join(format!("wb-m41-scope-busy-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.wbproj");
+        let mut core = WorkbenchCore::new();
+        let info = core.create_project(&path).unwrap();
+        let rule = core
+            .add_scope_rule(&info.id, ScopeKind::In, "a.test")
+            .unwrap();
+        core.drain_notifications();
+
+        // Main connection path.
+        let lock = hold_writer(&path);
+        let started = Instant::now();
+        assert_busy(
+            core.add_scope_rule(&info.id, ScopeKind::Out, "b.test"),
+            started,
+        );
+        let started = Instant::now();
+        assert_busy(
+            core.update_scope_rule(&info.id, rule.id, ScopeKind::Out, "a.test"),
+            started,
+        );
+        let started = Instant::now();
+        assert_busy(core.remove_scope_rule(&info.id, rule.id), started);
+        assert!(
+            core.status_line.contains("try again"),
+            "{}",
+            core.status_line
+        );
+        assert!(core.drain_notifications().notifications.is_empty());
+        let main_timeout: i64 = core
+            .project
+            .as_ref()
+            .unwrap()
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(main_timeout, 5000, "capture busy policy must be unchanged");
+        lock.execute_batch("ROLLBACK;").unwrap();
+        core.add_scope_rule(&info.id, ScopeKind::Out, "b.test")
+            .unwrap();
+        assert_eq!(core.scope_rules().unwrap().rules().len(), 2);
+
+        // Short-lived connection path while capture holds the project.
+        core.start_capture(CaptureConfig::loopback(0)).unwrap();
+        let lock = hold_writer(&path);
+        let started = Instant::now();
+        assert_busy(
+            core.add_scope_rule(&info.id, ScopeKind::In, "c.test"),
+            started,
+        );
+        lock.execute_batch("ROLLBACK;").unwrap();
+        drop(lock);
+        core.add_scope_rule(&info.id, ScopeKind::In, "c.test")
+            .unwrap();
+        core.stop_capture().unwrap();
+        assert_eq!(core.scope_rules().unwrap().rules().len(), 3);
+        core.close_project().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// Reading the rules touches only `scope_rules`, never exchanges,
     /// headers, bodies or chunks (checked by SQLite's authorizer).

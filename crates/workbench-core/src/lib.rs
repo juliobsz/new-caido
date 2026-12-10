@@ -35,7 +35,8 @@ pub use project::{
     MAX_BODY_CHUNK_SIZE, MIN_SUPPORTED_FORMAT_VERSION, MessageDirection, MessageRevision,
     MessageState, NewBody, NewConnection, NewRequest, NewResponse, PROJECT_FORMAT_VERSION, Project,
     ProjectError, ProjectId, ProjectInfo, ProjectReader, RECOVERY_INTERRUPTED_REASON, ReadStats,
-    RecoveryReport, RevisionId, ScopeError, StartedExchange, StartedResponse, TerminalOutcome,
+    RecoveryReport, RevisionId, SCOPE_WRITE_BUSY_WAIT, ScopeError, StartedExchange,
+    StartedResponse, TerminalOutcome,
 };
 pub use scope::{
     MAX_SCOPE_PATTERN_BYTES, ScopeKind, ScopeLabel, ScopeMatch, ScopePattern, ScopePatternError,
@@ -1544,6 +1545,13 @@ impl WorkbenchCore {
     /// Adds a scope rule to `project_id`, which must be the open project.
     /// Refused with [`ScopeError::Duplicate`] when a rule already has the
     /// same canonical pattern. Works while capture holds the project writer.
+    ///
+    /// Scope edits are synchronous and meant for the UI thread: when another
+    /// writer holds the project for longer than [`SCOPE_WRITE_BUSY_WAIT`],
+    /// they return [`ScopeError::Busy`] instead of blocking, write nothing,
+    /// and can be retried unchanged. The same applies to
+    /// [`update_scope_rule`](Self::update_scope_rule) and
+    /// [`remove_scope_rule`](Self::remove_scope_rule).
     pub fn add_scope_rule(
         &mut self,
         project_id: &ProjectId,

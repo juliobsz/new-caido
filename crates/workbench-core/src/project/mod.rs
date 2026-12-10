@@ -56,7 +56,7 @@ pub use exchange::{
     NewRequest, NewResponse, RECOVERY_INTERRUPTED_REASON, ReadStats, RecoveryReport, RevisionId,
     StartedExchange, StartedResponse, TerminalOutcome,
 };
-pub use scope::ScopeError;
+pub use scope::{SCOPE_WRITE_BUSY_WAIT, ScopeError};
 pub use storage::{LOCK_SUFFIX, is_user_private};
 
 pub(crate) use scope::ScopeChange;
@@ -803,13 +803,31 @@ impl Project {
         &mut self,
         change: &ScopeChange,
     ) -> Result<Option<ScopeRule>, ScopeError> {
-        scope::apply_change(&mut self.conn, &self.info.path, &self.info.id, change)
+        // Wait at most SCOPE_WRITE_BUSY_WAIT for this write only, then put
+        // the connection's own busy timeout back for capture and trust.
+        let sql = |err| ScopeError::Project(ProjectError::sqlite(&self.info.path, err));
+        let previous_ms: i64 = self
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .map_err(sql)?;
+        self.conn
+            .busy_timeout(scope::SCOPE_WRITE_BUSY_WAIT)
+            .map_err(sql)?;
+        let result = scope::apply_change(&mut self.conn, &self.info.path, &self.info.id, change);
+        let restored = self
+            .conn
+            .busy_timeout(Duration::from_millis(previous_ms.max(0).unsigned_abs()))
+            .map_err(sql);
+        let stored = result?;
+        restored?;
+        Ok(stored)
     }
 
     /// Applies a scope change through a short-lived connection of its own,
     /// for when a capture session or trust job holds the project's main
     /// connection. The caller must hold the project's writer claim for the
-    /// whole call; SQLite serializes this write with the main connection.
+    /// whole call; SQLite serializes this write with the main connection,
+    /// waiting at most [`SCOPE_WRITE_BUSY_WAIT`] before [`ScopeError::Busy`].
     pub(crate) fn apply_scope_change_for_info(
         info: &ProjectInfo,
         change: &ScopeChange,
@@ -817,7 +835,7 @@ impl Project {
         let mut conn = connect(&info.path, &info.path)?;
         set_checkpoint_on_close(&conn, false, &info.path)?;
         configure(&conn, &info.path)?;
-        conn.busy_timeout(Duration::from_millis(5000))
+        conn.busy_timeout(SCOPE_WRITE_BUSY_WAIT)
             .map_err(|err| ProjectError::sqlite(&info.path, err))?;
         let result = scope::apply_change(&mut conn, &info.path, &info.id, change);
         let closed = conn
