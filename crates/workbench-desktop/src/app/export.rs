@@ -62,8 +62,9 @@ pub(super) enum ExportControl {
     Close,
 }
 
-/// First export tab index, immediately after the detail pane.
-const EXPORT_TAB_BASE: isize = super::DETAIL_TAB_INDEX + 1;
+/// First export tab index: after the detail pane and the saved-filter
+/// panel, which shares one Tab position after the detail pane.
+const EXPORT_TAB_BASE: isize = super::saved_filters::TAB_INDEX + 1;
 
 impl ExportControl {
     const ALL: [Self; 8] = [
@@ -122,7 +123,7 @@ pub(super) struct ExportUi {
 }
 
 impl ExportUi {
-    /// Panel controls follow the detail pane in Tab order, in
+    /// Panel controls follow the detail pane and saved filters in Tab order, in
     /// [`ExportControl::ALL`] order, then the output list.
     pub(super) fn new(cx: &mut App) -> Self {
         let focus = ExportControl::ALL

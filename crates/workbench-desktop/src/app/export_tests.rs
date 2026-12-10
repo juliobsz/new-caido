@@ -813,6 +813,138 @@ async fn filtered_history_exports_only_marked_ids(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Applying a saved filter changes only what the history shows: marks stay
+/// as explicit IDs, the preview names exactly them with default redaction,
+/// and with both panels open the export controls follow the saved-filter
+/// panel in Tab order.
+#[gpui_kit::test]
+async fn saved_filter_application_keeps_marks_and_tab_order(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("saved-filter");
+    let (handle, view) = open_loaded(cx, &fixture).await;
+    let (secret_get, upload_post, plain_get) = (fixture.ids[0], fixture.ids[1], fixture.ids[2]);
+    let row_count = |view: &Entity<WorkbenchView>, cx: &mut TestAppContext| {
+        view.read_with(cx, |this, _| {
+            this.browse.as_ref().unwrap().session.row_count()
+        })
+    };
+    ctrl_click_row(handle, cx, fixture.row(1));
+    ctrl_click_row(handle, cx, fixture.row(3));
+    assert_eq!(marks(&view, cx), vec![secret_get, plain_get]);
+
+    // Save `method = POST` as a named filter, then clear the live filter.
+    press(handle, cx, "ctrl-l");
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("method = POST".into())));
+    press(handle, cx, "ctrl-v");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.complete() && b.session.row_count() == 1)
+    })
+    .await;
+    press(handle, cx, "ctrl-shift-f");
+    cx.update_window(handle, |_, window, cx| window.input("Uploads", cx))
+        .unwrap();
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find_by_label("Apply Uploads").is_some()
+    })
+    .await;
+    press(handle, cx, "ctrl-l");
+    press(handle, cx, "escape");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 3)
+    })
+    .await;
+
+    // Applying it hides both marked rows; the marks remain.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("saved-filter-apply", 0usize), cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.complete() && b.session.row_count() == 1)
+    })
+    .await;
+    render(handle, cx);
+    assert_eq!(row_count(&view, cx), 1);
+    view.read_with(cx, |this, _| {
+        assert_eq!(
+            this.browse.as_ref().unwrap().session.row(0).unwrap().id,
+            upload_post
+        );
+    });
+    assert_eq!(marks(&view, cx), vec![secret_get, plain_get]);
+
+    // With both panels open, export follows the saved-filter panel.
+    press(handle, cx, "ctrl-shift-e");
+    let export_focus = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("saved-filter-panel").is_some());
+            [
+                ExportControl::FormatJson,
+                ExportControl::FormatCsv,
+                ExportControl::Bodies,
+                ExportControl::Sensitive,
+                ExportControl::Preview,
+                ExportControl::Export,
+                ExportControl::ClearMarks,
+                ExportControl::Close,
+            ]
+            .into_iter()
+            .find(|c| window.find(c.id()).focused() == Some(true))
+        })
+        .unwrap()
+    };
+    assert_eq!(export_focus(cx), Some(ExportControl::FormatJson));
+    press(handle, cx, "shift-tab");
+    assert_eq!(
+        export_focus(cx),
+        None,
+        "saved-filter control precedes export"
+    );
+    let left_detail = cx
+        .update_window(handle, |_, window, cx| {
+            !view.read(cx).detail_focus.is_focused(window)
+        })
+        .unwrap();
+    assert!(
+        left_detail,
+        "a saved-filter control sits between detail and export"
+    );
+    press(handle, cx, "tab");
+    assert_eq!(export_focus(cx), Some(ExportControl::FormatJson));
+    press(handle, cx, "tab");
+    assert_eq!(export_focus(cx), Some(ExportControl::FormatCsv));
+
+    // Preview and export name exactly the marked IDs with default redaction.
+    preview(handle, &view, cx).await;
+    let text = view.read_with(cx, |this, _| {
+        let plan = this.export.plan.as_ref().unwrap();
+        let p = plan.preview();
+        assert_eq!(p.exchange_ids, vec![secret_get, plain_get]);
+        assert!(!p.effective.include_bodies && !p.effective.include_sensitive_headers);
+        assert_eq!(p.omitted_sensitive_headers().count(), 3);
+        plan.text().to_string()
+    });
+    assert!(!text.contains(TOKEN) && !text.contains(COOKIE));
+    assert!(!text.contains("/upload"));
+    let dir = temp_dir("saved-filter");
+    let out = dir.join("saved.json");
+    view.update(cx, |this, cx| this.export_traffic_to(&out, cx));
+    wait_written(handle, &view, cx).await;
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A failed write shows the error and keeps the plan and panel; a folder as
 /// destination is refused; a retry writes exactly the planned bytes and
 /// reports path, size, digest and count.
