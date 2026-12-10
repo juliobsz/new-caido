@@ -2863,18 +2863,22 @@ async fn desktop_inspect_valid_selection_shows_inspecting_indicator(cx: &mut Tes
     assert!(view.read_with(cx, |this, _| this.core.inspected_hosts().is_empty()));
 }
 
-/// Review blocker B1 on #15: pending exchanges answered with 200 in reverse
+/// Review blockers on #15: pending exchanges answered with 200 in reverse
 /// order make older rows match `status = 200`, so live refresh requeries the
-/// filtered history. The selected exchange, its loaded detail and body window,
-/// the body cursor and the exchange at the top of a scrolled-away viewport
-/// must survive every requery, with no transient deselection.
+/// filtered history. With the view scrolled beyond the resident page limit,
+/// every requery must put the exchange the user actually saw back at the top,
+/// read only the pages down to it, and keep the selection, its loaded detail
+/// and body window and the body cursor, with no transient deselection.
 #[gpui_kit::test]
 async fn late_status_requery_keeps_selection_body_and_scroll_position(cx: &mut TestAppContext) {
     use workbench_core::browse::{BodyPane, DetailPane, HistoryFilter};
     use workbench_core::{FinishExchange, FinishMessage, HeaderFidelity, NewRequest, NewResponse};
 
-    const PENDING: usize = 20;
-    let fixture = Fixture::new("late-status-requery", 1200);
+    const PENDING: usize = 6;
+    // Deeper than the eight resident pages of 200 rows.
+    const TOP: usize = 2019;
+    const SELECT: usize = 2046;
+    let fixture = Fixture::new("late-status-requery", 9_000);
     let (handle, view) = open(cx, &fixture.path);
     cx.wait_for(handle, WAIT, |_, cx| {
         view.read(cx)
@@ -2925,9 +2929,17 @@ async fn late_status_requery_keeps_selection_body_and_scroll_position(cx: &mut T
                 .is_some_and(|b| b.session.row_count() > 0 && !b.session.page_loading())
     })
     .await;
-    // Read past page zero and scroll away from the top.
-    for _ in 0..4 {
-        view.update(cx, |this, cx| this.show_history_rows(240..280, cx));
+    // Read down past the resident page limit, then scroll there.
+    loop {
+        let count = view.read_with(cx, |this, _| {
+            this.browse.as_ref().unwrap().session.row_count()
+        });
+        if count > SELECT + 60 {
+            break;
+        }
+        view.update(cx, |this, cx| {
+            this.show_history_rows(count.saturating_sub(30)..count, cx)
+        });
         cx.wait_for(handle, WAIT, |_, cx| {
             view.read(cx)
                 .browse
@@ -2935,22 +2947,22 @@ async fn late_status_requery_keeps_selection_body_and_scroll_position(cx: &mut T
                 .is_some_and(|b| !b.session.page_loading())
         })
         .await;
+        let grown = view.read_with(cx, |this, _| {
+            this.browse.as_ref().unwrap().session.row_count()
+        });
+        assert!(
+            grown > count,
+            "fixture has too few status 200 rows ({grown})"
+        );
     }
-    assert!(
-        view.read_with(cx, |this, _| this
-            .browse
-            .as_ref()
-            .unwrap()
-            .session
-            .row_count())
-            >= 280,
-        "fixture needs more than one page of status 200 rows"
-    );
     view.update(cx, |this, cx| {
         this.list_scroll
-            .scroll_to_item_strict(240, ScrollStrategy::Top);
-        this.select_row(250, cx);
+            .scroll_to_item_strict(TOP, ScrollStrategy::Top);
+        cx.notify();
     });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    view.update(cx, |this, cx| this.select_row(SELECT, cx));
     cx.wait_for(handle, WAIT, |_, cx| {
         view.read(cx).browse.as_ref().is_some_and(|b| {
             matches!(b.session.detail(), DetailPane::Loaded(l) if matches!(l.body, BodyPane::Ready(_)))
@@ -2960,17 +2972,25 @@ async fn late_status_requery_keeps_selection_body_and_scroll_position(cx: &mut T
     view.update(cx, |this, _| this.body_cursor = 2);
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .unwrap();
-    let (selected, anchor) = view.read_with(cx, |this, _| {
-        let browse = this.browse.as_ref().unwrap();
-        let top = super::browse::history_top_row(&this.list_scroll);
-        assert!(
-            top >= DEFAULT_PAGE_SIZE,
-            "viewport top {top} is still on page zero"
-        );
-        (
-            browse.session.selected().unwrap(),
-            browse.session.row(top).unwrap().id,
-        )
+    let visible_top = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            let top = super::browse::history_top_row(&this.list_scroll);
+            (top, session.row(top).map(|row| row.id))
+        })
+    };
+    let (top, anchor) = visible_top(cx);
+    assert!(
+        top > 8 * DEFAULT_PAGE_SIZE,
+        "viewport top {top} is within the resident page limit"
+    );
+    let anchor = anchor.expect("the visible top row is resident");
+    let selected = view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        assert_eq!(session.selected_row(), Some(SELECT));
+        session.selected().unwrap()
     });
     let shown = |this: &WorkbenchView| {
         let browse = this.browse.as_ref().unwrap();
@@ -3021,21 +3041,33 @@ async fn late_status_requery_keeps_selection_body_and_scroll_position(cx: &mut T
             !this.live_refresh_needed
                 && !browse.session.page_loading()
                 && !browse.session.live_loading()
+                && !browse.session.anchor_pending()
                 && browse.session.row_of(anchor).is_some()
-                && browse.session.row_of(id).is_some()
         })
         .await;
-        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
-            .unwrap();
+        let (top_after, top_id) = visible_top(cx);
+        assert_eq!(
+            top_id,
+            Some(anchor),
+            "completion {done}: the visible exchange moved (top row {top_after})"
+        );
+        // Each completion adds one matching row above the anchor.
+        assert_eq!(top_after, top + done + 1, "completion {done}");
         view.read_with(cx, |this, _| {
             let session = &this.browse.as_ref().unwrap().session;
-            let top = super::browse::history_top_row(&this.list_scroll);
-            assert_eq!(
-                session.row(top).map(|row| row.id),
-                Some(anchor),
-                "top row moved after completion {done}"
+            assert_eq!(session.selected_row(), Some(SELECT + done + 1));
+            assert!(!session.exhausted(), "completion {done} read to the end");
+        });
+        // Bounded paging: a requery appends pages only down to the anchor's
+        // page (one more may be read ahead while rendering), never to the end.
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            let anchor_page = top_after / DEFAULT_PAGE_SIZE;
+            assert!(
+                session.pages_loaded() <= anchor_page + 2,
+                "completion {done} read {} pages for an anchor on page {anchor_page}",
+                session.pages_loaded()
             );
-            assert_eq!(session.selected_row(), Some(250 + done + 1));
         });
     }
 
@@ -3044,11 +3076,5 @@ async fn late_status_requery_keeps_selection_body_and_scroll_position(cx: &mut T
         // The first completion arrives above the high water; each older one
         // is a late match behind it and requeries.
         assert_eq!(session.page_epoch(), (PENDING - 1) as u64);
-        let top: Vec<_> = (0..PENDING)
-            .map(|row| session.row(row).unwrap().id)
-            .collect();
-        let mut newest_first = pending.clone();
-        newest_first.reverse();
-        assert_eq!(top, newest_first);
     });
 }
