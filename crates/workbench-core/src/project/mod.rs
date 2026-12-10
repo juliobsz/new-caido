@@ -32,6 +32,7 @@ mod annotation;
 mod exchange;
 mod inspect;
 mod saved_filters;
+mod scope;
 mod snapshot;
 mod storage;
 pub use saved_filters::{SavedFilterError, SavedHistoryFilter};
@@ -40,11 +41,12 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+use crate::scope::ScopeRule;
 use crate::trust::{CaIdentity, verify_certificate_der};
 
 pub use annotation::{
@@ -59,8 +61,11 @@ pub use exchange::{
     NewRequest, NewResponse, RECOVERY_INTERRUPTED_REASON, ReadStats, RecoveryReport, RevisionId,
     StartedExchange, StartedResponse, TerminalOutcome,
 };
+pub use scope::{SCOPE_WRITE_BUSY_WAIT, ScopeError};
 pub use snapshot::restore_backup;
 pub use storage::{LOCK_SUFFIX, is_user_private};
+
+pub(crate) use scope::ScopeChange;
 
 use annotation::{REQUIRED_V4_TABLES, SCHEMA_V4_EXTENSIONS};
 use exchange::{HistoryBounds, REQUIRED_V2_TABLES, ReadCounters, SCHEMA_V2_EXTENSIONS};
@@ -480,6 +485,12 @@ impl ProjectReader {
         exchange::read_exchange(&self.conn, &self.info.path, exchange_id, &self.counters)
     }
 
+    /// Reads the project's scope rules in creation order. Reads no exchange
+    /// rows.
+    pub fn scope_rules(&self) -> Result<Vec<ScopeRule>, ProjectError> {
+        scope::read_rules(&self.conn, &self.info.path)
+    }
+
     pub fn read_body_meta(&self, body_id: BodyId) -> Result<BodyMeta, ProjectError> {
         exchange::read_body_meta(&self.conn, &self.info.path, body_id)
     }
@@ -837,6 +848,12 @@ impl Project {
         exchange::read_exchange(&self.conn, &self.info.path, exchange_id, &self.counters)
     }
 
+    /// Reads the project's scope rules in creation order. Reads no exchange
+    /// rows.
+    pub fn scope_rules(&self) -> Result<Vec<ScopeRule>, ProjectError> {
+        scope::read_rules(&self.conn, &self.info.path)
+    }
+
     /// Reads body metadata independently of its chunk bytes.
     pub fn read_body_meta(&self, body_id: BodyId) -> Result<BodyMeta, ProjectError> {
         exchange::read_body_meta(&self.conn, &self.info.path, body_id)
@@ -863,6 +880,56 @@ impl Project {
             len,
             &self.counters,
         )
+    }
+
+    /// Adds, changes or removes one scope rule in its own transaction and
+    /// returns the stored rule (`None` after a removal). Capture evidence is
+    /// never modified.
+    pub(crate) fn apply_scope_change(
+        &mut self,
+        change: &ScopeChange,
+    ) -> Result<Option<ScopeRule>, ScopeError> {
+        // Wait at most SCOPE_WRITE_BUSY_WAIT for this write only, then put
+        // the connection's own busy timeout back for capture and trust.
+        let sql = |err| ScopeError::Project(ProjectError::sqlite(&self.info.path, err));
+        let previous_ms: i64 = self
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .map_err(sql)?;
+        self.conn
+            .busy_timeout(scope::SCOPE_WRITE_BUSY_WAIT)
+            .map_err(sql)?;
+        let result = scope::apply_change(&mut self.conn, &self.info.path, &self.info.id, change);
+        let restored = self
+            .conn
+            .busy_timeout(Duration::from_millis(previous_ms.max(0).unsigned_abs()))
+            .map_err(sql);
+        let stored = result?;
+        restored?;
+        Ok(stored)
+    }
+
+    /// Applies a scope change through a short-lived connection of its own,
+    /// for when a capture session or trust job holds the project's main
+    /// connection. The caller must hold the project's writer claim for the
+    /// whole call; SQLite serializes this write with the main connection,
+    /// waiting at most [`SCOPE_WRITE_BUSY_WAIT`] before [`ScopeError::Busy`].
+    pub(crate) fn apply_scope_change_for_info(
+        info: &ProjectInfo,
+        change: &ScopeChange,
+    ) -> Result<Option<ScopeRule>, ScopeError> {
+        let mut conn = connect(&info.path, &info.path)?;
+        set_checkpoint_on_close(&conn, false, &info.path)?;
+        configure(&conn, &info.path)?;
+        conn.busy_timeout(SCOPE_WRITE_BUSY_WAIT)
+            .map_err(|err| ProjectError::sqlite(&info.path, err))?;
+        let result = scope::apply_change(&mut conn, &info.path, &info.id, change);
+        let closed = conn
+            .close()
+            .map_err(|(_, err)| ProjectError::sqlite(&info.path, err));
+        let stored = result?;
+        closed?;
+        Ok(stored)
     }
 
     /// Reads the project's public local CA metadata, if configured.
@@ -1306,6 +1373,9 @@ fn attach(
     // under the writer claim without changing the project format.
     exchange::ensure_history_host_index(&conn, display)?;
     saved_filters::ensure_table(&conn, display)?;
+    // Additive organization table; created under the writer claim without
+    // changing the project format.
+    scope::ensure_table(&conn, display)?;
     let recovery_report = exchange::recover_orphaned_records(&mut conn, display)?;
     set_checkpoint_on_close(&conn, true, display)?;
     Ok((conn, info, recovery_report, pre_upgrade_backup))
@@ -1495,6 +1565,7 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
          {SCHEMA_V4_EXTENSIONS}"
     ))
     .map_err(sql)?;
+    scope::ensure_table(&tx, display)?;
     tx.execute(
         "INSERT INTO project (singleton, project_id, created_at_ms)
          VALUES (1, lower(hex(randomblob(16))), ?1)",

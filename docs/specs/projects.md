@@ -12,6 +12,7 @@ A project is the unit of capture ownership, search, annotations, backup and rest
 | Message revision | Exchange ID, request or response direction, source revision if derived, ordered header fields, fidelity label, body reference and terminal state. Missing responses are representable. |
 | Body and chunks | Capture layer, committed length, optional expected length, completeness and terminal reason. Each chunk has an offset and immutable bytes. Published ranges are contiguous from offset zero. |
 | Annotation | Exchange ID, optional revision, color and note. Editing a note leaves capture evidence untouched. |
+| Scope rule | Stable ID, in or out kind, and one canonical host or host-and-path-prefix pattern, unique per project. Rules label stored summaries for organization only. An out rule wins over an in rule, and an exchange no rule matches is unlabelled. Editing rules leaves capture evidence untouched and never controls capture. |
 
 Index insertion sequence and the fields used by shipped filters. Measure query plans on the reference dataset before adding another index. Use bounded chunk sizes and batched commits. Append each chunk and advance the committed length in one transaction. Finalize completeness only after the last bytes commit. Mark orphaned active records interrupted when recovering exclusive writer ownership on startup.
 
