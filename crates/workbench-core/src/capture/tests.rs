@@ -913,31 +913,49 @@ fn stalled_storage_fails_the_progress_wait_and_times_out_the_client() {
     config.faults = Some(faults.clone());
     let listener = start(&mut core, config);
 
-    // The origin sends the first half, then waits for the gate. Storage is
-    // held before the second half exists, so delivery cannot finish however
-    // fast the first half is committed.
+    // The origin sends the first half, then waits for the gate before the
+    // second. The writer is let drain the whole first half and go idle (the
+    // fast-storage ordering), then paused, and only then is the second half
+    // released. A pause applies to the writer's next command, so the second
+    // half's first append is what it holds on; an idle writer reports held
+    // only once such a command arrives.
     let (gate, gated) = mpsc::channel();
     let (origin, o) = gated_origin(LEN, 2, gated);
     let (mut c, head) = client_get(listener, origin, "/stalled-progress");
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     gate.send(()).unwrap();
     assert!(
-        wait_until(|| faults.appends_seen() > 0),
-        "no body append reached storage"
+        wait_until(|| faults.bytes_passed() >= LEN / 2),
+        "storage passed only {} bytes of the first half",
+        faults.bytes_passed()
     );
     faults.pause_writer();
-    assert!(wait_until(|| faults.writer_held()), "storage never held");
-    gate.send(()).unwrap();
+    gate.send(())
+        .expect("origin still waiting for the second half");
+    assert!(
+        wait_until(|| faults.writer_held()),
+        "storage never held the second half"
+    );
 
-    // Each chunk reaches the client only after it is queued for storage, so
-    // with the writer held at most the queue budget passes the first half.
+    // The relay forwards a frame only after every piece of it is queued for
+    // storage, and the held command keeps its queue permits. So the client
+    // gets at most one queue budget (`max(max_queued_bytes,
+    // DEFAULT_BODY_CHUNK_SIZE)`, as the writer sizes it) beyond the bytes
+    // storage has let through, which stay at exactly the first half.
+    let budget = QUEUE.max(DEFAULT_BODY_CHUNK_SIZE);
     c.set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
     let (partial, end) = read_to_end_checked(&mut c);
     assert_eq!(end, ReadEnd::TimedOut, "after {} bytes", partial.len());
+    let passed = faults.bytes_passed();
+    assert_eq!(
+        passed,
+        LEN / 2,
+        "a held writer let second-half bytes through"
+    );
     assert!(
-        partial.len() <= LEN / 2 + 2 * QUEUE,
-        "{} bytes passed a held writer",
+        partial.len() >= passed && partial.len() <= passed + budget,
+        "{} bytes reached the client with {passed} passed to storage",
         partial.len()
     );
     assert!(partial == pattern_bytes(0, partial.len()));
