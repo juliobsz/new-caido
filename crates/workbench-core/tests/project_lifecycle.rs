@@ -1873,3 +1873,125 @@ fn hollow_v4_database_missing_annotations_is_refused_before_write() {
     assert_not_a_project(Project::open(&path));
     assert_eq!(snapshot(&dir.0), before);
 }
+
+// Written and cleanly closed by Project at c63b915 (schema v3, the first
+// saved-filter commit of #19), before annotation storage existed. The source
+// filter deliberately includes mixed case and outer spaces. The request has
+// two three-byte binary chunks. Shared with the M4.1 qualification commit
+// 0739b7a.
+const SAVED_FILTER_V3: &[u8] = include_bytes!("fixtures/c63b915-saved-filter-v3.wbproj");
+
+#[test]
+fn v3_saved_filter_and_binary_request_survive_v4_upgrade() {
+    let dir = TempDir::new("v3-saved-filter-upgrade");
+    let path = dir.join("original.wbproj");
+    fs::write(&path, SAVED_FILTER_V3).unwrap();
+    assert_eq!(header_u32(&path, 60), 3);
+
+    let mut project = Project::open(&path).unwrap();
+    assert_eq!(project.info().format_version, PROJECT_FORMAT_VERSION);
+    let pre_upgrade = project.pre_upgrade_backup().unwrap().to_path_buf();
+    assert_eq!(header_u32(&pre_upgrade, 60), 3);
+    let expected = workbench_core::project::SavedHistoryFilter {
+        name: "IPv6 success".into(),
+        query: "  HOST = [::1] And status = 200  ".into(),
+        grammar_version: 1,
+    };
+    assert_eq!(
+        project.saved_history_filters().unwrap(),
+        std::slice::from_ref(&expected)
+    );
+    let exchange = project
+        .list_exchanges(workbench_core::ListOrder::Ascending, None, None)
+        .unwrap();
+    assert_eq!(exchange.len(), 1);
+    let detail = project.read_exchange(exchange[0].id).unwrap();
+    assert_eq!(detail.summary.path, "/synthetic-v3");
+    let body = detail.request.body.as_ref().unwrap().id;
+    const BINARY: [u8; 6] = [0, 255, 65, 128, 0, 90];
+    assert_eq!(project.read_body_range(body, 0, 64).unwrap().bytes, BINARY);
+
+    // The upgraded exchange takes a note and color without touching either.
+    let note = workbench_core::Annotation {
+        color: Some(workbench_core::AnnotationColor::Blue),
+        note: "binary request from the v3 core".into(),
+    };
+    project
+        .write_annotation(detail.summary.id, &note)
+        .unwrap()
+        .expect("a non-empty annotation is stored");
+    project.close().unwrap();
+
+    let reopened = Project::open(&path).unwrap();
+    assert!(reopened.pre_upgrade_backup().is_none());
+    assert_eq!(reopened.saved_history_filters().unwrap(), [expected]);
+    assert_eq!(reopened.read_exchange(detail.summary.id).unwrap(), detail);
+    assert_eq!(reopened.read_body_range(body, 0, 64).unwrap().bytes, BINARY);
+    assert_eq!(
+        reopened
+            .read_annotation(detail.summary.id)
+            .unwrap()
+            .unwrap()
+            .annotation,
+        note
+    );
+}
+
+#[test]
+fn saved_filters_persist_original_text_and_version_after_reopen() {
+    use workbench_core::browse::HISTORY_FILTER_GRAMMAR_VERSION;
+    use workbench_core::project::SavedFilterError;
+
+    let dir = TempDir::new("saved-filter-reopen");
+    let path = dir.join("saved.wbproj");
+    let project = Project::create(&path).unwrap();
+    let version = project.info().format_version;
+    project.close().unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("DROP TABLE saved_history_filters")
+        .unwrap();
+    drop(raw);
+
+    let mut project = Project::open(&path).unwrap();
+    assert_eq!(project.info().format_version, version);
+    assert!(project.saved_history_filters().unwrap().is_empty());
+    assert!(matches!(
+        project.save_history_filter(" ", "method=GET"),
+        Err(SavedFilterError::EmptyName)
+    ));
+    assert!(matches!(
+        project.save_history_filter("empty", " "),
+        Err(SavedFilterError::EmptyQuery)
+    ));
+    assert!(
+        matches!(project.save_history_filter("invalid", "host=localhost:80"), Err(SavedFilterError::InvalidQuery(error)) if error.offset == 14)
+    );
+    let text = "  HOST = [::1] And status = 200  ";
+    let entry = project
+        .save_history_filter("  IPv6 success  ", text)
+        .unwrap();
+    assert_eq!(entry.name, "IPv6 success");
+    assert_eq!(entry.query, text);
+    assert_eq!(entry.grammar_version, HISTORY_FILTER_GRAMMAR_VERSION);
+    assert!(matches!(
+        project.save_history_filter("IPv6 success", "status=500"),
+        Err(SavedFilterError::DuplicateName)
+    ));
+    project.close().unwrap();
+
+    let mut project = Project::open(&path).unwrap();
+    assert_eq!(project.saved_history_filters().unwrap(), [entry]);
+    project.remove_history_filter("IPv6 success").unwrap();
+    assert!(matches!(
+        project.remove_history_filter("IPv6 success"),
+        Err(SavedFilterError::Missing)
+    ));
+    project.close().unwrap();
+    assert!(
+        Project::open(path)
+            .unwrap()
+            .saved_history_filters()
+            .unwrap()
+            .is_empty()
+    );
+}

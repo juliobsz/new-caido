@@ -1748,6 +1748,24 @@ impl WorkbenchCore {
         self.project.as_mut().ok_or(ProjectError::NoOpenProject)
     }
 
+    pub fn saved_history_filters(
+        &mut self,
+    ) -> Result<Vec<project::SavedHistoryFilter>, ProjectError> {
+        self.project_mut()?.saved_history_filters()
+    }
+
+    pub fn save_history_filter(
+        &mut self,
+        name: &str,
+        query: &str,
+    ) -> Result<project::SavedHistoryFilter, project::SavedFilterError> {
+        self.project_mut()?.save_history_filter(name, query)
+    }
+
+    pub fn remove_history_filter(&mut self, name: &str) -> Result<(), project::SavedFilterError> {
+        self.project_mut()?.remove_history_filter(name)
+    }
+
     /// Updates the history filter text and returns the resulting snapshot.
     pub fn set_filter(&mut self, query: impl Into<String>) -> WorkbenchSnapshot {
         let query = query.into();

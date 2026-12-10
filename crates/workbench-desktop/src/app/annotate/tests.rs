@@ -4,7 +4,7 @@
 //! note's caret, selection and clipboard.
 
 use super::super::WorkbenchView;
-use super::super::tests::{Fixture, WAIT, open, press};
+use super::super::tests::{Fixture, WAIT, inspect_value, open, press};
 use super::AnnotationKey;
 use gpui_kit::test::{TestAppContextExt, TestWindowExt};
 use gpui_kit::{AnyWindowHandle, AppContext, ClipboardItem, Entity, Role, TestAppContext};
@@ -622,4 +622,100 @@ async fn note_cut_and_paste_round_trip(cx: &mut TestAppContext) {
     press(handle, cx, &secondary("x"));
     assert_eq!(clipboard(cx).as_deref(), Some("twöa\nb"));
     assert_eq!(shown(handle, cx).note, "");
+}
+
+/// With an exchange shown and the saved-filter panel open, Tab runs from the
+/// detail pane through the saved-filter name to the annotation controls and
+/// Shift+Tab back. Switching projects carries neither panel's unsaved text to
+/// the other project; the annotation draft returns with its own project.
+#[gpui_kit::test]
+async fn saved_filter_and_annotation_panels_share_tab_order_and_stay_per_project(
+    cx: &mut TestAppContext,
+) {
+    let first = Fixture::new("annotate-panels-a", 3);
+    let second = Fixture::new("annotate-panels-b", 3);
+    let (handle, view) = open(cx, &first.path);
+    wait_rows(handle, &view, cx).await;
+    let key_a = select(handle, &view, cx, "home").await;
+    press(handle, cx, "ctrl-3");
+    type_text(handle, cx, "draft for A");
+
+    let detail_focused = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            view.read(cx).detail_focus.is_focused(window)
+        })
+        .unwrap()
+    };
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(handle, cx, "saved-filter-name"));
+    type_text(handle, cx, "nm");
+    press(handle, cx, "shift-tab");
+    assert!(
+        detail_focused(cx),
+        "Shift+Tab from the name reaches the detail pane"
+    );
+    press(handle, cx, "tab");
+    assert!(focused(handle, cx, "saved-filter-name"));
+    // The panel's buttons share its Tab index, so Tab passes through them
+    // before the annotation controls, never skipping back to the detail pane.
+    let mut panel_stops = 0;
+    loop {
+        press(handle, cx, "tab");
+        if focused(handle, cx, "annotation-colors") {
+            break;
+        }
+        assert!(!detail_focused(cx), "Tab wrapped back to the detail pane");
+        assert!(!focused(handle, cx, "annotation-note"));
+        panel_stops += 1;
+        assert!(panel_stops < 8, "Tab never reached the annotation colors");
+    }
+    press(handle, cx, "tab");
+    assert!(focused(handle, cx, "annotation-note"));
+    press(handle, cx, "shift-tab");
+    assert!(focused(handle, cx, "annotation-colors"));
+    // Shift+Tab walks back through the panel to the name field.
+    for _ in 0..=panel_stops {
+        press(handle, cx, "shift-tab");
+    }
+    assert!(focused(handle, cx, "saved-filter-name"));
+    assert_eq!(inspect_value(handle, cx, "saved-filter-name"), "nm");
+    view.read_with(cx, |this, _| {
+        assert_eq!(
+            this.annotate.drafts.get(&key_a).map(|d| d.note.as_str()),
+            Some("draft for A")
+        );
+    });
+
+    wait_open(handle, &view, cx, &second.path).await;
+    let key_b = select(handle, &view, cx, "home").await;
+    assert_ne!(key_b.0, key_a.0);
+    assert_eq!(key_b.1, key_a.1, "fixtures share exchange IDs");
+    assert_eq!(shown(handle, cx).note, "", "A's draft is not shown for B");
+    view.read_with(cx, |this, _| {
+        assert!(!this.annotate.drafts.contains_key(&key_b));
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("saved-filter-panel").is_none());
+    })
+    .unwrap();
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(handle, cx, "saved-filter-name"));
+    assert_eq!(
+        inspect_value(handle, cx, "saved-filter-name"),
+        "",
+        "A's unsaved filter name is not shown for B"
+    );
+    press(handle, cx, "ctrl-shift-f");
+    assert_eq!(core_annotation(&view, cx, key_b.1), None);
+
+    wait_open(handle, &view, cx, &first.path).await;
+    assert_eq!(select(handle, &view, cx, "home").await, key_a);
+    assert_eq!(shown(handle, cx).note, "draft for A");
+    assert_eq!(
+        core_annotation(&view, cx, key_a.1),
+        None,
+        "nothing was saved"
+    );
 }

@@ -255,15 +255,17 @@ fn paste_text(text: &str) -> String {
 }
 
 impl Annotate {
-    /// Focus targets follow the detail pane (tab index 8) in the Tab order:
-    /// color choices, note, Save, Revert, Remove.
+    /// Focus targets come after the detail pane and the saved-filter panel
+    /// that follows it in the Tab order: color choices, note, Save, Revert,
+    /// Remove.
     pub(super) fn new(cx: &mut Context<WorkbenchView>) -> Self {
+        let first = super::saved_filters::TAB_INDEX + 1;
         Self {
-            colors_focus: cx.focus_handle().tab_index(9).tab_stop(true),
-            note_focus: cx.focus_handle().tab_index(10).tab_stop(true),
-            save_focus: cx.focus_handle().tab_index(11).tab_stop(true),
-            revert_focus: cx.focus_handle().tab_index(12).tab_stop(true),
-            remove_focus: cx.focus_handle().tab_index(13).tab_stop(true),
+            colors_focus: cx.focus_handle().tab_index(first).tab_stop(true),
+            note_focus: cx.focus_handle().tab_index(first + 1).tab_stop(true),
+            save_focus: cx.focus_handle().tab_index(first + 2).tab_stop(true),
+            revert_focus: cx.focus_handle().tab_index(first + 3).tab_stop(true),
+            remove_focus: cx.focus_handle().tab_index(first + 4).tab_stop(true),
             drafts: HashMap::new(),
             stored: HashMap::new(),
             load_errors: HashMap::new(),
