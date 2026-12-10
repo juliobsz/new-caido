@@ -61,12 +61,13 @@ pub use storage::{LOCK_SUFFIX, is_user_private};
 
 pub(crate) use scope::ScopeChange;
 
-use exchange::{REQUIRED_V2_TABLES, ReadCounters, SCHEMA_V2_EXTENSIONS};
+use exchange::{HistoryBounds, REQUIRED_V2_TABLES, ReadCounters, SCHEMA_V2_EXTENSIONS};
 use inspect::{Verdict, sidecar};
 use storage::WriterLock;
 
+use crate::history_filter::HistoryFilter;
 #[cfg(test)]
-pub(crate) use exchange::list_exchanges_query;
+pub(crate) use exchange::{history_query, list_exchanges_query};
 
 /// Oldest schema version this build can open and upgrade.
 pub const MIN_SUPPORTED_FORMAT_VERSION: u32 = 1;
@@ -399,9 +400,65 @@ impl ProjectReader {
             &self.info.path,
             order,
             limit,
-            cursor_seq,
+            HistoryBounds {
+                seq: cursor_seq,
+                response: None,
+            },
+            &HistoryFilter::default(),
             &self.counters,
         )
+    }
+
+    pub(crate) fn list_filtered_history(
+        &self,
+        order: ListOrder,
+        limit: usize,
+        seq: Option<i64>,
+        response: Option<i64>,
+        filter: &HistoryFilter,
+    ) -> Result<Vec<ExchangeSummary>, ProjectError> {
+        exchange::list_exchanges(
+            &self.conn,
+            &self.info.path,
+            order,
+            Some(limit),
+            HistoryBounds { seq, response },
+            filter,
+            &self.counters,
+        )
+    }
+
+    pub(crate) fn response_watermark(&self) -> Result<i64, ProjectError> {
+        exchange::response_watermark(&self.conn, &self.info.path)
+    }
+
+    pub(crate) fn has_late_status_match(
+        &self,
+        filter: &HistoryFilter,
+        after_revision: i64,
+        through_revision: i64,
+        through_seq: i64,
+    ) -> Result<bool, ProjectError> {
+        exchange::has_late_status_match(
+            &self.conn,
+            &self.info.path,
+            filter,
+            after_revision,
+            through_revision,
+            through_seq,
+        )
+    }
+
+    /// Checks whether the selected exchange is visible using its summary only.
+    pub fn history_selection_matches(
+        &self,
+        id: ExchangeId,
+        filter: &HistoryFilter,
+    ) -> Result<bool, ProjectError> {
+        Ok(self
+            .read_exchange_summaries(&[id])?
+            .first()
+            .is_some_and(|summary| filter.matches_summary(summary)))
     }
 
     /// Reads summaries for specific exchange IDs without loading headers or
@@ -748,7 +805,11 @@ impl Project {
             &self.info.path,
             order,
             limit,
-            cursor_seq,
+            HistoryBounds {
+                seq: cursor_seq,
+                response: None,
+            },
+            &HistoryFilter::default(),
             &self.counters,
         )
     }
@@ -1195,6 +1256,9 @@ fn attach(
         pre_upgrade_backup = Some(backup);
     }
 
+    // This optional index can be rebuilt from existing summaries. Install it
+    // under the writer claim without changing the project format.
+    exchange::ensure_history_host_index(&conn, display)?;
     // Additive organization table; created under the writer claim without
     // changing the project format.
     scope::ensure_table(&conn, display)?;
@@ -1487,6 +1551,7 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
         [created_at_ms],
     )
     .map_err(sql)?;
+    exchange::ensure_history_host_index(&tx, display)?;
     tx.commit().map_err(sql)?;
 
     storage::create_private_sidecars(target, display)?;
