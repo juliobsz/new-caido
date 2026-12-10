@@ -8,8 +8,8 @@ use super::ExportControl;
 use crate::StartupProject;
 use gpui_kit::test::{TestAppContextExt, TestQueryExt, TestWindowExt};
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Bounds, ElementId, Entity, Modifiers, Point, Role, TestAppContext,
-    WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext, Bounds, ClipboardItem, ElementId, Entity, Modifiers, Point, Role,
+    TestAppContext, WindowBounds, WindowOptions, px, size,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -678,6 +678,139 @@ async fn live_append_after_preview_keeps_the_plan(cx: &mut TestAppContext) {
         view.read(cx).core.listener_state().is_stopped()
     })
     .await;
+}
+
+/// Marks are explicit IDs, independent of the history filter: a marked row
+/// the filter hides stays marked, a row marked while filtered joins it, and a
+/// late capture that matches the filter is shown but never exported unless
+/// marked. Preview and the written file name exactly the marked IDs, with
+/// default redactions, and clearing the filter changes neither.
+#[gpui_kit::test]
+async fn filtered_history_exports_only_marked_ids(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("filter");
+    let (handle, view) = open_loaded(cx, &fixture).await;
+    let (secret_get, upload_post, plain_get) = (fixture.ids[0], fixture.ids[1], fixture.ids[2]);
+    let rows = |view: &Entity<WorkbenchView>, cx: &mut TestAppContext| {
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            (0..session.row_count())
+                .map(|i| session.row(i).unwrap().id)
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // Mark the GET with sensitive headers, then filter it out of view.
+    ctrl_click_row(handle, cx, fixture.row(1));
+    assert_eq!(marks(&view, cx), vec![secret_get]);
+    press(handle, cx, "ctrl-l");
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("method = POST".into())));
+    press(handle, cx, "ctrl-v");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.complete() && b.session.row_count() == 1)
+    })
+    .await;
+    render(handle, cx);
+    assert_eq!(rows(&view, cx), vec![upload_post]);
+    assert_eq!(marks(&view, cx), vec![secret_get], "hidden mark kept");
+
+    // Space marks the cursor row of the filtered history.
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    press(handle, cx, "space");
+    assert_eq!(marks(&view, cx), vec![secret_get, upload_post]);
+    assert!(label(handle, cx, "export-mark-count").contains('2'));
+
+    // A late capture that matches the filter appears but is not marked.
+    view.update(cx, |this, cx| {
+        this.listener_addr_input = "127.0.0.1:0".to_string();
+        this.toggle_capture(cx);
+    });
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_listening()
+    })
+    .await;
+    let bind_addr = view.read_with(cx, |this, _| {
+        this.core.listener_state().bind_addr().expect("listening")
+    });
+    std::thread::spawn(move || super::super::capture::run_test_binary_exchange(bind_addr))
+        .join()
+        .expect("exchange thread")
+        .expect("loopback exchange through the listener");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 2)
+    })
+    .await;
+    render(handle, cx);
+    let visible = rows(&view, cx);
+    let late = visible[0];
+    assert_eq!(visible, vec![late, upload_post]);
+    assert!(![secret_get, upload_post, plain_get].contains(&late));
+    assert_eq!(marks(&view, cx), vec![secret_get, upload_post]);
+
+    // Preview and export name exactly the marked IDs with default redaction.
+    press(handle, cx, "ctrl-shift-e");
+    preview(handle, &view, cx).await;
+    let text = view.read_with(cx, |this, _| {
+        let plan = this.export.plan.as_ref().unwrap();
+        let p = plan.preview();
+        assert_eq!(p.exchange_ids, vec![secret_get, upload_post]);
+        assert!(!p.effective.include_bodies && !p.effective.include_sensitive_headers);
+        let omitted: Vec<_> = p
+            .omitted_sensitive_headers()
+            .map(|h| (h.exchange_id, h.name.as_str()))
+            .collect();
+        assert_eq!(
+            omitted,
+            vec![
+                (secret_get, "AuThorization"),
+                (secret_get, "cOOKIE"),
+                (secret_get, "Set-COOKIE"),
+            ]
+        );
+        assert!(p.bodies.iter().all(|b| b.emitted.is_none()));
+        plan.text().to_string()
+    });
+    assert!(!text.contains(TOKEN) && !text.contains(COOKIE));
+    assert!(!text.contains("/plain") && !text.contains("/m2.1/echo"));
+    assert_eq!(text.matches("\"seq\":").count(), 2);
+
+    let dir = temp_dir("filter");
+    let out = dir.join("filtered.json");
+    view.update(cx, |this, cx| this.export_traffic_to(&out, cx));
+    wait_written(handle, &view, cx).await;
+    view.read_with(cx, |this, _| {
+        assert_eq!(this.export.write_error, None);
+        assert_eq!(this.export.receipt.as_ref().unwrap().exchange_count, 2);
+    });
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+
+    // Clearing the filter shows every row; marks and the plan stay as they are.
+    press(handle, cx, "ctrl-l");
+    press(handle, cx, "escape");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 4)
+    })
+    .await;
+    render(handle, cx);
+    assert_eq!(marks(&view, cx), vec![secret_get, upload_post]);
+    view.read_with(cx, |this, _| assert!(this.export_plan_current()));
+    assert!(!present(handle, cx, "export-stale"));
+
+    view.update(cx, |this, cx| this.toggle_capture(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A failed write shows the error and keeps the plan and panel; a folder as
