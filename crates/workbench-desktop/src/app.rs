@@ -2,6 +2,7 @@
 //! explicit loopback HTTP/1.1 capture, paged history table and request/response
 //! inspector.
 
+mod annotate;
 mod browse;
 mod capture;
 mod inspect;
@@ -127,6 +128,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", RetryHistory, Some("RetryButton")),
         KeyBinding::new("ctrl-shift-t", ToggleTrustPanel, None),
     ]);
+    annotate::bind_keys(cx);
     scope::bind_keys(cx);
 }
 
@@ -184,6 +186,8 @@ pub struct WorkbenchView {
     /// History row the smoke launch selects after paging the history.
     smoke_row: usize,
     smoke_completed: Rc<Cell<bool>>,
+    /// Notes and colors of exchanges: drafts, stored values and saves.
+    annotate: annotate::Annotate,
     /// Whether the project CA trust panel is expanded.
     trust_panel_open: bool,
     /// Whether explicit two-step CA regeneration confirmation is active.
@@ -325,6 +329,7 @@ impl WorkbenchView {
             smoke_trust,
             smoke_row,
             smoke_completed: Rc::new(Cell::new(false)),
+            annotate: annotate::Annotate::new(cx),
             trust_panel_open: false,
             trust_confirm_regen: false,
             scope,
@@ -488,6 +493,7 @@ impl WorkbenchView {
         self.pending_updated_ids.clear();
         self.trust_panel_open = false;
         self.trust_confirm_regen = false;
+        self.annotate.forget_stored();
         self.filter_task = None;
         self.saved_filters.reset();
         self.scope.reset();
@@ -601,6 +607,7 @@ impl WorkbenchView {
                 | CoreNotification::ProjectClosed { .. }
                 | CoreNotification::ExchangeRecorded { .. }
                 | CoreNotification::ExchangeUpdated { .. }
+                | CoreNotification::AnnotationUpdated { .. }
                 | CoreNotification::ListenerStarted { .. }
                 | CoreNotification::ListenerStopped { .. }
                 | CoreNotification::ListenerFailed { .. }
@@ -623,6 +630,7 @@ impl WorkbenchView {
 
 impl Render for WorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.restore_annotation_focus(window, cx);
         let filter_focused = self.filter_focus.is_focused(window);
         let history_focused = self.history_focus.is_focused(window);
         let detail_focused = self.detail_focus.is_focused(window);
@@ -641,7 +649,7 @@ impl Render for WorkbenchView {
             ""
         };
         let status_text = format!(
-            "{}{retry_hint} · Ctrl+Shift+T trust · Ctrl+Shift+S scope · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle · Up/Down select",
+            "{}{retry_hint} · Ctrl+Shift+T trust · Ctrl+Shift+S scope · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Ctrl+3 note · Ctrl+S save note · Tab cycle · Up/Down select",
             self.snapshot.status_line
         );
         let listener_controls = self.render_listener_controls(window, cx);
@@ -670,6 +678,11 @@ impl Render for WorkbenchView {
                 cx.listener(|this, _: &FocusHistory, w, cx| w.focus(&this.history_focus, cx)),
             )
             .on_action(cx.listener(|this, _: &FocusDetail, w, cx| w.focus(&this.detail_focus, cx)))
+            .on_action(
+                cx.listener(|this, _: &annotate::FocusAnnotationNote, w, cx| {
+                    this.focus_annotation_note(w, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &FocusListenerAddr, w, cx| {
                 w.focus(&this.listener_addr_focus, cx)
             }))
