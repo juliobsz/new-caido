@@ -7,6 +7,7 @@ mod capture;
 mod export;
 mod inspect;
 mod inspect_smoke;
+mod saved_filters;
 #[cfg(test)]
 mod tests;
 pub(crate) mod trust;
@@ -39,6 +40,9 @@ actions!(
         ClearFilter,
         FilterBackspace,
         PasteFilter,
+        ToggleSavedFilters,
+        SaveNamedFilter,
+        SavedFilterNameBackspace,
         ListenerAddrBackspace,
         InspectBackspace,
         ToggleCapture,
@@ -83,6 +87,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", ClearFilter, Some("Filter")),
         KeyBinding::new("backspace", FilterBackspace, Some("Filter")),
         KeyBinding::new("ctrl-v", PasteFilter, Some("Filter")),
+        KeyBinding::new("ctrl-shift-f", ToggleSavedFilters, None),
+        KeyBinding::new("enter", SaveNamedFilter, Some("SavedFilterName")),
+        KeyBinding::new(
+            "backspace",
+            SavedFilterNameBackspace,
+            Some("SavedFilterName"),
+        ),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-v", PasteFilter, Some("Filter")),
         KeyBinding::new("backspace", ListenerAddrBackspace, Some("ListenerAddr")),
@@ -138,6 +149,7 @@ pub struct WorkbenchView {
     history_filter: HistoryFilter,
     filter_error: Option<String>,
     filter_task: Option<Task<()>>,
+    saved_filters: saved_filters::SavedFilters,
     /// Retry button of the history failure banner, between the filter and
     /// the history in the Tab order while a page read has failed.
     retry_focus: FocusHandle,
@@ -287,6 +299,11 @@ impl WorkbenchView {
             history_filter: HistoryFilter::default(),
             filter_error: None,
             filter_task: None,
+            saved_filters: saved_filters::SavedFilters::new(
+                cx.focus_handle()
+                    .tab_index(saved_filters::TAB_INDEX)
+                    .tab_stop(true),
+            ),
             retry_focus,
             history_focus,
             detail_focus,
@@ -463,6 +480,7 @@ impl WorkbenchView {
     /// previous project are closed first, on the same background task, after
     /// any read in flight ends.
     fn start_project_job(&mut self, action: ProjectAction, cx: &mut Context<Self>) {
+        let previous_project = self.core.project_info().map(|info| info.id.clone());
         let job = self.core.begin_project_job(action);
         self.refresh(cx);
         let Ok(job) = job else {
@@ -474,6 +492,8 @@ impl WorkbenchView {
         self.trust_panel_open = false;
         self.trust_confirm_regen = false;
         self.reset_export();
+        self.filter_task = None;
+        self.saved_filters.reset();
         let readers = self.browse.take().map(|b| b.readers()).unwrap_or_default();
         self.browse_error = None;
         let work = cx.background_executor().spawn(async move {
@@ -484,7 +504,14 @@ impl WorkbenchView {
             let outcome = work.await;
             this.update(cx, |this, cx| {
                 let result = this.core.finish_project_job(outcome);
+                let current_project = this.core.project_info().map(|info| info.id.clone());
+                if current_project != previous_project || result.is_ok() {
+                    this.filter_query.clear();
+                    this.filter_error = None;
+                    this.history_filter = HistoryFilter::default();
+                }
                 if this.core.project_info().is_some() && !this.quit_requested {
+                    this.load_saved_filters();
                     this.start_browse(cx);
                 }
                 if std::mem::take(&mut this.startup_pending) {
@@ -529,11 +556,7 @@ impl WorkbenchView {
                         }
                     }
                     Err(error) => {
-                        let offset = this.filter_query.floor_char_boundary(error.offset);
-                        let column = this.filter_query[..offset].chars().count() + 1;
-                        this.filter_error = Some(format!(
-                            "Filter error at column {column}. {error}. Previous results remain visible."
-                        ));
+                        this.show_filter_error(&error);
                     }
                 }
                 cx.notify();
@@ -541,6 +564,14 @@ impl WorkbenchView {
             .ok();
         }));
         cx.notify();
+    }
+
+    fn show_filter_error(&mut self, error: &workbench_core::browse::FilterError) {
+        let offset = self.filter_query.floor_char_boundary(error.offset);
+        let column = self.filter_query[..offset].chars().count() + 1;
+        self.filter_error = Some(format!(
+            "Filter error at column {column}. {error}. Previous results remain visible."
+        ));
     }
 
     fn consume_notifications(&mut self) {
@@ -618,6 +649,7 @@ impl Render for WorkbenchView {
         let project_label = self.snapshot.project.label();
         let history = self.render_history(cx);
         let detail = self.render_detail(window, cx);
+        let saved_filters = self.render_saved_filters(window, cx);
         let filter_error = self.filter_error.clone();
 
         let el = div()
@@ -647,6 +679,9 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &NextWindow, _w, cx| this.step_window(1, cx)))
             .on_action(cx.listener(|this, _: &PrevWindow, _w, cx| this.step_window(-1, cx)))
             .on_action(cx.listener(|this, _: &RetryHistory, w, cx| this.retry_history(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSavedFilters, w, cx| {
+                this.toggle_saved_filters(w, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleTrustPanel, _w, cx| this.toggle_trust_panel(cx)),
             )
@@ -772,7 +807,8 @@ impl Render for WorkbenchView {
                                 d.text_color(rgb(0x6c7086))
                             })
                             .child(filter_display),
-                    ),
+                    )
+                    .children(self.render_saved_filter_button(cx)),
             )
             .when_some(filter_error, |d, error| {
                 d.child(
@@ -787,6 +823,7 @@ impl Render for WorkbenchView {
                         .child(error),
                 )
             })
+            .children(saved_filters)
             // Outside the history listbox, so its Retry button is not read
             // as part of the list.
             .children(history_failure)
