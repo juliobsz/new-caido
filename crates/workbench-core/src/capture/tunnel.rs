@@ -51,6 +51,7 @@ const RELAY_BUFFER: usize = 16 * 1024;
 pub(super) async fn handle_connect(
     mut req: Request<Incoming>,
     conn_id: ConnectionId,
+    peer: std::net::SocketAddr,
     tunneled: &AtomicBool,
     ctx: Arc<ServerContext>,
 ) -> Response<CaptureBody> {
@@ -80,6 +81,16 @@ pub(super) async fn handle_connect(
             StatusCode::BAD_GATEWAY,
             "Refused proxy loop back to the capture listener itself.\n",
         );
+    }
+    // Only an explicitly selected host is inspected; everything else passes
+    // through opaquely below.
+    if let Some(inspection) = ctx.inspection.clone()
+        && let Some(index) = inspection.find(&host, port)
+    {
+        return super::intercept::handle_inspected_connect(
+            req, conn_id, peer, tunneled, ctx, inspection, index,
+        )
+        .await;
     }
 
     let started_instant = Instant::now();
@@ -189,7 +200,10 @@ struct TunnelRecords {
 }
 
 /// Records the tunnel's `200` once the client connection is upgraded.
-async fn record_established(ctx: &ServerContext, exchange_id: ExchangeId) -> Option<RevisionId> {
+pub(super) async fn record_established(
+    ctx: &ServerContext,
+    exchange_id: ExchangeId,
+) -> Option<RevisionId> {
     ctx.writer
         .begin_response(
             exchange_id,
@@ -398,7 +412,7 @@ where
 }
 
 /// Resolves once the session signals shutdown (or its signal is gone).
-async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+pub(super) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     loop {
         if *rx.borrow_and_update() {
             return;
