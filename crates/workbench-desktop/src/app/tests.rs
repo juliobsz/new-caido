@@ -2413,6 +2413,70 @@ async fn saved_filters_follow_project_and_keep_original_text(cx: &mut TestAppCon
     );
 }
 
+/// The saved-filter panel follows the detail pane in the Tab order, so the
+/// listener, inspection, filter, retry, history and detail order of the
+/// merged parent is unchanged, and Ctrl+Shift+F moves focus in and out.
+#[gpui_kit::test]
+async fn saved_filter_panel_follows_detail_in_tab_order(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("saved-filter-tabs", 5);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 5)
+    })
+    .await;
+    let focused = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).focused() == Some(true)
+        })
+        .unwrap()
+    };
+    // The detail pane has no test id; read its focus handle.
+    let detail_focused = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            view.read(cx).detail_focus.is_focused(window)
+        })
+        .unwrap()
+    };
+
+    // Closed panel: the filter field is followed by the history.
+    press(handle, cx, "ctrl-l");
+    assert!(focused(cx, "filter"));
+    press(handle, cx, "tab");
+    assert!(focused(cx, "history"));
+    press(handle, cx, "tab");
+    assert!(detail_focused(cx));
+
+    // Open panel: the shortcut focuses the name field, which sits after the
+    // detail pane in both directions.
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(cx, "saved-filter-name"));
+    press(handle, cx, "n");
+    press(handle, cx, "shift-tab");
+    assert!(detail_focused(cx));
+    press(handle, cx, "tab");
+    assert!(focused(cx, "saved-filter-name"));
+    press(handle, cx, "m");
+    assert_eq!(inspect_value(handle, cx, "saved-filter-name"), "nm");
+
+    // From the filter field the history still comes next with the panel open.
+    press(handle, cx, "ctrl-l");
+    press(handle, cx, "tab");
+    assert!(focused(cx, "history"));
+
+    // Closing the open panel returns focus to the filter field.
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(cx, "filter"));
+    cx.update_window(handle, |_, window, _| {
+        assert!(window.try_find("saved-filter-panel").is_none());
+    })
+    .unwrap();
+}
+
 // --- Selected-host HTTPS inspection form (M3.2) -------------------------------
 
 /// A loopback port that was free a moment ago.

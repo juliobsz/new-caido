@@ -6,6 +6,11 @@ use workbench_core::project::{SavedFilterError, SavedHistoryFilter};
 
 use super::{SaveNamedFilter, SavedFilterNameBackspace, WorkbenchView};
 
+/// Tab position of the saved-filter panel controls: after the detail pane
+/// (8), so the listener, inspection, filter, retry, history and detail order
+/// stays unchanged.
+pub(super) const TAB_INDEX: isize = 9;
+
 pub(super) struct SavedFilters {
     focus: FocusHandle,
     open: bool,
@@ -272,7 +277,7 @@ fn button(
 ) -> Button {
     Button::new(id)
         .accessibility_label(label)
-        .tab_index(6)
+        .tab_index(TAB_INDEX)
         .cursor_pointer()
         .px_2()
         .border_1()

@@ -292,7 +292,9 @@ impl WorkbenchView {
             filter_error: None,
             filter_task: None,
             saved_filters: saved_filters::SavedFilters::new(
-                cx.focus_handle().tab_index(6).tab_stop(true),
+                cx.focus_handle()
+                    .tab_index(saved_filters::TAB_INDEX)
+                    .tab_stop(true),
             ),
             retry_focus,
             history_focus,
