@@ -651,3 +651,48 @@ async fn scope_edits_stay_responsive_and_retry_under_writer_contention(cx: &mut 
     );
     assert_eq!(row_scopes(handle, cx, 4), [NONE, IN, IN, IN]);
 }
+
+/// Scope labels follow the rows the history filter keeps: a host filter
+/// typed into the normal filter field shows only matching exchanges, each
+/// with the label of its own rule, and labelling the filtered page reads no
+/// detail or body.
+#[gpui_kit::test]
+async fn scope_labels_follow_the_filtered_history(cx: &mut TestAppContext) {
+    let a = Fixture::new("filtered", TARGETS);
+    let (handle, view) = open(cx, &a.path);
+    wait_loaded(handle, &view, cx, &a.path, 4).await;
+
+    press(handle, cx, "ctrl-shift-s");
+    type_text(handle, cx, "*.example.com");
+    press(handle, cx, "enter");
+    type_text(handle, cx, "api.example.com/admin/");
+    press(handle, cx, "tab");
+    press(handle, cx, "space");
+    press(handle, cx, "shift-tab");
+    press(handle, cx, "enter");
+    assert_eq!(stored_rules(&view, cx).len(), 2);
+    press(handle, cx, "escape");
+
+    press(handle, cx, "ctrl-l");
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "host = api.example.com".into(),
+        ))
+    });
+    press(handle, cx, "ctrl-v");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            b.session.exhausted() && b.session.row_count() == 2 && !b.session.page_loading()
+        })
+    })
+    .await;
+    // Newest first: api.example.com/admin/panel, api.example.com/v1/users.
+    assert_eq!(row_scopes(handle, cx, 2), [OUT, IN]);
+    let reads = view.read_with(cx, |this, _| {
+        let b = this.browse.as_ref().unwrap();
+        (b.history_stats, b.detail_stats)
+    });
+    assert_eq!(reads.0.body_chunk_rows, 0);
+    assert_eq!(reads.0.body_range_reads, 0);
+    assert_eq!(reads.0.detail_reads, 0);
+}

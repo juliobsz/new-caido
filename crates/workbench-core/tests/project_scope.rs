@@ -515,3 +515,88 @@ fn pre_fix_scope_table_keeps_live_rules_and_stops_reusing_ids() {
     assert_eq!(rule_rows(&core), expected);
     core.close_project().unwrap();
 }
+
+/// Scope labels apply to the rows an indexed history filter returns, exactly
+/// as to unfiltered rows: paging a filtered history and labelling it reads no
+/// details or bodies, scope edits work while that reader is open, and the
+/// project's writer claim still refuses a second workbench.
+#[test]
+fn labels_follow_filtered_history_without_reading_bodies() {
+    use workbench_core::browse::{Accepted, BrowseSession, HistoryFilter};
+
+    let dir = TempDir::new("filtered");
+    let path = dir.join("filtered.wbproj");
+    let mut core = WorkbenchCore::new();
+    let info = core.create_project(&path).unwrap();
+    store(&mut core, "app.example.com", "/", b"\x00\xffone");
+    store(&mut core, "app.example.com:8443", "/logout", b"two");
+    store(&mut core, "cdn.example.com", "/a.js", b"three");
+    store(&mut core, "other.org", "/", b"four");
+    store(&mut core, "APP.example.com", "/api/", b"five");
+    core.add_scope_rule(&info.id, ScopeKind::In, "*.example.com")
+        .unwrap();
+    core.add_scope_rule(&info.id, ScopeKind::Out, "app.example.com/logout")
+        .unwrap();
+
+    let page_labels = |core: &WorkbenchCore, query: &str| {
+        let rules = core.scope_rules().unwrap();
+        let reader = core.open_reader().unwrap();
+        let filter = HistoryFilter::parse(query).unwrap();
+        let mut session = BrowseSession::with_filter(1, info.id.clone(), 2, filter);
+        while let Some(request) = session.next_page_request() {
+            let result = request.run(&reader);
+            assert_eq!(session.accept_page(request, result), Accepted::Applied);
+        }
+        let labels: Vec<(String, ScopeLabel)> = (0..session.row_count())
+            .map(|i| {
+                let s = session.row(i).unwrap();
+                (
+                    format!("{}{}", s.authority, s.path),
+                    rules.classify_summary(s),
+                )
+            })
+            .collect();
+        let stats = reader.read_stats();
+        assert_eq!(
+            (
+                stats.detail_reads,
+                stats.body_range_reads,
+                stats.body_chunk_rows,
+                stats.body_bytes
+            ),
+            (0, 0, 0, 0)
+        );
+        labels
+    };
+
+    // Newest first; the host filter ignores ports and case.
+    assert_eq!(
+        page_labels(&core, "host = app.example.com"),
+        vec![
+            ("APP.example.com/api/".into(), ScopeLabel::In),
+            ("app.example.com:8443/logout".into(), ScopeLabel::Out),
+            ("app.example.com/".into(), ScopeLabel::In),
+        ]
+    );
+    assert_eq!(
+        page_labels(&core, "host = other.org and status = 200"),
+        vec![("other.org/".into(), ScopeLabel::Unlabelled)]
+    );
+    assert!(page_labels(&core, "status = 404").is_empty());
+
+    // Writer claim and scope edits while a reader is open.
+    let reader = core.open_reader().unwrap();
+    let mut second = WorkbenchCore::new();
+    assert!(matches!(
+        second.open_project(&path).unwrap_err(),
+        workbench_core::ProjectError::Busy { .. }
+    ));
+    core.add_scope_rule(&info.id, ScopeKind::Out, "cdn.example.com")
+        .unwrap();
+    drop(reader);
+    assert_eq!(
+        page_labels(&core, "host = cdn.example.com"),
+        vec![("cdn.example.com/a.js".into(), ScopeLabel::Out)]
+    );
+    core.close_project().unwrap();
+}
