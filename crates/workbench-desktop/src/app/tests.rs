@@ -3415,4 +3415,3 @@ async fn hidden_selection_drops_finished_and_pending_message_search(cx: &mut Tes
     })
     .await;
 }
-

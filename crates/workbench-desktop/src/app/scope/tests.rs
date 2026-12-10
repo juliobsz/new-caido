@@ -696,3 +696,224 @@ async fn scope_labels_follow_the_filtered_history(cx: &mut TestAppContext) {
     assert_eq!(reads.0.body_range_reads, 0);
     assert_eq!(reads.0.detail_reads, 0);
 }
+
+/// Every keyboard focus target of the M4.1 panels, by element ID.
+const FOCUS_IDS: &[&str] = &[
+    "listener-addr",
+    "inspect-host",
+    "inspect-upstream",
+    "inspect-roots",
+    "listener-toggle",
+    "scope-pattern",
+    "scope-kind",
+    "scope-submit",
+    "scope-cancel",
+    "scope-rules",
+    "scope-change",
+    "scope-remove",
+    "scope-hide",
+    "filter",
+    "history-retry",
+    "history",
+    "detail",
+    "saved-filter-name",
+    "annotation-colors",
+    "annotation-note",
+    "annotation-save",
+    "annotation-revert",
+    "annotation-remove",
+    "message-search-input",
+];
+
+fn focused_id(handle: AnyWindowHandle, cx: &mut TestAppContext) -> String {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let hits: Vec<&str> = FOCUS_IDS
+            .iter()
+            .copied()
+            .filter(|id| {
+                window
+                    .try_find(*id)
+                    .is_some_and(|e| e.focused() == Some(true))
+            })
+            .collect();
+        match hits.as_slice() {
+            [] => {
+                let other: Vec<String> = gpui_kit::base::test_support::snapshots(window)
+                    .into_iter()
+                    .filter(|e| e.focused() == Some(true))
+                    .map(|e| format!("{:?}", e.path().last()))
+                    .collect();
+                if other.is_empty() {
+                    "<unobserved>".to_string()
+                } else {
+                    format!("<{}>", other.join("|"))
+                }
+            }
+            [one] => (*one).to_string(),
+            many => many.join("+"),
+        }
+    })
+    .unwrap()
+}
+
+fn value_of(handle: AnyWindowHandle, cx: &mut TestAppContext, id: &'static str) -> String {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(id)
+            .and_then(|e| e.value().map(str::to_string))
+            .unwrap_or_else(|| "<absent>".to_string())
+    })
+    .unwrap()
+}
+
+/// Every focus target in the window, by element ID; the detail pane, which
+/// registers no test element, is named from its focus handle.
+fn focused_target(
+    handle: AnyWindowHandle,
+    view: &Entity<WorkbenchView>,
+    cx: &mut TestAppContext,
+) -> String {
+    let detail = view.read_with(cx, |this, _| this.detail_focus.clone());
+    let named = focused_id(handle, cx);
+    let is_detail = cx
+        .update_window(handle, |_, window, _| detail.is_focused(window))
+        .unwrap();
+    if is_detail {
+        "detail".to_string()
+    } else {
+        named
+    }
+}
+
+fn tab_cycle(
+    handle: AnyWindowHandle,
+    view: &Entity<WorkbenchView>,
+    cx: &mut TestAppContext,
+    key: &str,
+) -> Vec<String> {
+    let mut seen = vec![focused_target(handle, view, cx)];
+    for _ in 0..40 {
+        press(handle, cx, key);
+        let id = focused_target(handle, view, cx);
+        if id == seen[0] {
+            return seen;
+        }
+        seen.push(id);
+    }
+    panic!("Tab never returned to {}: {seen:?}", seen[0]);
+}
+
+/// With the scope, saved-filter, annotation and message-search controls all
+/// shown together, Tab and Shift+Tab follow the window top to bottom: the
+/// scope panel sits between the listener controls and the filter without
+/// splitting the inspection form, and the message-search buttons below the
+/// body follow the annotation controls above it. Typing reaches only the
+/// focused input, and leaving a panel with Escape returns focus predictably.
+#[gpui_kit::test]
+async fn m41_panels_keep_visual_tab_order_and_route_typing(cx: &mut TestAppContext) {
+    let a = Fixture::new("keyboard", TARGETS);
+    let (handle, view) = open(cx, &a.path);
+    wait_loaded(handle, &view, cx, &a.path, 4).await;
+
+    // Select the newest exchange and open every panel.
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    press(handle, cx, "ctrl-f");
+    assert_eq!(focused_target(handle, &view, cx), "message-search-input");
+    press(handle, cx, "ctrl-shift-f");
+    assert_eq!(focused_target(handle, &view, cx), "saved-filter-name");
+    press(handle, cx, "ctrl-shift-s");
+    assert_eq!(focused_target(handle, &view, cx), "scope-pattern");
+    press(handle, cx, "ctrl-3");
+    assert_eq!(focused_target(handle, &view, cx), "annotation-note");
+
+    press(handle, cx, "ctrl-shift-l");
+    let forward = tab_cycle(handle, &view, cx, "tab");
+    let named = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|id| match id.as_str() {
+                "<Some(Name(\"saved-filter-save\"))>" => "saved-filter-save".into(),
+                "<Some(Name(\"message-search-next\"))>" => "message-search-next".into(),
+                "<Some(Name(\"message-search-close\"))>" => "message-search-close".into(),
+                other => other.to_string(),
+            })
+            .collect()
+    };
+    let expected = [
+        "listener-addr",
+        "inspect-host",
+        "inspect-upstream",
+        "inspect-roots",
+        "listener-toggle",
+        "scope-hide",
+        "scope-pattern",
+        "scope-kind",
+        "scope-submit",
+        "filter",
+        "history",
+        "detail",
+        "saved-filter-name",
+        "saved-filter-save",
+        "annotation-colors",
+        "annotation-note",
+        "annotation-save",
+        "annotation-revert",
+        "annotation-remove",
+        "message-search-next",
+        "message-search-close",
+    ];
+    assert_eq!(named(&forward), expected);
+    let mut backward = named(&tab_cycle(handle, &view, cx, "shift-tab"));
+    backward[1..].reverse();
+    assert_eq!(backward, expected, "Shift+Tab is not the reverse of Tab");
+
+    // Typing reaches only the focused input.
+    for (key, id) in [
+        ("ctrl-l", "filter"),
+        ("ctrl-f", "message-search-input"),
+        ("ctrl-3", "annotation-note"),
+    ] {
+        press(handle, cx, key);
+        assert_eq!(focused_target(handle, &view, cx), id);
+        let before: Vec<String> = FOCUS_IDS.iter().map(|i| value_of(handle, cx, i)).collect();
+        type_text(handle, cx, "z");
+        let after: Vec<String> = FOCUS_IDS.iter().map(|i| value_of(handle, cx, i)).collect();
+        let changed: Vec<&str> = FOCUS_IDS
+            .iter()
+            .zip(before.iter().zip(&after))
+            .filter(|(_, (b, a))| b != a)
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(changed, [id], "typing after {key}");
+    }
+    for id in ["scope-pattern", "saved-filter-name"] {
+        cx.update_window(handle, |_, window, cx| window.click(id, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(focused_target(handle, &view, cx), id);
+        let before: Vec<String> = FOCUS_IDS.iter().map(|i| value_of(handle, cx, i)).collect();
+        type_text(handle, cx, "q");
+        let after: Vec<String> = FOCUS_IDS.iter().map(|i| value_of(handle, cx, i)).collect();
+        let changed: Vec<&str> = FOCUS_IDS
+            .iter()
+            .zip(before.iter().zip(&after))
+            .filter(|(_, (b, a))| b != a)
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(changed, [id], "typing after clicking {id}");
+    }
+
+    // Escape: message search returns to the detail pane; the scope panel,
+    // with no change in progress, hides and returns to the history.
+    press(handle, cx, "ctrl-f");
+    press(handle, cx, "escape");
+    assert_eq!(focused_target(handle, &view, cx), "detail");
+    cx.update_window(handle, |_, window, cx| window.click("scope-pattern", cx))
+        .unwrap();
+    cx.run_until_parked();
+    press(handle, cx, "escape");
+    assert_eq!(focused_target(handle, &view, cx), "history");
+    assert!(label(handle, cx, "scope-panel").is_none());
+}

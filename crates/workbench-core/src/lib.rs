@@ -43,12 +43,12 @@ pub use project::{
     RecoveryReport, RevisionId, SCOPE_WRITE_BUSY_WAIT, ScopeError, StartedExchange,
     StartedResponse, TerminalOutcome,
 };
+pub use project::{
+    Annotation, AnnotationColor, AnnotationSaved, MAX_ANNOTATION_NOTE_BYTES, StoredAnnotation,
+};
 pub use scope::{
     MAX_SCOPE_PATTERN_BYTES, ScopeKind, ScopeLabel, ScopeMatch, ScopePattern, ScopePatternError,
     ScopeRule, ScopeRuleId, ScopeRules,
-};
-pub use project::{
-    Annotation, AnnotationColor, AnnotationSaved, MAX_ANNOTATION_NOTE_BYTES, StoredAnnotation,
 };
 pub use trust::{
     CaIdentity, CaSummary, CredentialStore, CredentialStoreError, CredentialStoreErrorKind,
