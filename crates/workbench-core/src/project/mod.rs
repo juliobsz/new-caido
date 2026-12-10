@@ -30,8 +30,10 @@
 
 mod exchange;
 mod inspect;
+mod saved_filters;
 mod scope;
 mod storage;
+pub use saved_filters::{SavedFilterError, SavedHistoryFilter};
 
 use std::fmt;
 use std::fs;
@@ -1259,6 +1261,7 @@ fn attach(
     // This optional index can be rebuilt from existing summaries. Install it
     // under the writer claim without changing the project format.
     exchange::ensure_history_host_index(&conn, display)?;
+    saved_filters::ensure_table(&conn, display)?;
     // Additive organization table; created under the writer claim without
     // changing the project format.
     scope::ensure_table(&conn, display)?;
@@ -1552,6 +1555,7 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
     )
     .map_err(sql)?;
     exchange::ensure_history_host_index(&tx, display)?;
+    saved_filters::ensure_table(&tx, display)?;
     tx.commit().map_err(sql)?;
 
     storage::create_private_sidecars(target, display)?;
