@@ -13,14 +13,17 @@ use std::{env, fs, process};
 use rusqlite::{Connection, OpenFlags};
 use workbench_core::project::SavedHistoryFilter;
 use workbench_core::{
-    Annotation, AnnotationColor, ListOrder, PROJECT_FORMAT_VERSION, Project, ScopeKind, ScopeLabel,
-    WorkbenchCore, restore_backup,
+    Annotation, AnnotationColor, ListOrder, PROJECT_FORMAT_VERSION, Project, ScopeError, ScopeKind,
+    ScopeLabel, WorkbenchCore, restore_backup,
 };
 
-// Written and cleanly closed by WorkbenchCore at #22 head 6a29587 (schema v3):
-// five exchanges with binary request and response bodies (request bodies in
-// three-byte chunks) and scope rules added, changed and removed so the IDs
-// have a gap (rule 5 was removed) and rule 3 changed kind and pattern.
+// Written and cleanly closed by WorkbenchCore at #22 head 6a29587 (schema v3),
+// before rule IDs were made non-reusable: its `scope_rules` table has no
+// AUTOINCREMENT. Five exchanges with binary request and response bodies
+// (request bodies in three-byte chunks) and scope rules added, changed and
+// removed, so rule 3 changed kind and pattern and rule 5 was removed. That
+// removal left no record in this pre-fix file and cannot be reconstructed;
+// the test only requires that no ID is reissued after the upgrade.
 const SCOPE_RULES_V3: &[u8] = include_bytes!("fixtures/6a29587-scope-rules-v3.wbproj");
 const SCOPE_PROJECT_ID: &str = "f405ed79c0ca2d9d2de81fc4a0894e02";
 
@@ -51,6 +54,32 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Whether the stored scope table issues IDs with a high-water mark. Probes
+/// a copy, so no SQLite sidecar ever appears beside a standalone snapshot.
+fn scope_ids_are_non_reusable(path: &Path) -> bool {
+    let probe = path.with_extension("ddl-probe");
+    fs::copy(path, &probe).unwrap();
+    let ddl = scope_table_ddl(&probe);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = probe.clone().into_os_string();
+        name.push(suffix);
+        let _ = fs::remove_file(name);
+    }
+    ddl.to_ascii_uppercase().contains("AUTOINCREMENT")
+}
+
+fn scope_table_ddl(path: &Path) -> String {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let ddl: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'scope_rules'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    ddl
 }
 
 fn header_u32(path: &Path, offset: usize) -> u32 {
@@ -198,6 +227,7 @@ fn v3_scope_rules_survive_v4_upgrade_live_backup_restore_and_reopen() {
     assert_eq!(header_u32(&original, 60), 3);
     let baseline_copy = dir.join("baseline.wbproj");
     fs::write(&baseline_copy, SCOPE_RULES_V3).unwrap();
+    assert!(!scope_ids_are_non_reusable(&baseline_copy), "pre-fix input");
     let baseline = evidence(&baseline_copy);
     assert!(baseline.iter().any(|row| row.starts_with("body_chunks:")));
 
@@ -213,6 +243,7 @@ fn v3_scope_rules_survive_v4_upgrade_live_backup_restore_and_reopen() {
     assert_eq!(labels(&core), fixture_labels());
     core.close_project().unwrap();
     assert_eq!(evidence(&original), baseline, "upgrade changed evidence");
+    assert!(scope_ids_are_non_reusable(&original));
 
     // Notes and a saved filter next to the rules, written by the v4 core.
     let mut project = Project::open(&original).unwrap();
@@ -241,23 +272,34 @@ fn v3_scope_rules_survive_v4_upgrade_live_backup_restore_and_reopen() {
     let info = core.open_project(&original).unwrap();
     let backup = dir.join("backup.wbproj");
     core.open_reader().unwrap().backup_to(&backup).unwrap();
+    let removed = core
+        .add_scope_rule(&info.id, ScopeKind::In, "removed-after-backup.test")
+        .unwrap();
+    assert!(
+        removed.id.as_i64() > 4,
+        "new rules follow the highest live ID"
+    );
+    core.remove_scope_rule(&info.id, removed.id).unwrap();
     let late = core
         .add_scope_rule(&info.id, ScopeKind::Out, "other.test")
         .unwrap();
-    // #22 declares `id INTEGER PRIMARY KEY` without AUTOINCREMENT, so the
-    // ID of the removed highest rule (5) is handed out again. Rule IDs are
-    // only referenced in memory, but this pins the behaviour until #22
-    // decides whether to keep it.
-    assert_eq!(
-        late.id.as_i64(),
-        5,
-        "current #22 behaviour reuses the removed top ID"
-    );
+    assert!(late.id > removed.id, "a removed rule ID was issued again");
+    // A caller still holding the removed ID cannot reach the newer rule.
+    assert!(matches!(
+        core.update_scope_rule(&info.id, removed.id, ScopeKind::In, "x.test")
+            .unwrap_err(),
+        ScopeError::Missing(id) if id == removed.id
+    ));
+    assert!(matches!(
+        core.remove_scope_rule(&info.id, removed.id).unwrap_err(),
+        ScopeError::Missing(_)
+    ));
     let mut after_late = fixture_labels();
     after_late[4].1 = ScopeLabel::Out;
     assert_eq!(labels(&core), after_late);
     core.close_project().unwrap();
     assert_eq!(header_u32(&backup, 60), 4);
+    assert!(scope_ids_are_non_reusable(&backup));
 
     // Restore to a fresh destination; an existing one is refused.
     let restored = dir.join("restored.wbproj");
@@ -289,22 +331,34 @@ fn v3_scope_rules_survive_v4_upgrade_live_backup_restore_and_reopen() {
         project.close().unwrap();
     }
 
-    // The restored copy takes new rules after its last ID, independently of
-    // the original.
+    // The restored copy issues IDs after its own snapshot, never reissuing
+    // one it removed. The original keeps its late rule.
+    assert!(scope_ids_are_non_reusable(&restored));
     let info = core.open_project(&restored).unwrap();
     let next = core
         .add_scope_rule(&info.id, ScopeKind::In, "restored.test")
         .unwrap();
-    assert_eq!(
-        next.id.as_i64(),
-        5,
-        "the restored snapshot predates the late rule"
+    assert!(next.id.as_i64() > 4);
+    core.remove_scope_rule(&info.id, next.id).unwrap();
+    core.close_project().unwrap();
+    core.open_project(&restored).unwrap();
+    let after = core
+        .add_scope_rule(&info.id, ScopeKind::In, "restored-again.test")
+        .unwrap();
+    assert!(
+        after.id > next.id,
+        "the restored copy reissued a removed ID"
     );
     assert_eq!(rules(&core).len(), 5);
     core.close_project().unwrap();
     core.open_project(&original).unwrap();
-    assert_eq!(rules(&core).len(), 5);
-    assert_eq!(rules(&core).last().unwrap().2, "other.test");
+    let original_rules = rules(&core);
+    assert_eq!(original_rules.len(), 5);
+    assert_eq!(original_rules[..4], fixture_rules()[..]);
+    assert_eq!(
+        original_rules.last().map(|r| (r.0, r.2.as_str())),
+        Some((late.id.as_i64(), "other.test"))
+    );
     core.close_project().unwrap();
 }
 
@@ -354,8 +408,10 @@ fn v3_project_without_scope_table_gains_it_through_upgrade_and_snapshots() {
     core.close_project().unwrap();
     assert_eq!(evidence(&original), baseline);
 
+    assert!(scope_ids_are_non_reusable(&original));
     let restored = dir.join("restored.wbproj");
     restore_backup(&backup, &restored).unwrap();
+    assert!(scope_ids_are_non_reusable(&restored));
     core.open_project(&restored).unwrap();
     let stored = core.scope_rules().unwrap();
     assert_eq!(stored.rules().len(), 1);
