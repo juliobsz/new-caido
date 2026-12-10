@@ -592,6 +592,7 @@ impl WorkbenchView {
         browse.window_task = None;
         self.reset_body_cursor();
         self.spawn_detail(request, cx);
+        self.load_annotation(cx);
     }
 
     pub(super) fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1070,6 +1071,7 @@ impl WorkbenchView {
                     .text_color(rgb(0xf5e0dc))
                     .child(title),
             )
+            .child(self.render_annotation(summary.id, window, cx))
             .child(
                 div()
                     .id("headers")
