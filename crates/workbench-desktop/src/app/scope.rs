@@ -81,7 +81,9 @@ pub(super) struct ScopeState {
 
 impl ScopeState {
     pub(super) fn new(cx: &mut Context<WorkbenchView>) -> Self {
-        let handle = || cx.focus_handle().tab_index(1).tab_stop(true);
+        // The listener button's tab index (4); the selected-host inspection
+        // fields hold 1-3, so a lower index would split that form.
+        let handle = || cx.focus_handle().tab_index(4).tab_stop(true);
         let focus = ScopeFocus {
             input: handle(),
             kind: handle(),
