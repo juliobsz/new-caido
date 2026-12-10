@@ -1332,7 +1332,13 @@ fn interrupting_active_exchange_preserves_complete_sibling_direction_and_committ
 fn live_backup_restores_only_committed_ranges_and_recovers_on_first_open() {
     let dir = TempDir::new("live-backup");
     let mut core = WorkbenchCore::new();
-    core.create_project(dir.join("source")).unwrap();
+    let source = dir.join("source");
+    fs::write(
+        &source,
+        include_bytes!("fixtures/c63b915-saved-filter-v3.wbproj"),
+    )
+    .unwrap();
+    let id = core.open_project(&source).unwrap().id;
     let mut request = sample_request("POST", "local.test", "/stream", 123);
     request.body = Some(NewBody {
         capture_layer: BodyCaptureLayer::PostTransferPreContentDecode,
@@ -1343,9 +1349,28 @@ fn live_backup_restores_only_committed_ranges_and_recovers_on_first_open() {
     let body = exchange.request_body_id.unwrap();
     core.append_body_bytes(body, ORACLE_A).unwrap();
     core.append_body_bytes(body, ORACLE_B).unwrap();
+    let saved = core
+        .save_annotation(
+            &id,
+            exchange.exchange_id,
+            workbench_core::Annotation {
+                color: Some(workbench_core::AnnotationColor::Blue),
+                note: "At the backup boundary".into(),
+            },
+        )
+        .unwrap()
+        .stored
+        .unwrap();
     let backup = dir.join("backup");
     core.open_reader().unwrap().backup_to(&backup).unwrap();
     core.append_body_bytes(body, ORACLE_C).unwrap();
+    core.save_annotation(
+        &id,
+        exchange.exchange_id,
+        workbench_core::Annotation::default(),
+    )
+    .unwrap();
+    core.remove_history_filter("IPv6 success").unwrap();
 
     let original = fs::read(&backup).unwrap();
     let destination = dir.join("restored");
@@ -1356,6 +1381,37 @@ fn live_backup_restores_only_committed_ranges_and_recovers_on_first_open() {
 
     let restored = Project::open(&destination).unwrap();
     assert_eq!(restored.info().id, core.open_reader().unwrap().info().id);
+    assert_eq!(restored.recovery_report().exchanges_interrupted, 1);
+    assert_eq!(
+        restored.read_annotation(exchange.exchange_id).unwrap(),
+        Some(saved.clone())
+    );
+    assert_eq!(
+        restored.saved_history_filters().unwrap(),
+        [workbench_core::project::SavedHistoryFilter {
+            name: "IPv6 success".into(),
+            query: "  HOST = [::1] And status = 200  ".into(),
+            grammar_version: 1,
+        }]
+    );
+    let history = restored
+        .list_exchanges(ListOrder::Ascending, None, None)
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].path, "/synthetic-v3");
+    let original_body = restored
+        .read_exchange(history[0].id)
+        .unwrap()
+        .request
+        .body
+        .unwrap();
+    assert_eq!(
+        restored
+            .read_body_range(original_body.id, 0, 6)
+            .unwrap()
+            .bytes,
+        [0, 255, 65, 128, 0, 90]
+    );
     let range = restored.read_body_range(body, 3, 20).unwrap();
     assert_eq!(range.committed_len, 11);
     assert_eq!(range.bytes, [ORACLE_A, ORACLE_B].concat()[3..]);
@@ -1367,6 +1423,16 @@ fn live_backup_restores_only_committed_ranges_and_recovers_on_first_open() {
     restored.close().unwrap();
     let reopened = Project::open(&destination).unwrap();
     assert_eq!(reopened.recovery_report(), RecoveryReport::default());
+    assert_eq!(
+        reopened.read_annotation(exchange.exchange_id).unwrap(),
+        Some(saved)
+    );
+    assert!(
+        core.read_annotation(exchange.exchange_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(core.saved_history_filters().unwrap().is_empty());
     let live = core.read_body_range(body, 0, 19).unwrap();
     assert_eq!(live.bytes, [ORACLE_A, ORACLE_B, ORACLE_C].concat());
     assert_eq!(live.completeness, BodyCompleteness::InProgress);
