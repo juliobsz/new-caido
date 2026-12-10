@@ -218,7 +218,7 @@ impl SessionHealth {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = cause;
     }
 
-    fn stop_cause(&self) -> StopCause {
+    pub(crate) fn stop_cause(&self) -> StopCause {
         *self
             .stop_cause
             .lock()

@@ -8,8 +8,8 @@ use super::{WorkbenchView, bind_keys};
 use crate::StartupProject;
 use gpui_kit::test::{TestAppContextExt, TestQueryExt, TestWindowExt};
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Bounds, Entity, Point, Role, ScrollStrategy, TestAppContext,
-    WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext, Bounds, ClipboardItem, Entity, Point, Role, ScrollStrategy,
+    TestAppContext, WindowBounds, WindowOptions, px, size,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,7 +17,7 @@ use workbench_core::Project;
 use workbench_core::browse::DEFAULT_PAGE_SIZE;
 use workbench_core::fixture::{self, DEFAULT_SEED, StoreOptions};
 
-const WAIT: Duration = Duration::from_secs(30);
+pub(super) const WAIT: Duration = Duration::from_secs(30);
 const RETRY_LABEL: &str = "Retry reading history (F5)";
 
 #[gpui_kit::test]
@@ -121,13 +121,13 @@ async fn desktop_backup_and_restore_preserve_capture_and_reopen_evidence(cx: &mu
 }
 
 /// A stored synthetic project in its own temporary directory.
-struct Fixture {
+pub(super) struct Fixture {
     dir: PathBuf,
-    path: PathBuf,
+    pub(super) path: PathBuf,
 }
 
 impl Fixture {
-    fn new(name: &str, rows: u64) -> Self {
+    pub(super) fn new(name: &str, rows: u64) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "workbench-desktop-{name}-{}-{}",
             std::process::id(),
@@ -211,7 +211,10 @@ fn seq_of(conn: &rusqlite::Connection, row: u64) -> i64 {
 
 /// Opens the workbench window at the shipped size with `project` opened
 /// through the startup `--open` path and the shipped key bindings.
-fn open(cx: &mut TestAppContext, project: &Path) -> (AnyWindowHandle, Entity<WorkbenchView>) {
+pub(super) fn open(
+    cx: &mut TestAppContext,
+    project: &Path,
+) -> (AnyWindowHandle, Entity<WorkbenchView>) {
     let project = project.to_path_buf();
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -299,10 +302,92 @@ fn assert_no_banner(handle: AnyWindowHandle, cx: &mut TestAppContext) {
     .unwrap();
 }
 
-fn press(handle: AnyWindowHandle, cx: &mut TestAppContext, key: &str) {
+pub(super) fn press(handle: AnyWindowHandle, cx: &mut TestAppContext, key: &str) {
     cx.update_window(handle, |_, window, cx| window.press(key, cx))
         .unwrap();
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn history_filter_keeps_last_valid_rows_and_restores_selection(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("history-filter", 20);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 20)
+    })
+    .await;
+
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    let (selected, other_method, matching_rows) = view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        let first = session.row(0).unwrap();
+        let rows = (0..20).map(|index| session.row(index).unwrap());
+        let other_method = rows
+            .clone()
+            .find(|row| row.method != first.method)
+            .unwrap()
+            .method
+            .clone();
+        let count = rows.filter(|row| row.method == other_method).count();
+        (first.id, other_method, count)
+    });
+
+    press(handle, cx, "ctrl-l");
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(format!(
+            "method = {other_method}"
+        )));
+    });
+    press(handle, cx, "ctrl-v");
+    cx.wait_for(handle, WAIT, |window, cx| {
+        let view = view.read(cx);
+        view.browse.as_ref().unwrap().session.row_count() == matching_rows
+            && window
+                .try_find_by_label("The selected exchange is hidden by the history filter.")
+                .is_some()
+    })
+    .await;
+    let filtered_session = view.read_with(cx, |this, _| {
+        let browse = this.browse.as_ref().unwrap();
+        assert_eq!(browse.selection, Some(selected));
+        assert_eq!(browse.session.selected(), None);
+        browse.session.session()
+    });
+
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            " and host = localhost:8080".into(),
+        ));
+    });
+    press(handle, cx, "ctrl-v");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find("filter-error").is_some()
+    })
+    .await;
+    view.read_with(cx, |this, _| {
+        let column = format!("method = {other_method} and host = localhost").len() + 1;
+        assert!(this.filter_error.as_ref().unwrap().starts_with(&format!(
+            "Filter error at column {column}. Remove the port."
+        )));
+        let browse = this.browse.as_ref().unwrap();
+        assert_eq!(browse.session.session(), filtered_session);
+        assert_eq!(browse.session.row_count(), matching_rows);
+        assert_eq!(browse.selection, Some(selected));
+    });
+
+    press(handle, cx, "escape");
+    cx.wait_for(handle, WAIT, |window, cx| {
+        let browse = view.read(cx).browse.as_ref().unwrap();
+        browse.session.row_count() == 20
+            && browse.session.selected() == Some(selected)
+            && browse.session.selected_row() == Some(0)
+            && window.try_find("filter-error").is_none()
+    })
+    .await;
 }
 
 /// Page zero fails: no row is shown, only the banner. Repainting reads
@@ -2134,4 +2219,970 @@ async fn smoke_capture_and_interrupt_omit_request_targets_and_body_previews(
         view.read(cx).core.project_info().is_none() && !view.read(cx).core.project_busy()
     })
     .await;
+}
+
+// --- Opaque CONNECT tunnel (M3.2) ---------------------------------------------
+
+/// Relays opaque bytes through `CONNECT` on the desktop listener to an owned
+/// loopback origin. Returns the origin address after both sides saw the
+/// other's bytes unchanged and the tunnel closed.
+fn run_opaque_tunnel(listener: std::net::SocketAddr) -> std::net::SocketAddr {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let origin_thread = std::thread::spawn(move || {
+        let (mut stream, _) = origin.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).unwrap();
+        assert_eq!(got, TUNNEL_CLIENT_BYTES);
+        stream.write_all(TUNNEL_ORIGIN_BYTES).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+    });
+
+    let mut client = TcpStream::connect(listener).unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
+    write!(
+        client,
+        "CONNECT {origin_addr} HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n"
+    )
+    .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(client.read(&mut byte).unwrap(), 1, "eof in CONNECT head");
+        head.push(byte[0]);
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200 "), "{head:?}");
+    client.write_all(TUNNEL_CLIENT_BYTES).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut got = Vec::new();
+    client.read_to_end(&mut got).unwrap();
+    assert_eq!(got, TUNNEL_ORIGIN_BYTES);
+    origin_thread.join().unwrap();
+    origin_addr
+}
+
+const TUNNEL_CLIENT_BYTES: &[u8] = b"\x16\x03\x01m32-desktop-tunnel-client-marker\x00\xff";
+const TUNNEL_ORIGIN_BYTES: &[u8] = b"\x16\x03\x03m32-desktop-tunnel-origin-marker\x80\x7f";
+
+/// A tunnel through the window's listener appears live as one `CONNECT` row
+/// whose inspector shows metadata only: no stored fields, no body, and an
+/// explanation that tunneled bytes were not captured.
+#[gpui_kit::test]
+async fn desktop_opaque_tunnel_shows_connection_metadata_only(cx: &mut TestAppContext) {
+    let fixture = empty_project("tunnel");
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.complete())
+    })
+    .await;
+
+    view.update(cx, |this, cx| {
+        this.listener_addr_input = "127.0.0.1:0".to_string();
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("listener-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_listening()
+    })
+    .await;
+    let bind_addr = view.read_with(cx, |this, _| {
+        this.core.listener_state().bind_addr().unwrap()
+    });
+
+    let origin_addr = std::thread::spawn(move || run_opaque_tunnel(bind_addr))
+        .join()
+        .expect("opaque tunnel through the desktop listener");
+
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            b.session.row(0).is_some_and(|r| {
+                r.method == "CONNECT" && r.state == workbench_core::ExchangeState::Complete
+            })
+        })
+    })
+    .await;
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            matches!(
+                b.session.detail(),
+                workbench_core::browse::DetailPane::Loaded(d)
+                    if matches!(d.body, workbench_core::browse::BodyPane::Absent(_))
+            )
+        })
+    })
+    .await;
+
+    let expected_note = format!(
+        "Opaque tunnel: tunneled bytes pass through without being captured; only connection metadata is stored. Tunnel complete: {} bytes client->origin, {} bytes origin->client.",
+        TUNNEL_CLIENT_BYTES.len(),
+        TUNNEL_ORIGIN_BYTES.len()
+    );
+    view.read_with(cx, |this, _| {
+        let browse = this.browse.as_ref().unwrap();
+        assert_eq!(browse.history_stats.body_chunk_rows, 0);
+        assert_eq!(browse.history_stats.body_range_reads, 0);
+        let workbench_core::browse::DetailPane::Loaded(d) = browse.session.detail() else {
+            unreachable!()
+        };
+        let s = &d.detail.summary;
+        assert_eq!(s.authority, origin_addr.to_string());
+        assert_eq!(s.path, "");
+        assert_eq!(s.status_code, Some(200));
+        assert!(d.detail.request.headers.is_empty());
+        assert!(d.detail.request.body.is_none());
+        let response = d.detail.response.as_ref().unwrap();
+        assert!(response.headers.is_empty());
+        assert!(response.body.is_none());
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("detail-title").label(),
+            Some(format!("Exchange 1 · CONNECT {origin_addr} · complete").as_str())
+        );
+        assert_eq!(
+            window.find("body-state").label(),
+            Some(expected_note.as_str())
+        );
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| window.click("listener-toggle", cx))
+        .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+    assert!(super::capture::check_test_rebind(bind_addr).is_ok());
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_none() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    // The project holds the tunnel metadata but none of the tunneled bytes.
+    for entry in std::fs::read_dir(&fixture.dir).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        for marker in [
+            &b"m32-desktop-tunnel-client-marker"[..],
+            &b"m32-desktop-tunnel-origin-marker"[..],
+        ] {
+            assert!(!bytes.windows(marker.len()).any(|w| w == marker));
+        }
+    }
+}
+
+#[gpui_kit::test]
+async fn saved_filters_follow_project_and_keep_original_text(cx: &mut TestAppContext) {
+    let first = Fixture::new("saved-filter-first", 20);
+    let second = Fixture::new("saved-filter-second", 12);
+    connect(&second.path)
+        .execute(
+            "INSERT INTO saved_history_filters (name, query, grammar_version) VALUES (?1, ?2, ?3)",
+            ("Future filter", "method=GET", 2),
+        )
+        .unwrap();
+    let (handle, view) = open(cx, &first.path);
+    let (method, matches) = {
+        cx.wait_for(handle, WAIT, |_, cx| {
+            view.read(cx)
+                .browse
+                .as_ref()
+                .is_some_and(|b| b.session.row_count() == 20)
+        })
+        .await;
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            let method = session.row(0).unwrap().method.clone();
+            let matches = (0..20)
+                .filter(|&index| session.row(index).unwrap().method == method)
+                .count();
+            (method, matches)
+        })
+    };
+    let query = format!("  METHOD = {method}  ");
+    press(handle, cx, "ctrl-l");
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(query.clone())));
+    press(handle, cx, "ctrl-v");
+    press(handle, cx, "ctrl-shift-f");
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window
+            .try_find_by_label("Enter a name for the saved filter.")
+            .is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| window.input("First filter", cx))
+        .unwrap();
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find_by_label("Apply First filter").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| window.input("First filter", cx))
+        .unwrap();
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window
+            .try_find_by_label("A saved filter already has that name. Choose another name.")
+            .is_some()
+    })
+    .await;
+
+    view.update(cx, |this, cx| this.open_project(&second.path, cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 12)
+    })
+    .await;
+    press(handle, cx, "ctrl-shift-f");
+    cx.update_window(handle, |_, window, _| {
+        assert!(window.try_find_by_label("Apply First filter").is_none());
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("saved-filter-apply", 0usize), cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |window, _| {
+        window
+            .try_find("saved-filter-error")
+            .is_some_and(|element| {
+                element
+                    .label()
+                    .is_some_and(|label| label.contains("grammar version 2"))
+            })
+    })
+    .await;
+    view.read_with(cx, |this, _| assert!(this.filter_query.is_empty()));
+
+    view.update(cx, |this, cx| this.open_project(&first.path, cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 20)
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| window.click("saved-filters", cx))
+        .unwrap();
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find_by_label("Apply First filter").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("saved-filter-apply", 0usize), cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        this.filter_query == query && this.browse.as_ref().unwrap().session.row_count() == matches
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("saved-filter-remove", 0usize), cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find_by_label("Apply First filter").is_none()
+    })
+    .await;
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        !this.core.project_busy() && this.core.project_info().is_none()
+    })
+    .await;
+    assert!(
+        Project::open(&first.path)
+            .unwrap()
+            .saved_history_filters()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The saved-filter panel follows the detail pane in the Tab order, so the
+/// listener, inspection, filter, retry, history and detail order of the
+/// merged parent is unchanged, and Ctrl+Shift+F moves focus in and out.
+#[gpui_kit::test]
+async fn saved_filter_panel_follows_detail_in_tab_order(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("saved-filter-tabs", 5);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 5)
+    })
+    .await;
+    let focused = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).focused() == Some(true)
+        })
+        .unwrap()
+    };
+    // The detail pane has no test id; read its focus handle.
+    let detail_focused = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            view.read(cx).detail_focus.is_focused(window)
+        })
+        .unwrap()
+    };
+
+    // Closed panel: the filter field is followed by the history.
+    press(handle, cx, "ctrl-l");
+    assert!(focused(cx, "filter"));
+    press(handle, cx, "tab");
+    assert!(focused(cx, "history"));
+    press(handle, cx, "tab");
+    assert!(detail_focused(cx));
+
+    // Open panel: the shortcut focuses the name field, which sits after the
+    // detail pane in both directions.
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(cx, "saved-filter-name"));
+    press(handle, cx, "n");
+    press(handle, cx, "shift-tab");
+    assert!(detail_focused(cx));
+    press(handle, cx, "tab");
+    assert!(focused(cx, "saved-filter-name"));
+    press(handle, cx, "m");
+    assert_eq!(inspect_value(handle, cx, "saved-filter-name"), "nm");
+
+    // From the filter field the history still comes next with the panel open.
+    press(handle, cx, "ctrl-l");
+    press(handle, cx, "tab");
+    assert!(focused(cx, "history"));
+
+    // Closing the open panel returns focus to the filter field.
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(cx, "filter"));
+    cx.update_window(handle, |_, window, _| {
+        assert!(window.try_find("saved-filter-panel").is_none());
+    })
+    .unwrap();
+}
+
+// --- Selected-host HTTPS inspection form (M3.2) -------------------------------
+
+/// A loopback port that was free a moment ago.
+fn free_loopback_addr() -> std::net::SocketAddr {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.local_addr().unwrap()
+}
+
+async fn open_settled(
+    cx: &mut TestAppContext,
+    fixture: &Fixture,
+) -> (AnyWindowHandle, Entity<WorkbenchView>) {
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.complete())
+    })
+    .await;
+    (handle, view)
+}
+
+pub(super) fn inspect_value(
+    handle: AnyWindowHandle,
+    cx: &mut TestAppContext,
+    id: &'static str,
+) -> String {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let input = window.find(id);
+        assert_eq!(input.role(), Some(Role::TextInput));
+        input.value().unwrap_or_default().to_string()
+    })
+    .unwrap()
+}
+
+/// With no selection the running listener states that every HTTPS tunnel
+/// passes through, the session inspects nothing, and the selection inputs
+/// accept typing only while the listener is stopped.
+#[gpui_kit::test]
+async fn desktop_inspect_default_passes_all_https_through_and_locks_inputs(
+    cx: &mut TestAppContext,
+) {
+    let fixture = empty_project("inspect-default");
+    let (handle, view) = open_settled(cx, &fixture).await;
+
+    // Stopped: the three labelled inputs are visible and editable by keyboard.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for (id, label, placeholder) in [
+            (
+                "inspect-host",
+                "Inspect HTTPS host",
+                "app.example.test:8443",
+            ),
+            ("inspect-upstream", "Local origin", "127.0.0.1:8443"),
+            (
+                "inspect-roots",
+                "Upstream root CA (PEM path)",
+                super::inspect::ROOTS_PLACEHOLDER,
+            ),
+        ] {
+            let input = window.find(id);
+            assert_eq!(input.role(), Some(Role::TextInput));
+            assert_eq!(input.label(), Some(label));
+            assert_eq!(input.placeholder(), Some(placeholder));
+            assert!(input.visible());
+        }
+        assert!(window.try_find("inspect-status").is_none());
+        window.click("inspect-host", cx);
+    })
+    .unwrap();
+    for key in ["a", "p", "p", "x"] {
+        press(handle, cx, key);
+    }
+    press(handle, cx, "backspace");
+    assert_eq!(inspect_value(handle, cx, "inspect-host"), "app");
+    // Tab moves on to the local origin field, then the roots field.
+    press(handle, cx, "tab");
+    press(handle, cx, "q");
+    press(handle, cx, "tab");
+    press(handle, cx, "r");
+    assert_eq!(inspect_value(handle, cx, "inspect-upstream"), "q");
+    assert_eq!(inspect_value(handle, cx, "inspect-roots"), "r");
+    view.update(cx, |this, cx| {
+        this.inspect_form = super::inspect::InspectForm::default();
+        this.listener_addr_input = "127.0.0.1:0".to_string();
+        cx.notify();
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("listener-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_listening()
+    })
+    .await;
+    assert!(view.read_with(cx, |this, _| this.core.inspected_hosts().is_empty()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let status = window.find("inspect-status");
+        assert_eq!(status.role(), Some(Role::Status));
+        assert_eq!(status.label(), Some("HTTPS: pass-through only"));
+        assert!(status.visible());
+        assert!(window.try_find("inspect-roots-file").is_none());
+        assert!(
+            window
+                .find("inspect-host")
+                .label()
+                .is_some_and(|l| l.contains("read-only"))
+        );
+        window.click("inspect-host", cx);
+    })
+    .unwrap();
+
+    // Listening: typing and Backspace leave every field unchanged.
+    press(handle, cx, "z");
+    press(handle, cx, "backspace");
+    assert_eq!(inspect_value(handle, cx, "inspect-host"), "");
+    press(handle, cx, "tab");
+    press(handle, cx, "z");
+    assert_eq!(inspect_value(handle, cx, "inspect-upstream"), "");
+    assert_eq!(
+        view.read_with(cx, |this, _| this.inspect_form.clone()),
+        super::inspect::InspectForm::default()
+    );
+
+    let bind_addr = view.read_with(cx, |this, _| {
+        this.core.listener_state().bind_addr().unwrap()
+    });
+    cx.update_window(handle, |_, window, cx| window.click("listener-toggle", cx))
+        .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+    assert!(super::capture::check_test_rebind(bind_addr).is_ok());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("inspect-status").is_none());
+    })
+    .unwrap();
+    // Stopped again: Ctrl+Shift+L then Tab reaches the host field, which is
+    // editable once more.
+    press(handle, cx, "ctrl-shift-l");
+    press(handle, cx, "tab");
+    press(handle, cx, "m");
+    assert_eq!(inspect_value(handle, cx, "inspect-host"), "m");
+}
+
+/// An invalid or partially filled selection refuses the start: the reason is
+/// in the listener alert and inline under the form, the listener stays
+/// stopped, and the port is never bound.
+#[gpui_kit::test]
+async fn desktop_inspect_invalid_selection_refuses_start_without_binding(cx: &mut TestAppContext) {
+    let fixture = empty_project("inspect-invalid");
+    let (handle, view) = open_settled(cx, &fixture).await;
+    let missing_roots = fixture
+        .dir
+        .join("missing-roots.pem")
+        .to_string_lossy()
+        .into_owned();
+
+    for (host, upstream, roots, expected) in [
+        (
+            "example.com:443",
+            "127.0.0.1:8443",
+            missing_roots.as_str(),
+            "only local development hosts can be inspected",
+        ),
+        (
+            "app.m32.test",
+            "127.0.0.1:8443",
+            missing_roots.as_str(),
+            "an explicit port is required",
+        ),
+        (
+            "app.m32.test:8443",
+            "192.168.1.2:8443",
+            missing_roots.as_str(),
+            "the origin must listen on a loopback address",
+        ),
+        (
+            "app.m32.test:8443",
+            "",
+            "",
+            "enter the loopback ip:port your local origin listens on",
+        ),
+        ("", "127.0.0.1:8443", "", "enter the host:port to inspect"),
+        (
+            "app.m32.test:8443",
+            "127.0.0.1:8443",
+            "",
+            "enter the path of the PEM file",
+        ),
+        (
+            "app.m32.test:8443",
+            "127.0.0.1:8443",
+            missing_roots.as_str(),
+            "cannot read 'missing-roots.pem'",
+        ),
+    ] {
+        let addr = free_loopback_addr();
+        view.update(cx, |this, cx| {
+            this.inspect_form = super::inspect::InspectForm {
+                host: host.into(),
+                upstream: upstream.into(),
+                roots: roots.into(),
+            };
+            this.inspect_error = None;
+            this.listener_addr_input = addr.to_string();
+            cx.notify();
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("listener-toggle", cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, WAIT, |_, cx| {
+            let this = view.read(cx);
+            !this.inspect_resolving && this.inspect_error.is_some()
+        })
+        .await;
+        cx.run_until_parked();
+
+        assert!(view.read_with(cx, |this, _| this.core.listener_state().is_stopped()));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let alert = window.find("listener-error");
+            assert_eq!(alert.role(), Some(Role::Alert));
+            assert!(
+                alert.label().is_some_and(|l| l.contains(expected)),
+                "{host:?}/{upstream:?}: {:?}",
+                alert.label()
+            );
+            let inline = window.find("inspect-error");
+            assert_eq!(inline.role(), Some(Role::Alert));
+            assert!(inline.label().is_some_and(|l| l.contains(expected)));
+            assert_eq!(
+                window.find("listener-status").label(),
+                Some("Listener stopped")
+            );
+            assert!(window.try_find("inspect-status").is_none());
+        })
+        .unwrap();
+        std::net::TcpListener::bind(addr)
+            .unwrap_or_else(|e| panic!("{addr} must stay unbound after a refused start: {e}"));
+    }
+
+    // Editing the selection clears the inline error; clearing every field
+    // starts plain pass-through capture and clears the alert.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("inspect-roots", cx);
+    })
+    .unwrap();
+    press(handle, cx, "backspace");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("inspect-error").is_none());
+    })
+    .unwrap();
+    view.update(cx, |this, cx| {
+        this.inspect_form = super::inspect::InspectForm::default();
+        this.listener_addr_input = "127.0.0.1:0".to_string();
+        cx.notify();
+    });
+    press(handle, cx, "ctrl-shift-c");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_listening()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("listener-error").is_none());
+        assert_eq!(
+            window.find("inspect-status").label(),
+            Some("HTTPS: pass-through only")
+        );
+    })
+    .unwrap();
+    press(handle, cx, "ctrl-shift-c");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+}
+
+/// A complete, valid selection starts an inspecting session whose indicator
+/// names the selected host, its local origin and the roots file name (never
+/// its contents), and the running session reports the same inspected host.
+///
+/// Uses the project CA exported through the trust panel as the upstream roots file.
+#[gpui_kit::test]
+async fn desktop_inspect_valid_selection_shows_inspecting_indicator(cx: &mut TestAppContext) {
+    let fixture = empty_project("inspect-valid");
+    let store = std::sync::Arc::new(workbench_core::MemoryCredentialStore::with_backend_name(
+        "Test desktop store",
+    ));
+    let (handle, view) = open_with_store(cx, &fixture.path, store);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_some() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    // Inspection needs a Ready project CA; its public certificate doubles as
+    // a well-formed upstream root for this selection.
+    press(handle, cx, "ctrl-shift-t");
+    cx.update_window(handle, |_, window, cx| window.click("trust-create", cx))
+        .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        matches!(
+            view.read(cx).core.trust_status(),
+            workbench_core::TrustStatus::Ready { .. }
+        ) && !view.read(cx).core.trust_busy()
+    })
+    .await;
+    let roots_path = fixture.dir.join("origin-roots.pem");
+    view.update(cx, |this, cx| {
+        this.export_ca_cert_to(&roots_path, workbench_core::ExportFormat::Pem, cx);
+    });
+    cx.wait_for(handle, WAIT, |_, _| roots_path.exists()).await;
+    let roots_pem = std::fs::read_to_string(&roots_path).unwrap();
+
+    view.update(cx, |this, cx| {
+        this.inspect_form = super::inspect::InspectForm {
+            host: "App.M32.Test:8443".into(),
+            upstream: "127.0.0.1:8443".into(),
+            roots: roots_path.to_string_lossy().into_owned(),
+        };
+        this.listener_addr_input = "127.0.0.1:0".to_string();
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("listener-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        this.core.listener_state().is_listening() || this.core.listener_error().is_some()
+    })
+    .await;
+    assert_eq!(
+        view.read_with(cx, |this, _| this.core.listener_error().map(str::to_string)),
+        None
+    );
+    assert_eq!(
+        view.read_with(cx, |this, _| this.core.inspected_hosts()),
+        vec!["app.m32.test:8443".to_string()]
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let status = window.find("inspect-status");
+        assert_eq!(status.role(), Some(Role::Status));
+        assert_eq!(
+            status.label(),
+            Some(
+                "Inspecting HTTPS: app.m32.test:8443 → 127.0.0.1:8443 · all other HTTPS passes through"
+            )
+        );
+        let roots = window.find("inspect-roots-file");
+        assert_eq!(roots.label(), Some("Upstream roots: origin-roots.pem"));
+        let pem_body_line = roots_pem.lines().nth(1).unwrap_or_default();
+        for id in ["inspect-status", "inspect-roots-file"] {
+            let label = window.find(id).label().unwrap_or_default().to_string();
+            assert!(!label.contains("BEGIN CERTIFICATE"));
+            assert!(pem_body_line.is_empty() || !label.contains(pem_body_line));
+        }
+        assert!(
+            window
+                .find("inspect-host")
+                .label()
+                .is_some_and(|l| l.contains("read-only"))
+        );
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| window.click("listener-toggle", cx))
+        .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+    assert!(view.read_with(cx, |this, _| this.core.inspected_hosts().is_empty()));
+}
+
+/// Review blockers on #15: pending exchanges answered with 200 in reverse
+/// order make older rows match `status = 200`, so live refresh requeries the
+/// filtered history. With the view scrolled beyond the resident page limit,
+/// every requery must put the exchange the user actually saw back at the top,
+/// read only the pages down to it, and keep the selection, its loaded detail
+/// and body window and the body cursor, with no transient deselection.
+#[gpui_kit::test]
+async fn late_status_requery_keeps_selection_body_and_scroll_position(cx: &mut TestAppContext) {
+    use workbench_core::browse::{BodyPane, DetailPane, HistoryFilter};
+    use workbench_core::{FinishExchange, FinishMessage, HeaderFidelity, NewRequest, NewResponse};
+
+    const PENDING: usize = 6;
+    // Deeper than the eight resident pages of 200 rows.
+    const TOP: usize = 2019;
+    const SELECT: usize = 2046;
+    let fixture = Fixture::new("late-status-requery", 9_000);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() > 0 && !b.session.page_loading())
+    })
+    .await;
+
+    // Exchanges newer than every stored row, still waiting for a response.
+    let pending = view.update(cx, |this, cx| {
+        let ids = (0..PENDING)
+            .map(|n| {
+                let started = this
+                    .core
+                    .begin_exchange(&NewRequest {
+                        connection_id: None,
+                        stream_id: None,
+                        method: "GET".into(),
+                        authority: "late.test".into(),
+                        path: format!("/late/{n}"),
+                        protocol_version: "HTTP/1.1".into(),
+                        headers: Vec::new(),
+                        fidelity: HeaderFidelity::ParsedFields,
+                        started_at_ms: 1_800_000_000_000 + n as i64,
+                        body: None,
+                    })
+                    .unwrap();
+                this.core
+                    .finish_message(started.request_revision_id, &FinishMessage::complete())
+                    .unwrap();
+                started.exchange_id
+            })
+            .collect::<Vec<_>>();
+        this.refresh(cx);
+        this.maybe_spawn_live_refresh(cx);
+        ids
+    });
+
+    view.update(cx, |this, cx| this.update_filter("status = 200".into(), cx));
+    let filter = HistoryFilter::parse("status = 200").unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        this.history_filter == filter
+            && this
+                .browse
+                .as_ref()
+                .is_some_and(|b| b.session.row_count() > 0 && !b.session.page_loading())
+    })
+    .await;
+    // Read down past the resident page limit, then scroll there.
+    loop {
+        let count = view.read_with(cx, |this, _| {
+            this.browse.as_ref().unwrap().session.row_count()
+        });
+        if count > SELECT + 60 {
+            break;
+        }
+        view.update(cx, |this, cx| {
+            this.show_history_rows(count.saturating_sub(30)..count, cx)
+        });
+        cx.wait_for(handle, WAIT, |_, cx| {
+            view.read(cx)
+                .browse
+                .as_ref()
+                .is_some_and(|b| !b.session.page_loading())
+        })
+        .await;
+        let grown = view.read_with(cx, |this, _| {
+            this.browse.as_ref().unwrap().session.row_count()
+        });
+        assert!(
+            grown > count,
+            "fixture has too few status 200 rows ({grown})"
+        );
+    }
+    view.update(cx, |this, cx| {
+        this.list_scroll
+            .scroll_to_item_strict(TOP, ScrollStrategy::Top);
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    view.update(cx, |this, cx| this.select_row(SELECT, cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            matches!(b.session.detail(), DetailPane::Loaded(l) if matches!(l.body, BodyPane::Ready(_)))
+        })
+    })
+    .await;
+    view.update(cx, |this, _| this.body_cursor = 2);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    let visible_top = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            let top = super::browse::history_top_row(&this.list_scroll);
+            (top, session.row(top).map(|row| row.id))
+        })
+    };
+    let (top, anchor) = visible_top(cx);
+    assert!(
+        top > 8 * DEFAULT_PAGE_SIZE,
+        "viewport top {top} is within the resident page limit"
+    );
+    let anchor = anchor.expect("the visible top row is resident");
+    let selected = view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        assert_eq!(session.selected_row(), Some(SELECT));
+        session.selected().unwrap()
+    });
+    let shown = |this: &WorkbenchView| {
+        let browse = this.browse.as_ref().unwrap();
+        match browse.session.detail() {
+            DetailPane::Loaded(loaded) => match &loaded.body {
+                BodyPane::Ready(window) => Some((loaded.detail.summary.id, window.offset)),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+
+    // Answer the pending exchanges newest first.
+    for (done, &id) in pending.iter().rev().enumerate() {
+        view.update(cx, |this, cx| {
+            let response = this
+                .core
+                .begin_response(
+                    id,
+                    &NewResponse {
+                        status_code: 200,
+                        reason_phrase: Some("OK".into()),
+                        protocol_version: "HTTP/1.1".into(),
+                        headers: Vec::new(),
+                        fidelity: HeaderFidelity::ParsedFields,
+                        recorded_at_ms: 1_800_000_001_000,
+                        body: None,
+                    },
+                )
+                .unwrap();
+            this.core
+                .finish_message(response.revision_id, &FinishMessage::complete())
+                .unwrap();
+            this.core
+                .finish_exchange(id, &FinishExchange::complete(None, None))
+                .unwrap();
+            this.refresh(cx);
+            this.maybe_spawn_live_refresh(cx);
+        });
+        cx.wait_for(handle, WAIT, |_, cx| {
+            let this = view.read(cx);
+            let browse = this.browse.as_ref().unwrap();
+            // Never deselected, never reloaded, cursor kept, while settling.
+            assert_eq!(browse.selection, Some(selected));
+            assert_eq!(browse.session.selected(), Some(selected));
+            assert_eq!(shown(this), Some((selected, 0)));
+            assert_eq!(this.body_cursor, 2);
+            !this.live_refresh_needed
+                && !browse.session.page_loading()
+                && !browse.session.live_loading()
+                && !browse.session.anchor_pending()
+                && browse.session.row_of(anchor).is_some()
+        })
+        .await;
+        let (top_after, top_id) = visible_top(cx);
+        assert_eq!(
+            top_id,
+            Some(anchor),
+            "completion {done}: the visible exchange moved (top row {top_after})"
+        );
+        // Each completion adds one matching row above the anchor.
+        assert_eq!(top_after, top + done + 1, "completion {done}");
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            assert_eq!(session.selected_row(), Some(SELECT + done + 1));
+            assert!(!session.exhausted(), "completion {done} read to the end");
+        });
+        // Bounded paging: a requery appends pages only down to the anchor's
+        // page (one more may be read ahead while rendering), never to the end.
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            let anchor_page = top_after / DEFAULT_PAGE_SIZE;
+            assert!(
+                session.pages_loaded() <= anchor_page + 2,
+                "completion {done} read {} pages for an anchor on page {anchor_page}",
+                session.pages_loaded()
+            );
+        });
+    }
+
+    view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        // The first completion arrives above the high water; each older one
+        // is a late match behind it and requeries.
+        assert_eq!(session.page_epoch(), (PENDING - 1) as u64);
+    });
 }

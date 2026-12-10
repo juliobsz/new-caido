@@ -9,14 +9,15 @@
 pub mod browse;
 pub mod capture;
 pub mod fixture;
+pub mod https_fixture;
 pub mod project;
 pub mod trust;
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(any(test, feature = "test-faults"))]
 pub use capture::StorageFaults;
@@ -24,7 +25,10 @@ pub use capture::{
     CaptureConfig, CaptureError, CaptureEvent, CaptureSessionInfo, CaptureStartJob,
     CaptureStartOutcome, CaptureStopJob, CaptureStopOutcome, CaptureStopReport, CaptureWake,
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_LISTEN_ADDR, DEFAULT_MAX_QUEUED_BYTES,
-    DEFAULT_MAX_QUEUED_MESSAGES, DEFAULT_STORAGE_STALL_TIMEOUT, StopCause,
+    DEFAULT_MAX_QUEUED_MESSAGES, DEFAULT_STORAGE_STALL_TIMEOUT, INSPECTED_PROTOCOL,
+    InspectionConfigError, InspectionTarget, MAX_UPSTREAM_ROOTS_FILE_BYTES, StopCause,
+    UPSTREAM_TLS_HANDSHAKE_TIMEOUT, UpstreamRoots, UpstreamRootsError, UpstreamTlsConnector,
+    UpstreamTlsError, UpstreamTrustCategory,
 };
 pub use project::{
     ActiveRecordsFinish, BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness,
@@ -35,6 +39,9 @@ pub use project::{
     MessageState, NewBody, NewConnection, NewRequest, NewResponse, PROJECT_FORMAT_VERSION, Project,
     ProjectError, ProjectId, ProjectInfo, ProjectReader, RECOVERY_INTERRUPTED_REASON, ReadStats,
     RecoveryReport, RevisionId, StartedExchange, StartedResponse, TerminalOutcome, restore_backup,
+};
+pub use project::{
+    Annotation, AnnotationColor, AnnotationSaved, MAX_ANNOTATION_NOTE_BYTES, StoredAnnotation,
 };
 pub use trust::{
     CaIdentity, CaSummary, CredentialStore, CredentialStoreError, CredentialStoreErrorKind,
@@ -64,6 +71,8 @@ pub struct ProjectJob {
     active_capture: Option<ActiveCapture>,
     credential_store: Arc<dyn CredentialStore>,
     action: ProjectAction,
+    /// Claim gate of the outgoing project, shut before it closes.
+    claim_gate: Option<Arc<ClaimGate>>,
 }
 
 impl ProjectJob {
@@ -72,6 +81,11 @@ impl ProjectJob {
     /// Also evaluates any recorded project CA against the configured credential
     /// store off the UI thread.
     pub fn run(self) -> ProjectJobOutcome {
+        // Wait for an annotation write in flight, then refuse later ones, so
+        // nothing writes to the project after its writer claim is released.
+        if let Some(gate) = &self.claim_gate {
+            gate.shut();
+        }
         let (stopped_capture, previous) = match self.active_capture {
             Some(capture) => {
                 let (project, report) = capture.stop(StopCause::ProjectClosed);
@@ -116,6 +130,90 @@ pub struct ProjectJobOutcome {
     closed: Option<(ProjectInfo, Result<(), ProjectError>)>,
     opened: Option<Result<Project, ProjectError>>,
     trust_status: TrustStatus,
+}
+
+/// Shared between the open project and its annotation writes: open while the
+/// workbench holds the project's writer claim. A [`ProjectJob`] shuts it
+/// before closing the project, after any write holding it has committed.
+#[derive(Debug)]
+struct ClaimGate(Mutex<bool>);
+
+impl ClaimGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(true)))
+    }
+
+    fn shut(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
+    }
+}
+
+/// One annotation write detached from [`WorkbenchCore`] by
+/// [`WorkbenchCore::begin_save_annotation`] so it can run off the UI thread.
+/// It writes through a short-lived connection of its own, so it works while
+/// a capture session or trust job holds the project.
+#[derive(Debug)]
+#[must_use = "run the job and pass its outcome to `finish_save_annotation`"]
+pub struct AnnotationJob {
+    info: ProjectInfo,
+    gate: Arc<ClaimGate>,
+    exchange_id: ExchangeId,
+    annotation: Annotation,
+    fail: bool,
+}
+
+impl AnnotationJob {
+    /// Commits the annotation, or reports why it could not. Blocks on disk
+    /// I/O and, while the project is closing, on that close.
+    pub fn run(self) -> AnnotationOutcome {
+        let result = {
+            let open = self.gate.0.lock().unwrap_or_else(|p| p.into_inner());
+            if *open {
+                Project::write_annotation_for_info(
+                    &self.info,
+                    self.exchange_id,
+                    &self.annotation,
+                    self.fail,
+                )
+            } else {
+                Err(ProjectError::ProjectChanged {
+                    expected: self.info.id.clone(),
+                })
+            }
+        };
+        AnnotationOutcome {
+            project_id: self.info.id,
+            exchange_id: self.exchange_id,
+            requested: self.annotation,
+            result,
+        }
+    }
+}
+
+/// Result of [`AnnotationJob::run`], applied by
+/// [`WorkbenchCore::finish_save_annotation`].
+#[derive(Debug)]
+pub struct AnnotationOutcome {
+    project_id: ProjectId,
+    exchange_id: ExchangeId,
+    requested: Annotation,
+    result: Result<Option<StoredAnnotation>, ProjectError>,
+}
+
+impl AnnotationOutcome {
+    /// The project the save was bound to.
+    pub fn project_id(&self) -> &ProjectId {
+        &self.project_id
+    }
+
+    pub const fn exchange_id(&self) -> ExchangeId {
+        self.exchange_id
+    }
+
+    /// The annotation the save tried to store.
+    pub fn requested(&self) -> &Annotation {
+        &self.requested
+    }
 }
 
 fn file_name(path: &Path) -> String {
@@ -285,6 +383,11 @@ pub enum CoreNotification {
         project_id: ProjectId,
         exchange_id: ExchangeId,
     },
+    /// An exchange's note or color was committed or removed.
+    AnnotationUpdated {
+        project_id: ProjectId,
+        exchange_id: ExchangeId,
+    },
     ListenerStarted {
         session_id: u64,
         bind_addr: SocketAddr,
@@ -338,6 +441,12 @@ pub struct WorkbenchCore {
     pre_upgrade_backup: Option<PathBuf>,
     /// Activity of the project job in flight, if any.
     project_job: Option<String>,
+    /// Claim gate of the open project, shared with its annotation writes.
+    claim_gate: Option<Arc<ClaimGate>>,
+    /// Activity of the annotation save in flight, if any.
+    annotation_save: Option<String>,
+    /// Makes the next annotation save fail inside SQLite (test faults).
+    fail_next_annotation_save: bool,
     /// OS credential store used for local project CA private material.
     credential_store: Arc<dyn CredentialStore>,
     /// Current trust state of the open project's local CA.
@@ -367,6 +476,16 @@ pub struct WorkbenchCore {
     notification_capacity: usize,
     notifications: VecDeque<CoreNotification>,
     dropped_notifications: usize,
+}
+
+impl Drop for WorkbenchCore {
+    fn drop(&mut self) {
+        // The project closes when its fields drop; wait for an annotation
+        // write in flight and refuse later ones first.
+        if let Some(gate) = &self.claim_gate {
+            gate.shut();
+        }
+    }
 }
 
 impl Default for WorkbenchCore {
@@ -414,6 +533,9 @@ impl WorkbenchCore {
             last_recovery_report: None,
             pre_upgrade_backup: None,
             project_job: None,
+            claim_gate: None,
+            annotation_save: None,
+            fail_next_annotation_save: false,
             credential_store,
             trust: TrustStatus::NoProject,
             trust_epoch: 0,
@@ -486,6 +608,15 @@ impl WorkbenchCore {
         let msg = err.to_string();
         self.listener_error = Some(msg.clone());
         self.status_line = msg;
+    }
+
+    /// `host:port` of each HTTPS host the running session inspects; empty
+    /// when no session runs or every tunnel passes through opaquely.
+    pub fn inspected_hosts(&self) -> Vec<String> {
+        self.capture
+            .as_ref()
+            .map(|c| c.info().inspected_hosts)
+            .unwrap_or_default()
     }
 
     /// Report of the most recently stopped capture session, if any.
@@ -866,6 +997,7 @@ impl WorkbenchCore {
             session_id,
             config,
             project,
+            credential_store: Arc::clone(&self.credential_store),
         })
     }
 
@@ -1175,6 +1307,7 @@ impl WorkbenchCore {
             active_capture,
             credential_store: Arc::clone(&self.credential_store),
             action,
+            claim_gate: self.claim_gate.take(),
         })
     }
 
@@ -1277,6 +1410,7 @@ impl WorkbenchCore {
                 self.trust_error = None;
                 self.listener_error = stop_notice;
                 self.project = Some(project);
+                self.claim_gate = Some(ClaimGate::new());
                 Ok(Some(info))
             }
             Err(err) => {
@@ -1475,6 +1609,126 @@ impl WorkbenchCore {
         }
     }
 
+    /// Reads the committed annotation of one exchange in the open project.
+    pub fn read_annotation(
+        &self,
+        exchange_id: ExchangeId,
+    ) -> Result<Option<StoredAnnotation>, ProjectError> {
+        match &self.project {
+            Some(project) if self.project_job.is_none() => project.read_annotation(exchange_id),
+            _ => self.open_reader()?.read_annotation(exchange_id),
+        }
+    }
+
+    /// Whether an annotation save is in flight.
+    pub const fn annotation_busy(&self) -> bool {
+        self.annotation_save.is_some()
+    }
+
+    /// Starts saving the note and color of an exchange without blocking; an
+    /// empty annotation removes the stored one. The save is bound to
+    /// `project_id`: it is refused with [`ProjectError::ProjectChanged`]
+    /// unless that project is open now, and the job writes nothing if the
+    /// project closes before it runs. One save runs at a time; another is
+    /// refused with [`ProjectError::ActionInProgress`]. Works while a capture
+    /// listener or trust job holds the project. Run the job on a background
+    /// thread and pass its outcome to
+    /// [`finish_save_annotation`](Self::finish_save_annotation).
+    pub fn begin_save_annotation(
+        &mut self,
+        project_id: &ProjectId,
+        exchange_id: ExchangeId,
+        annotation: Annotation,
+    ) -> Result<AnnotationJob, ProjectError> {
+        let (Some(info), Some(gate)) = (&self.open_project_info, &self.claim_gate) else {
+            return Err(ProjectError::ProjectChanged {
+                expected: project_id.clone(),
+            });
+        };
+        if &info.id != project_id || self.project_job.is_some() {
+            return Err(ProjectError::ProjectChanged {
+                expected: project_id.clone(),
+            });
+        }
+        if let Some(running) = &self.annotation_save {
+            return Err(ProjectError::ActionInProgress {
+                running: running.clone(),
+            });
+        }
+        if annotation.note.len() > MAX_ANNOTATION_NOTE_BYTES {
+            return Err(ProjectError::InvalidArgument {
+                reason: "the note is longer than 64 KiB",
+            });
+        }
+        self.annotation_save = Some(format!("Saving the annotation of exchange {exchange_id}…"));
+        Ok(AnnotationJob {
+            info: info.clone(),
+            gate: Arc::clone(gate),
+            exchange_id,
+            annotation,
+            fail: std::mem::take(&mut self.fail_next_annotation_save),
+        })
+    }
+
+    /// Applies the outcome of a job from
+    /// [`begin_save_annotation`](Self::begin_save_annotation). `Ok` means the
+    /// write committed to the project named in the acknowledgement, which may
+    /// have closed since. An error means nothing was written.
+    pub fn finish_save_annotation(
+        &mut self,
+        outcome: AnnotationOutcome,
+    ) -> Result<AnnotationSaved, ProjectError> {
+        self.annotation_save = None;
+        let AnnotationOutcome {
+            project_id,
+            exchange_id,
+            requested: _,
+            result,
+        } = outcome;
+        match result {
+            Ok(stored) => {
+                self.status_line = if stored.is_some() {
+                    format!("Saved the annotation of exchange {exchange_id}.")
+                } else {
+                    format!("Removed the annotation of exchange {exchange_id}.")
+                };
+                self.push_notification(CoreNotification::AnnotationUpdated {
+                    project_id: project_id.clone(),
+                    exchange_id,
+                });
+                Ok(AnnotationSaved {
+                    project_id,
+                    exchange_id,
+                    stored,
+                })
+            }
+            Err(err) => {
+                self.status_line =
+                    format!("Could not save the annotation of exchange {exchange_id}: {err}");
+                Err(err)
+            }
+        }
+    }
+
+    /// Saves an annotation and waits for the commit. Blocks on disk I/O; a UI
+    /// runs the same steps through
+    /// [`begin_save_annotation`](Self::begin_save_annotation).
+    pub fn save_annotation(
+        &mut self,
+        project_id: &ProjectId,
+        exchange_id: ExchangeId,
+        annotation: Annotation,
+    ) -> Result<AnnotationSaved, ProjectError> {
+        let job = self.begin_save_annotation(project_id, exchange_id, annotation)?;
+        self.finish_save_annotation(job.run())
+    }
+
+    /// Makes SQLite refuse the next annotation save, for failure tests.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn fail_next_annotation_save_for_test(&mut self) {
+        self.fail_next_annotation_save = true;
+    }
+
     fn project_mut(&mut self) -> Result<&mut Project, ProjectError> {
         if let Some(running) = &self.project_job {
             return Err(ProjectError::ActionInProgress {
@@ -1492,6 +1746,24 @@ impl WorkbenchCore {
             });
         }
         self.project.as_mut().ok_or(ProjectError::NoOpenProject)
+    }
+
+    pub fn saved_history_filters(
+        &mut self,
+    ) -> Result<Vec<project::SavedHistoryFilter>, ProjectError> {
+        self.project_mut()?.saved_history_filters()
+    }
+
+    pub fn save_history_filter(
+        &mut self,
+        name: &str,
+        query: &str,
+    ) -> Result<project::SavedHistoryFilter, project::SavedFilterError> {
+        self.project_mut()?.save_history_filter(name, query)
+    }
+
+    pub fn remove_history_filter(&mut self, name: &str) -> Result<(), project::SavedFilterError> {
+        self.project_mut()?.remove_history_filter(name)
     }
 
     /// Updates the history filter text and returns the resulting snapshot.
@@ -1667,3 +1939,5 @@ mod tests {
         );
     }
 }
+
+mod history_filter;

@@ -2,9 +2,13 @@
 //! explicit loopback HTTP/1.1 capture, paged history table and request/response
 //! inspector.
 
+mod annotate;
 mod backup;
 mod browse;
 mod capture;
+mod inspect;
+mod inspect_smoke;
+mod saved_filters;
 #[cfg(test)]
 mod tests;
 pub(crate) mod trust;
@@ -19,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+use workbench_core::browse::HistoryFilter;
 use workbench_core::project::PROJECT_FILE_EXTENSION;
 use workbench_core::{
     CoreNotification, CredentialStore, DEFAULT_LISTEN_ADDR, ExchangeId, ProjectAction,
@@ -36,7 +41,12 @@ actions!(
         CycleFocusBack,
         ClearFilter,
         FilterBackspace,
+        PasteFilter,
+        ToggleSavedFilters,
+        SaveNamedFilter,
+        SavedFilterNameBackspace,
         ListenerAddrBackspace,
+        InspectBackspace,
         ToggleCapture,
         NewProject,
         OpenProject,
@@ -80,8 +90,20 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", CycleFocusBack, None),
         KeyBinding::new("escape", ClearFilter, Some("Filter")),
         KeyBinding::new("backspace", FilterBackspace, Some("Filter")),
+        KeyBinding::new("ctrl-v", PasteFilter, Some("Filter")),
+        KeyBinding::new("ctrl-shift-f", ToggleSavedFilters, None),
+        KeyBinding::new("enter", SaveNamedFilter, Some("SavedFilterName")),
+        KeyBinding::new(
+            "backspace",
+            SavedFilterNameBackspace,
+            Some("SavedFilterName"),
+        ),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", PasteFilter, Some("Filter")),
         KeyBinding::new("backspace", ListenerAddrBackspace, Some("ListenerAddr")),
         KeyBinding::new("enter", ToggleCapture, Some("ListenerAddr")),
+        KeyBinding::new("backspace", InspectBackspace, Some("InspectInput")),
+        KeyBinding::new("enter", ToggleCapture, Some("InspectInput")),
         KeyBinding::new("enter", ToggleCapture, Some("ListenerButton")),
         KeyBinding::new("space", ToggleCapture, Some("ListenerButton")),
         KeyBinding::new("ctrl-shift-c", ToggleCapture, None),
@@ -111,6 +133,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", RetryHistory, Some("RetryButton")),
         KeyBinding::new("ctrl-shift-t", ToggleTrustPanel, None),
     ]);
+    annotate::bind_keys(cx);
 }
 
 pub struct WorkbenchView {
@@ -118,7 +141,17 @@ pub struct WorkbenchView {
     snapshot: WorkbenchSnapshot,
     listener_addr_focus: FocusHandle,
     listener_btn_focus: FocusHandle,
+    /// HTTPS inspection selection inputs, between the listener address and
+    /// the Start button in the Tab order.
+    inspect_host_focus: FocusHandle,
+    inspect_upstream_focus: FocusHandle,
+    inspect_roots_focus: FocusHandle,
     filter_focus: FocusHandle,
+    filter_query: String,
+    history_filter: HistoryFilter,
+    filter_error: Option<String>,
+    filter_task: Option<Task<()>>,
+    saved_filters: saved_filters::SavedFilters,
     /// Retry button of the history failure banner, between the filter and
     /// the history in the Tab order while a page read has failed.
     retry_focus: FocusHandle,
@@ -126,6 +159,14 @@ pub struct WorkbenchView {
     detail_focus: FocusHandle,
     /// Editable loopback bind address (`127.0.0.1:8080`, `[::1]:8080`, etc.).
     listener_addr_input: String,
+    /// Explicit HTTPS host selection applied at the next start.
+    inspect_form: inspect::InspectForm,
+    /// Why the last start was refused because of the selection.
+    inspect_error: Option<String>,
+    /// Selection the running session was started with.
+    inspect_selected: Option<inspect::InspectIndicator>,
+    /// The roots file is being read before a start.
+    inspect_resolving: bool,
     /// Foreground watcher waking on committed capture events.
     capture_wake_task: Option<Task<()>>,
     /// Coalesced live history refresh state.
@@ -149,6 +190,8 @@ pub struct WorkbenchView {
     /// History row the smoke launch selects after paging the history.
     smoke_row: usize,
     smoke_completed: Rc<Cell<bool>>,
+    /// Notes and colors of exchanges: drafts, stored values and saves.
+    annotate: annotate::Annotate,
     /// Whether the project CA trust panel is expanded.
     trust_panel_open: bool,
     /// Whether explicit two-step CA regeneration confirmation is active.
@@ -174,6 +217,8 @@ pub enum CaptureSmoke {
     Exchange,
     /// `--smoke-interrupt`: Stop the listener mid-stream (M2.2).
     Interrupt,
+    /// `--smoke-inspect`: inspect an explicitly selected local HTTPS host (M3.2).
+    Inspect,
 }
 
 impl WorkbenchView {
@@ -235,11 +280,14 @@ impl WorkbenchView {
         let snapshot = core.snapshot();
         // Keep `retry_focus` immediately before `history_focus` in Tab order.
         let listener_addr_focus = cx.focus_handle().tab_index(0).tab_stop(true);
-        let listener_btn_focus = cx.focus_handle().tab_index(1).tab_stop(true);
-        let filter_focus = cx.focus_handle().tab_index(2).tab_stop(true);
-        let retry_focus = cx.focus_handle().tab_index(3).tab_stop(true);
-        let history_focus = cx.focus_handle().tab_index(4).tab_stop(true);
-        let detail_focus = cx.focus_handle().tab_index(5).tab_stop(true);
+        let inspect_host_focus = cx.focus_handle().tab_index(1).tab_stop(true);
+        let inspect_upstream_focus = cx.focus_handle().tab_index(2).tab_stop(true);
+        let inspect_roots_focus = cx.focus_handle().tab_index(3).tab_stop(true);
+        let listener_btn_focus = cx.focus_handle().tab_index(4).tab_stop(true);
+        let filter_focus = cx.focus_handle().tab_index(5).tab_stop(true);
+        let retry_focus = cx.focus_handle().tab_index(6).tab_stop(true);
+        let history_focus = cx.focus_handle().tab_index(7).tab_stop(true);
+        let detail_focus = cx.focus_handle().tab_index(8).tab_stop(true);
         window.focus(&history_focus, cx);
 
         let mut this = Self {
@@ -247,11 +295,27 @@ impl WorkbenchView {
             snapshot,
             listener_addr_focus,
             listener_btn_focus,
+            inspect_host_focus,
+            inspect_upstream_focus,
+            inspect_roots_focus,
             filter_focus,
+            filter_query: String::new(),
+            history_filter: HistoryFilter::default(),
+            filter_error: None,
+            filter_task: None,
+            saved_filters: saved_filters::SavedFilters::new(
+                cx.focus_handle()
+                    .tab_index(saved_filters::TAB_INDEX)
+                    .tab_stop(true),
+            ),
             retry_focus,
             history_focus,
             detail_focus,
             listener_addr_input: DEFAULT_LISTEN_ADDR.to_string(),
+            inspect_form: inspect::InspectForm::default(),
+            inspect_error: None,
+            inspect_selected: None,
+            inspect_resolving: false,
             capture_wake_task: None,
             live_refresh_needed: false,
             pending_updated_ids: HashSet::new(),
@@ -268,6 +332,7 @@ impl WorkbenchView {
             smoke_trust,
             smoke_row,
             smoke_completed: Rc::new(Cell::new(false)),
+            annotate: annotate::Annotate::new(cx),
             trust_panel_open: false,
             trust_confirm_regen: false,
             startup_pending: false,
@@ -449,6 +514,7 @@ impl WorkbenchView {
         if self.project_picker_open || self.backup.busy() {
             return;
         }
+        let previous_project = self.core.project_info().map(|info| info.id.clone());
         let job = self.core.begin_project_job(action);
         self.refresh(cx);
         let Ok(job) = job else {
@@ -460,6 +526,9 @@ impl WorkbenchView {
         self.pending_updated_ids.clear();
         self.trust_panel_open = false;
         self.trust_confirm_regen = false;
+        self.annotate.forget_stored();
+        self.filter_task = None;
+        self.saved_filters.reset();
         let readers = self.browse.take().map(|b| b.readers()).unwrap_or_default();
         self.browse_error = None;
         let work = cx.background_executor().spawn(async move {
@@ -470,7 +539,14 @@ impl WorkbenchView {
             let outcome = work.await;
             this.update(cx, |this, cx| {
                 let result = this.core.finish_project_job(outcome);
+                let current_project = this.core.project_info().map(|info| info.id.clone());
+                if current_project != previous_project || result.is_ok() {
+                    this.filter_query.clear();
+                    this.filter_error = None;
+                    this.history_filter = HistoryFilter::default();
+                }
                 if this.core.project_info().is_some() && !this.quit_requested {
+                    this.load_saved_filters();
                     this.start_browse(cx);
                 }
                 if std::mem::take(&mut this.startup_pending) {
@@ -500,15 +576,37 @@ impl WorkbenchView {
     }
 
     fn update_filter(&mut self, query: String, cx: &mut Context<Self>) {
-        self.snapshot = self.core.set_filter(query);
-        self.consume_notifications();
+        self.filter_query = query;
+        self.filter_error = None;
+        let timer = cx.background_executor().timer(Duration::from_millis(150));
+        self.filter_task = Some(cx.spawn(async move |view, cx| {
+            timer.await;
+            view.update(cx, |this, cx| {
+                match HistoryFilter::parse(&this.filter_query) {
+                    Ok(filter) => {
+                        this.filter_error = None;
+                        if filter != this.history_filter {
+                            this.history_filter = filter;
+                            this.reload_filtered_history(true, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.show_filter_error(&error);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 
-    fn clear_filter(&mut self, cx: &mut Context<Self>) {
-        self.snapshot = self.core.clear_filter();
-        self.consume_notifications();
-        cx.notify();
+    fn show_filter_error(&mut self, error: &workbench_core::browse::FilterError) {
+        let offset = self.filter_query.floor_char_boundary(error.offset);
+        let column = self.filter_query[..offset].chars().count() + 1;
+        self.filter_error = Some(format!(
+            "Filter error at column {column}. {error}. Previous results remain visible."
+        ));
     }
 
     fn consume_notifications(&mut self) {
@@ -534,6 +632,7 @@ impl WorkbenchView {
                 | CoreNotification::ProjectClosed { .. }
                 | CoreNotification::ExchangeRecorded { .. }
                 | CoreNotification::ExchangeUpdated { .. }
+                | CoreNotification::AnnotationUpdated { .. }
                 | CoreNotification::ListenerStarted { .. }
                 | CoreNotification::ListenerStopped { .. }
                 | CoreNotification::ListenerFailed { .. }
@@ -552,16 +651,17 @@ impl WorkbenchView {
 
 impl Render for WorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.restore_annotation_focus(window, cx);
         let filter_focused = self.filter_focus.is_focused(window);
         let history_focused = self.history_focus.is_focused(window);
         let detail_focused = self.detail_focus.is_focused(window);
 
-        let filter_display = if self.snapshot.filter_query.is_empty() && !filter_focused {
-            "Filter history (Ctrl+L)".to_string()
+        let filter_display = if self.filter_query.is_empty() && !filter_focused {
+            "method = GET and host = example.test and status = 200".to_string()
         } else if filter_focused {
-            format!("{}▏", self.snapshot.filter_query)
+            format!("{}▏", self.filter_query)
         } else {
-            self.snapshot.filter_query.clone()
+            self.filter_query.clone()
         };
 
         let retry_hint = if self.history_failure().is_some() {
@@ -570,10 +670,11 @@ impl Render for WorkbenchView {
             ""
         };
         let status_text = format!(
-            "{}{retry_hint} · Ctrl+Shift+T trust · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Tab cycle · Up/Down select",
+            "{}{retry_hint} · Ctrl+Shift+T trust · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Ctrl+3 note · Ctrl+S save note · Tab cycle · Up/Down select",
             self.snapshot.status_line
         );
         let listener_controls = self.render_listener_controls(window, cx);
+        let inspect_controls = self.render_inspect_controls(window, cx);
         let listener_error = self.render_listener_error();
         let trust_button = self.render_trust_toolbar_button(cx);
         let trust_alert = self.render_trust_alert(cx);
@@ -585,9 +686,8 @@ impl Render for WorkbenchView {
         let project_label = self.snapshot.project.label();
         let history = self.render_history(cx);
         let detail = self.render_detail(window, cx);
-        // Field filters arrive with M4.1; until then the history is unfiltered.
-        let filter_note = (!self.snapshot.filter_query.trim().is_empty() && self.browse.is_some())
-            .then_some("Field filters are not available yet; the history shows every exchange.");
+        let saved_filters = self.render_saved_filters(window, cx);
+        let filter_error = self.filter_error.clone();
 
         let el = div()
             .id("workbench")
@@ -599,6 +699,11 @@ impl Render for WorkbenchView {
                 cx.listener(|this, _: &FocusHistory, w, cx| w.focus(&this.history_focus, cx)),
             )
             .on_action(cx.listener(|this, _: &FocusDetail, w, cx| w.focus(&this.detail_focus, cx)))
+            .on_action(
+                cx.listener(|this, _: &annotate::FocusAnnotationNote, w, cx| {
+                    this.focus_annotation_note(w, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &FocusListenerAddr, w, cx| {
                 w.focus(&this.listener_addr_focus, cx)
             }))
@@ -618,6 +723,9 @@ impl Render for WorkbenchView {
             .on_action(cx.listener(|this, _: &NextWindow, _w, cx| this.step_window(1, cx)))
             .on_action(cx.listener(|this, _: &PrevWindow, _w, cx| this.step_window(-1, cx)))
             .on_action(cx.listener(|this, _: &RetryHistory, w, cx| this.retry_history(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSavedFilters, w, cx| {
+                this.toggle_saved_filters(w, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleTrustPanel, _w, cx| this.toggle_trust_panel(cx)),
             )
@@ -679,6 +787,7 @@ impl Render for WorkbenchView {
                         _ => format!("{} exchanges", self.snapshot.exchange_count),
                     })),
             )
+            .child(inspect_controls)
             .children(listener_error)
             .children(trust_alert)
             .children(trust_panel)
@@ -693,9 +802,10 @@ impl Render for WorkbenchView {
                     .child(
                         div()
                             .id("filter")
+                            .test_support()
                             .role(Role::SearchInput)
                             .aria_label("History filter")
-                            .aria_value(self.snapshot.filter_query.clone())
+                            .aria_value(self.filter_query.clone())
                             .aria_placeholder("Filter history")
                             .key_context("Filter")
                             .track_focus(&self.filter_focus)
@@ -707,18 +817,26 @@ impl Render for WorkbenchView {
                                 if let Some(ch) = &e.keystroke.key_char
                                     && !ch.chars().any(char::is_control)
                                 {
-                                    let next = format!("{}{}", this.snapshot.filter_query, ch);
+                                    let next = format!("{}{}", this.filter_query, ch);
                                     this.update_filter(next, cx);
                                     cx.stop_propagation();
                                 }
                             }))
                             .on_action(cx.listener(|this, _: &FilterBackspace, _w, cx| {
-                                let mut next = this.snapshot.filter_query.clone();
+                                let mut next = this.filter_query.clone();
                                 next.pop();
                                 this.update_filter(next, cx);
                             }))
                             .on_action(cx.listener(|this, _: &ClearFilter, _w, cx| {
-                                this.clear_filter(cx);
+                                this.update_filter(String::new(), cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &PasteFilter, _w, cx| {
+                                if let Some(text) =
+                                    cx.read_from_clipboard().and_then(|item| item.text())
+                                {
+                                    let text = text.replace(['\r', '\n', '\t'], " ");
+                                    this.update_filter(format!("{}{text}", this.filter_query), cx);
+                                }
                             }))
                             .on_click(cx.listener(|this, _, w, cx| w.focus(&this.filter_focus, cx)))
                             .flex_1()
@@ -733,25 +851,27 @@ impl Render for WorkbenchView {
                             } else {
                                 rgb(0x45475a)
                             })
-                            .when(
-                                self.snapshot.filter_query.is_empty() && !filter_focused,
-                                |d| d.text_color(rgb(0x6c7086)),
-                            )
+                            .when(self.filter_query.is_empty() && !filter_focused, |d| {
+                                d.text_color(rgb(0x6c7086))
+                            })
                             .child(filter_display),
-                    ),
+                    )
+                    .children(self.render_saved_filter_button(cx)),
             )
-            .when_some(filter_note, |d, note| {
+            .when_some(filter_error, |d, error| {
                 d.child(
                     div()
-                        .id("filter-note")
-                        .role(Role::Status)
-                        .aria_label(note)
+                        .id("filter-error")
+                        .test_support()
+                        .role(Role::Alert)
+                        .aria_label(error.clone())
                         .px_3()
                         .text_xs()
                         .text_color(rgb(0xf9e2af))
-                        .child(note),
+                        .child(error),
                 )
             })
+            .children(saved_filters)
             .child(backup_controls)
             // Outside the history listbox, so its Retry button is not read
             // as part of the list.
@@ -951,6 +1071,10 @@ impl Render for WorkbenchView {
                                             }
                                             CaptureSmoke::Interrupt => {
                                                 capture::smoke_interrupt(view.clone(), cx).await
+                                            }
+                                            CaptureSmoke::Inspect => {
+                                                inspect_smoke::smoke_inspect(view.clone(), cx)
+                                                    .await
                                             }
                                             CaptureSmoke::Off => {
                                                 browse::smoke_browse(view.clone(), row, cx).await

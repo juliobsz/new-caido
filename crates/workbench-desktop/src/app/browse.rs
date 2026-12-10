@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use workbench_core::browse::{
     self, BodyPane, BodyWindow, BodyWindowRequest, BrowseSession, DEFAULT_PAGE_SIZE, DetailPane,
-    DetailRequest, LoadedDetail, PageRequest,
+    DetailRequest, HistoryFilter, LoadedDetail, PageRequest,
 };
 use workbench_core::{
-    BodyCompleteness, ExchangeState, ExchangeSummary, HeaderFidelity, MessageDirection,
+    BodyCompleteness, ExchangeId, ExchangeState, ExchangeSummary, HeaderFidelity, MessageDirection,
     MessageRevision, ProjectReader, ReadStats,
 };
 
@@ -54,15 +54,22 @@ pub(super) enum BodyView {
 pub(super) struct Browse {
     pub(super) session: BrowseSession,
     pub(super) history_reader: SharedReader,
-    detail_reader: SharedReader,
+    pub(super) detail_reader: SharedReader,
     detail_task: Option<Task<()>>,
     window_task: Option<Task<()>>,
+    /// Kept even when the current filter excludes this exchange.
+    pub(super) selection: Option<ExchangeId>,
+    selection_check: Option<Task<()>>,
+    selection_note: Option<String>,
     /// Read activity of the history connection, as of the last page read.
     pub(super) history_stats: ReadStats,
     /// Read activity of the detail connection, as of the last detail read.
     pub(super) detail_stats: ReadStats,
     /// Row to select once its page is read again.
     pending_row: Option<usize>,
+    /// Exchange at the top of the viewport before a membership requery, and
+    /// its row then; scrolled back to once its page is read again.
+    scroll_anchor: Option<(ExchangeId, usize)>,
     /// Pages an explicit retry is reading, and the failures among those
     /// already read; the status line reports the outcome once all are read.
     retry_pages: Vec<usize>,
@@ -118,14 +125,23 @@ impl WorkbenchView {
         };
         self.next_session += 1;
         self.browse = Some(Browse {
-            session: BrowseSession::new(self.next_session, info.id, DEFAULT_PAGE_SIZE),
+            session: BrowseSession::with_filter(
+                self.next_session,
+                info.id,
+                DEFAULT_PAGE_SIZE,
+                self.history_filter.clone(),
+            ),
             history_reader: Arc::new(Mutex::new(Some(history))),
             detail_reader: Arc::new(Mutex::new(Some(detail))),
             detail_task: None,
             window_task: None,
+            selection: None,
+            selection_check: None,
+            selection_note: None,
             history_stats: ReadStats::default(),
             detail_stats: ReadStats::default(),
             pending_row: None,
+            scroll_anchor: None,
             retry_pages: Vec::new(),
             retry_failures: Vec::new(),
             retry_total: 0,
@@ -142,6 +158,170 @@ impl WorkbenchView {
         if let Some(request) = first {
             self.spawn_page(request, cx);
         }
+    }
+
+    pub(super) fn reload_filtered_history(&mut self, reset_scroll: bool, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        self.next_session += 1;
+        browse.session = BrowseSession::with_filter(
+            self.next_session,
+            browse.session.project_id().clone(),
+            DEFAULT_PAGE_SIZE,
+            self.history_filter.clone(),
+        );
+        browse.pending_row = None;
+        browse.scroll_anchor = None;
+        browse.retry_pages.clear();
+        browse.retry_failures.clear();
+        browse.detail_task = None;
+        browse.window_task = None;
+        browse.selection_check = None;
+        browse.selection_note = None;
+        browse.selected_at = None;
+        browse.headers_ms = None;
+        browse.window_ms = None;
+        if reset_scroll {
+            self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.reset_body_cursor();
+        // An old refresh may already have consumed capture notifications.
+        self.live_refresh_needed = true;
+        if let Some(request) = self
+            .browse
+            .as_mut()
+            .and_then(|b| b.session.next_page_request())
+        {
+            self.spawn_page(request, cx);
+        }
+        self.check_filtered_selection(cx);
+    }
+
+    /// Reads the filtered history again after a late response changed which
+    /// rows match. Unlike a filter change, the selection, its detail and body
+    /// window (with any read in flight), the body cursor and the exchange at
+    /// the top of the viewport are kept; pages are read down to that exchange
+    /// to restore the scroll position.
+    pub(super) fn requery_filtered_history(&mut self, cx: &mut Context<Self>) {
+        let top = history_top_row(&self.list_scroll);
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        // While an earlier requery is still restoring, the list is short and
+        // its scroll offset clamped, so keep the anchor the user last saw.
+        if browse.scroll_anchor.is_none() {
+            browse.scroll_anchor = (top > 0)
+                .then(|| browse.session.row(top).map(|row| (row.id, top)))
+                .flatten();
+        }
+        let anchor = browse.scroll_anchor.map(|(id, _)| id);
+        browse.session.requery(anchor);
+        browse.pending_row = None;
+        browse.retry_pages.clear();
+        browse.retry_failures.clear();
+        browse.retry_total = 0;
+        // An old refresh may already have consumed capture notifications.
+        self.live_refresh_needed = true;
+        if let Some(request) = self
+            .browse
+            .as_mut()
+            .and_then(|b| b.session.next_page_request())
+        {
+            self.spawn_page(request, cx);
+        }
+        self.check_filtered_selection(cx);
+    }
+
+    /// Scrolls back to the requery anchor once the session finds its row,
+    /// reading the next page while it is still below the loaded rows. The
+    /// session reports the row before evicting pages, so an anchor beyond the
+    /// resident page limit is restored without reading further.
+    fn restore_scroll_anchor(&mut self, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        let Some((_, fallback)) = browse.scroll_anchor else {
+            return;
+        };
+        let session = &mut browse.session;
+        if let Some(row) = session.take_anchor_row() {
+            browse.scroll_anchor = None;
+            self.list_scroll
+                .scroll_to_item_strict(row, ScrollStrategy::Top);
+        } else if !session.anchor_pending()
+            || session.exhausted()
+            || session.append_error().is_some()
+        {
+            // The anchor no longer matches; keep the same depth instead.
+            session.clear_anchor();
+            browse.scroll_anchor = None;
+            let count = session.row_count();
+            if count > 0 {
+                self.list_scroll
+                    .scroll_to_item_strict(fallback.min(count - 1), ScrollStrategy::Top);
+            }
+        } else if let Some(request) = session.next_page_request() {
+            self.spawn_page(request, cx);
+        }
+    }
+
+    pub(super) fn check_filtered_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
+            return;
+        };
+        let Some(id) = browse.selection else {
+            return;
+        };
+        if self.history_filter == HistoryFilter::default() {
+            let request = browse.session.select(Some(id));
+            if let Some(request) = request {
+                self.load_selection(request, cx);
+            }
+            return;
+        }
+        let reader = browse.history_reader.clone();
+        let filter = self.history_filter.clone();
+        let session = browse.session.session();
+        let executor = cx.background_executor().clone();
+        browse.selection_check = Some(cx.spawn(async move |view, cx| {
+            let Some((result, _)) = run_read(executor, reader, move |reader| {
+                reader.history_selection_matches(id, &filter)
+            })
+            .await
+            else {
+                return;
+            };
+            view.update(cx, |this, cx| {
+                let Some(browse) = this.browse.as_mut() else {
+                    return;
+                };
+                if browse.session.session() != session || browse.selection != Some(id) {
+                    return;
+                }
+                browse.selection_note = match result {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        Some("The selected exchange is hidden by the history filter.".into())
+                    }
+                    Err(error) => Some(format!(
+                        "Could not check the selected exchange against the history filter. {error}"
+                    )),
+                };
+                if browse.selection_note.is_some() {
+                    browse.session.select(None);
+                    browse.detail_task = None;
+                    browse.window_task = None;
+                    this.reset_body_cursor();
+                } else if let Some(request) = browse.session.select(Some(id)) {
+                    this.load_selection(request, cx);
+                } else if let Some(request) = browse.session.refresh_selected_detail() {
+                    this.spawn_detail(request, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Reports the rows the table shows; reads the pages they need. The
@@ -317,8 +497,10 @@ impl WorkbenchView {
         };
         let reader = browse.history_reader.clone();
         let executor = cx.background_executor().clone();
+        let read_request = request.clone();
         cx.spawn(async move |this, cx| {
-            let Some((result, stats)) = run_read(executor, reader, move |r| request.run(r)).await
+            let Some((result, stats)) =
+                run_read(executor, reader, move |r| read_request.run(r)).await
             else {
                 return;
             };
@@ -331,15 +513,16 @@ impl WorkbenchView {
                 }
                 browse.history_stats = stats;
                 let appended = request.page >= browse.session.pages_loaded();
+                let page = request.page;
                 if browse.session.accept_page(request, result) == browse::Accepted::Applied {
                     let session = &browse.session;
                     let error = if appended {
                         session.append_error()
                     } else {
-                        session.row_error(request.page * session.page_size())
+                        session.row_error(page * session.page_size())
                     };
                     let error = error.map(str::to_string);
-                    this.finish_retried_page(request.page, error, cx);
+                    this.finish_retried_page(page, error, cx);
                 }
                 let Some(browse) = this.browse.as_mut() else {
                     return;
@@ -350,7 +533,8 @@ impl WorkbenchView {
                     browse.pending_row = None;
                     this.select_row(row, cx);
                 }
-                if request.page == 0 {
+                this.restore_scroll_anchor(cx);
+                if page == 0 {
                     this.maybe_spawn_live_refresh(cx);
                 }
                 cx.notify();
@@ -382,7 +566,18 @@ impl WorkbenchView {
             return;
         }
         browse.pending_row = None;
+        browse.selection = browse.session.row(row).map(|summary| summary.id);
+        browse.selection_note = None;
+        browse.selection_check = None;
         let Some(request) = browse.session.select_row(row) else {
+            return;
+        };
+        self.load_selection(request, cx);
+        cx.notify();
+    }
+
+    fn load_selection(&mut self, request: DetailRequest, cx: &mut Context<Self>) {
+        let Some(browse) = self.browse.as_mut() else {
             return;
         };
         browse.selected_at = Some(Instant::now());
@@ -393,7 +588,7 @@ impl WorkbenchView {
         browse.window_task = None;
         self.reset_body_cursor();
         self.spawn_detail(request, cx);
-        cx.notify();
+        self.load_annotation(cx);
     }
 
     pub(super) fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -612,6 +807,9 @@ impl WorkbenchView {
             let message = match (session.page_error(), session.exhausted()) {
                 // The failure and its Retry button are in the banner above.
                 (Some(_), _) => "No history rows were read.".to_string(),
+                (None, true) if self.history_filter != HistoryFilter::default() => {
+                    "No exchanges match the history filter.".to_string()
+                }
                 (None, true) => "No capture yet.".to_string(),
                 (None, false) => "Reading history…".to_string(),
             };
@@ -777,7 +975,20 @@ impl WorkbenchView {
             };
             return status_note("detail-empty", message.to_string());
         };
+        if let Some(note) = &browse.selection_note {
+            return status_note("detail-empty", note.clone());
+        }
         let message = match browse.session.detail() {
+            DetailPane::Empty if browse.selection.is_some() => {
+                "Checking the selected exchange against the history filter…".to_string()
+            }
+            DetailPane::Empty
+                if self.history_filter != HistoryFilter::default()
+                    && browse.session.row_count() == 0
+                    && browse.session.exhausted() =>
+            {
+                "No exchanges match the history filter.".to_string()
+            }
             DetailPane::Empty if browse.session.row_count() == 0 && browse.session.exhausted() => {
                 "No capture yet. Recorded exchanges will appear here.".to_string()
             }
@@ -852,6 +1063,7 @@ impl WorkbenchView {
                     .text_color(rgb(0xf5e0dc))
                     .child(title),
             )
+            .child(self.render_annotation(summary.id, window, cx))
             .child(
                 div()
                     .id("headers")
@@ -901,6 +1113,7 @@ impl WorkbenchView {
             .child(
                 div()
                     .id("body-state")
+                    .test_support()
                     .role(Role::Status)
                     .aria_label(body_state.clone())
                     .px_2()
@@ -972,6 +1185,7 @@ impl WorkbenchView {
 fn status_note(id: &'static str, message: String) -> AnyElement {
     div()
         .id(id)
+        .test_support()
         .role(Role::Status)
         .aria_label(message.clone())
         .p_4()

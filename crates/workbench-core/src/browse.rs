@@ -47,23 +47,49 @@ pub const HEX_ROW_LEN: usize = 16;
 /// characters so the text view can be virtualized.
 pub const TEXT_ROW_CHARS: usize = 160;
 
+pub use crate::history_filter::{FilterError, HISTORY_FILTER_GRAMMAR_VERSION, HistoryFilter};
+
 // --- requests ----------------------------------------------------------------
 
 /// One history page to read: up to `limit` summaries with sequence below
 /// `before_seq` (all rows when `None`), newest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageRequest {
     pub session: u64,
     /// Page index within the session.
     pub page: usize,
     pub before_seq: Option<i64>,
     pub limit: usize,
+    pub filter: HistoryFilter,
+    response_watermark: Option<i64>,
+    /// Paging epoch of the session; a requery discards older pages.
+    epoch: u64,
+}
+
+/// A page and the response revision bound used to determine its membership.
+pub struct HistoryPage {
+    pub rows: Vec<ExchangeSummary>,
+    response_watermark: Option<i64>,
 }
 
 impl PageRequest {
-    /// Reads the page. Touches summary rows only, never body chunks.
-    pub fn run(&self, reader: &ProjectReader) -> Result<Vec<ExchangeSummary>, ProjectError> {
-        reader.list_exchanges(ListOrder::Descending, Some(self.limit), self.before_seq)
+    /// Reads the page. Touches summary and response index rows, never body chunks.
+    pub fn run(&self, reader: &ProjectReader) -> Result<HistoryPage, ProjectError> {
+        let response_watermark = match (self.filter.status, self.response_watermark) {
+            (Some(_), None) => Some(reader.response_watermark()?),
+            (_, watermark) => watermark,
+        };
+        let rows = reader.list_filtered_history(
+            ListOrder::Descending,
+            self.limit,
+            self.before_seq,
+            response_watermark,
+            &self.filter,
+        )?;
+        Ok(HistoryPage {
+            rows,
+            response_watermark,
+        })
     }
 }
 
@@ -76,6 +102,10 @@ pub struct LiveRefreshRequest {
     pub after_seq: Option<i64>,
     pub limit: usize,
     pub refresh_ids: Vec<ExchangeId>,
+    pub filter: HistoryFilter,
+    checked_response: Option<i64>,
+    /// Paging epoch of the session; a requery discards older refreshes.
+    epoch: u64,
 }
 
 /// Summaries returned by [`LiveRefreshRequest::run`].
@@ -87,6 +117,8 @@ pub struct LiveRefreshResult {
     pub has_more: bool,
     /// Refreshed summaries for `refresh_ids`.
     pub updated: Vec<ExchangeSummary>,
+    checked_response: Option<i64>,
+    requery: bool,
 }
 
 /// Summary of changes applied by [`BrowseSession::accept_live_refresh`].
@@ -98,20 +130,39 @@ pub struct LiveRefreshOutcome {
     pub updated_selected: bool,
     /// Whether another refresh batch should be requested immediately.
     pub has_more: bool,
+    /// A response made an exchange behind the live cursor match the query.
+    pub requery: bool,
 }
 
 impl LiveRefreshRequest {
     /// Runs the live refresh. Touches `exchanges` summary rows only, never
     /// headers or body chunks.
     pub fn run(&self, reader: &ProjectReader) -> Result<LiveRefreshResult, ProjectError> {
-        let arrivals =
-            reader.list_exchanges(ListOrder::Ascending, Some(self.limit), self.after_seq)?;
+        let checked_response = self
+            .checked_response
+            .map(|_| reader.response_watermark())
+            .transpose()?;
+        let requery = match (self.checked_response, checked_response, self.after_seq) {
+            (Some(previous), Some(current), Some(seq)) => {
+                reader.has_late_status_match(&self.filter, previous, current, seq)?
+            }
+            _ => false,
+        };
+        let arrivals = reader.list_filtered_history(
+            ListOrder::Ascending,
+            self.limit,
+            self.after_seq,
+            checked_response,
+            &self.filter,
+        )?;
         let has_more = arrivals.len() >= self.limit;
         let updated = reader.read_exchange_summaries(&self.refresh_ids)?;
         Ok(LiveRefreshResult {
             arrivals,
             has_more,
             updated,
+            checked_response,
+            requery,
         })
     }
 }
@@ -308,6 +359,7 @@ pub struct BrowseSession {
     project_id: ProjectId,
     page_size: usize,
     max_resident_pages: usize,
+    filter: HistoryFilter,
     /// Live arrivals above the paged `high_water`, newest first (strictly descending `seq`).
     live: VecDeque<ExchangeSummary>,
     /// Sequence number of each live arrival, for O(log n) lookup in `live`.
@@ -320,6 +372,14 @@ pub struct BrowseSession {
     /// 0-based row index within `pages` of every resident paged exchange.
     paged_index: HashMap<ExchangeId, usize>,
     high_water: Option<i64>,
+    response_watermark: Option<i64>,
+    checked_response: Option<i64>,
+    /// Incremented by [`BrowseSession::requery`] so page and live results
+    /// read before it are discarded while detail reads stay current.
+    page_epoch: u64,
+    /// Exchange to locate after a requery, and the row it was found at.
+    anchor: Option<ExchangeId>,
+    anchor_row: Option<usize>,
     exhausted: bool,
     appending: Option<PageRequest>,
     refilling: Vec<PageRequest>,
@@ -344,6 +404,52 @@ impl BrowseSession {
         Self::with_residency(session, project_id, page_size, DEFAULT_RESIDENT_PAGES)
     }
 
+    pub fn with_filter(
+        session: u64,
+        project_id: ProjectId,
+        page_size: usize,
+        filter: HistoryFilter,
+    ) -> Self {
+        let mut browse = Self::new(session, project_id, page_size);
+        browse.filter = filter;
+        browse
+    }
+
+    /// Reads the same filter's history again from the newest row, keeping
+    /// the selection, its loaded detail and body window, and any detail or
+    /// window read in flight. Used when an older exchange's late response
+    /// changes which rows match. Page and live results read before the
+    /// requery are discarded. Request the first page with
+    /// [`next_page_request`](Self::next_page_request).
+    ///
+    /// `anchor` is the exchange to keep in view. Each appended page is
+    /// checked for it before old pages are evicted; once found, its row is
+    /// reported by [`take_anchor_row`](Self::take_anchor_row) and the pages
+    /// around it stay resident, so it can be restored beyond the resident
+    /// page limit without reading the rest of the history.
+    pub fn requery(&mut self, anchor: Option<ExchangeId>) {
+        self.page_epoch += 1;
+        self.anchor = anchor;
+        self.anchor_row = None;
+        self.live.clear();
+        self.live_seq.clear();
+        self.live_high_water = None;
+        self.live_in_flight = None;
+        self.pages.clear();
+        self.paged_row_count = 0;
+        self.paged_index.clear();
+        self.high_water = None;
+        self.response_watermark = None;
+        self.checked_response = None;
+        self.exhausted = false;
+        self.appending = None;
+        self.refilling.clear();
+        self.append_error = None;
+        self.viewport = 0..0;
+        // Found again when its page is read.
+        self.selected_row = None;
+    }
+
     /// Like [`new`](Self::new) with an explicit bound on resident pages
     /// (at least 2).
     pub fn with_residency(
@@ -357,6 +463,7 @@ impl BrowseSession {
             project_id,
             page_size: page_size.max(1),
             max_resident_pages: max_resident_pages.max(2),
+            filter: HistoryFilter::default(),
             live: VecDeque::new(),
             live_seq: HashMap::new(),
             live_high_water: None,
@@ -365,6 +472,11 @@ impl BrowseSession {
             paged_row_count: 0,
             paged_index: HashMap::new(),
             high_water: None,
+            response_watermark: None,
+            checked_response: None,
+            page_epoch: 0,
+            anchor: None,
+            anchor_row: None,
             exhausted: false,
             appending: None,
             refilling: Vec::new(),
@@ -406,8 +518,11 @@ impl BrowseSession {
             page: self.pages.len(),
             before_seq: self.pages.last().map(|p| p.last_seq),
             limit: self.page_size,
+            filter: self.filter.clone(),
+            response_watermark: self.response_watermark,
+            epoch: self.page_epoch,
         };
-        self.appending = Some(request);
+        self.appending = Some(request.clone());
         Some(request)
     }
 
@@ -437,8 +552,11 @@ impl BrowseSession {
                         page,
                         before_seq: slot.before_seq,
                         limit: self.page_size,
+                        filter: self.filter.clone(),
+                        response_watermark: self.response_watermark,
+                        epoch: self.page_epoch,
                     };
-                    self.refilling.push(request);
+                    self.refilling.push(request.clone());
                     requests.push(request);
                 }
             }
@@ -477,8 +595,11 @@ impl BrowseSession {
                 page,
                 before_seq: slot.before_seq,
                 limit: self.page_size,
+                filter: self.filter.clone(),
+                response_watermark: self.response_watermark,
+                epoch: self.page_epoch,
             };
-            self.refilling.push(request);
+            self.refilling.push(request.clone());
             requests.push(request);
         }
         if self.append_error.take().is_some()
@@ -501,10 +622,10 @@ impl BrowseSession {
     pub fn accept_page(
         &mut self,
         request: PageRequest,
-        result: Result<Vec<ExchangeSummary>, ProjectError>,
+        result: Result<HistoryPage, ProjectError>,
     ) -> Accepted {
-        let appended = self.appending == Some(request);
-        let refill = self.refilling.iter().position(|r| *r == request);
+        let appended = self.appending.as_ref() == Some(&request);
+        let refill = self.refilling.iter().position(|r| r == &request);
         if request.session != self.session || (!appended && refill.is_none()) {
             self.stale_discarded += 1;
             return Accepted::Stale;
@@ -515,7 +636,10 @@ impl BrowseSession {
         if let Some(position) = refill {
             self.refilling.swap_remove(position);
         }
-        let page = match result {
+        let HistoryPage {
+            rows: page,
+            response_watermark,
+        } = match result {
             Ok(page) => page,
             Err(err) => {
                 self.fail_page(request, appended, err.to_string());
@@ -537,6 +661,8 @@ impl BrowseSession {
         }
         if appended {
             if request.page == 0 {
+                self.response_watermark = response_watermark;
+                self.checked_response = response_watermark;
                 self.high_water = page.first().map(|r| r.seq);
                 if let Some(hw) = self.high_water {
                     self.live_high_water = Some(self.live_high_water.map_or(hw, |cur| cur.max(hw)));
@@ -580,8 +706,33 @@ impl BrowseSession {
             }
             self.fill(request.page, request.page * self.page_size, page);
         }
+        if let Some(anchor) = self.anchor
+            && let Some(row) = self.row_of(anchor)
+        {
+            // Keep the anchor's pages while older ones are evicted.
+            self.anchor = None;
+            self.anchor_row = Some(row);
+            self.viewport = row..row + 1;
+        }
         self.evict();
         Accepted::Applied
+    }
+
+    /// Whether a requery is still reading pages to find its anchor.
+    pub const fn anchor_pending(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    /// The row the requery anchor was found at, once.
+    pub fn take_anchor_row(&mut self) -> Option<usize> {
+        self.anchor_row.take()
+    }
+
+    /// Stops looking for the requery anchor (for example when the history
+    /// ended without it).
+    pub fn clear_anchor(&mut self) {
+        self.anchor = None;
+        self.anchor_row = None;
     }
 
     /// Requests newly committed exchanges above the session's current high
@@ -623,7 +774,10 @@ impl BrowseSession {
             session: self.session,
             after_seq: self.live_high_water,
             limit: self.page_size,
+            filter: self.filter.clone(),
             refresh_ids,
+            checked_response: self.checked_response,
+            epoch: self.page_epoch,
         };
         self.live_in_flight = Some(request.clone());
         Some(request)
@@ -645,6 +799,16 @@ impl BrowseSession {
         let Ok(res) = result else {
             return (Accepted::Applied, LiveRefreshOutcome::default());
         };
+        self.checked_response = res.checked_response;
+        if res.requery {
+            return (
+                Accepted::Applied,
+                LiveRefreshOutcome {
+                    requery: true,
+                    ..LiveRefreshOutcome::default()
+                },
+            );
+        }
         let mut prepended = 0usize;
         for row in res.arrivals {
             if self.live_high_water.is_some_and(|hw| row.seq <= hw)
@@ -678,6 +842,7 @@ impl BrowseSession {
                 prepended,
                 updated_selected,
                 has_more: res.has_more,
+                requery: false,
             },
         )
     }
@@ -758,6 +923,11 @@ impl BrowseSession {
     /// this session's pages, including refetches of page 0.
     pub const fn high_water(&self) -> Option<i64> {
         self.high_water
+    }
+
+    /// Number of [`requery`](Self::requery) calls in this session.
+    pub const fn page_epoch(&self) -> u64 {
+        self.page_epoch
     }
 
     /// Highest sequence seen across paged history and live arrivals.
@@ -990,7 +1160,10 @@ impl BrowseSession {
             prev.detail = detail;
             let next_meta = prev.body_meta().cloned();
             let body_changed = prev_meta != next_meta || (!prev_ready && next_meta.is_some());
-            let window = if body_changed {
+            // A message without a body has no range to read, but its absent
+            // pane explains the exchange's state (for example a tunnel's
+            // outcome and byte counts), so recompute it on every refresh.
+            let window = if body_changed || next_meta.is_none() {
                 self.request_window(prev_offset)
             } else {
                 None
@@ -1070,8 +1243,11 @@ impl BrowseSession {
         };
         let revision_id = revision.id;
         let Some(meta) = revision.body.as_ref() else {
-            loaded.body =
-                BodyPane::Absent(format!("The {} has no body.", direction_label(direction)));
+            loaded.body = BodyPane::Absent(if is_opaque_tunnel(&loaded.detail.summary) {
+                opaque_tunnel_note(&loaded.detail.summary)
+            } else {
+                format!("The {} has no body.", direction_label(direction))
+            });
             self.window_in_flight = None;
             return None;
         };
@@ -1318,6 +1494,52 @@ fn push_visible(out: &mut String, s: &str) {
             c => out.push(c),
         }
     }
+}
+
+/// Whether `summary` records an opaque `CONNECT` tunnel (metadata only).
+fn is_opaque_tunnel(summary: &ExchangeSummary) -> bool {
+    summary.method == crate::capture::CONNECT_METHOD
+}
+
+/// Body-pane explanation for a `CONNECT` exchange, built only from its state
+/// and relayed byte counts. The raw terminal reason is never echoed: for a
+/// tunnel that failed to open it can hold the target or an OS error text.
+fn opaque_tunnel_note(summary: &ExchangeSummary) -> String {
+    let state = exchange_state_label(summary.state);
+    // A tunnel's `200` is recorded only once the client connection was
+    // handed to the relay, so a CONNECT without a response never opened.
+    if !summary.has_response {
+        return if summary.state == ExchangeState::Active {
+            "Opaque tunnel not opened yet: no bytes have been relayed.".to_string()
+        } else {
+            format!(
+                "Opaque tunnel not opened: the CONNECT ended as {state}; no bytes were relayed."
+            )
+        };
+    }
+    let base = "Opaque tunnel: tunneled bytes pass through without being captured; only connection metadata is stored.";
+    if summary.state == ExchangeState::Active {
+        return format!("{base} Tunnel open.");
+    }
+    match summary
+        .terminal_reason
+        .as_deref()
+        .and_then(tunnel_byte_counts)
+    {
+        Some((to_origin, to_client)) => format!(
+            "{base} Tunnel {state}: {to_origin} bytes client->origin, {to_client} bytes origin->client."
+        ),
+        None => format!("{base} Tunnel {state}."),
+    }
+}
+
+/// Parses the relayed byte counts the tunnel relay stores at the end of its
+/// terminal reason (`...: N bytes client->origin, M bytes origin->client...`).
+fn tunnel_byte_counts(reason: &str) -> Option<(u64, u64)> {
+    let (_, counts) = reason.rsplit_once(": ")?;
+    let (to_origin, rest) = counts.split_once(" bytes client->origin, ")?;
+    let (to_client, _) = rest.split_once(" bytes origin->client")?;
+    Some((to_origin.parse().ok()?, to_client.parse().ok()?))
 }
 
 pub const fn direction_label(direction: MessageDirection) -> &'static str {
