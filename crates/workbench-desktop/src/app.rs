@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+use workbench_core::browse::HistoryFilter;
 use workbench_core::project::PROJECT_FILE_EXTENSION;
 use workbench_core::{
     CoreNotification, CredentialStore, DEFAULT_LISTEN_ADDR, ExchangeId, ProjectAction,
@@ -37,6 +38,7 @@ actions!(
         CycleFocusBack,
         ClearFilter,
         FilterBackspace,
+        PasteFilter,
         ListenerAddrBackspace,
         InspectBackspace,
         ToggleCapture,
@@ -80,6 +82,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", CycleFocusBack, None),
         KeyBinding::new("escape", ClearFilter, Some("Filter")),
         KeyBinding::new("backspace", FilterBackspace, Some("Filter")),
+        KeyBinding::new("ctrl-v", PasteFilter, Some("Filter")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", PasteFilter, Some("Filter")),
         KeyBinding::new("backspace", ListenerAddrBackspace, Some("ListenerAddr")),
         KeyBinding::new("enter", ToggleCapture, Some("ListenerAddr")),
         KeyBinding::new("backspace", InspectBackspace, Some("InspectInput")),
@@ -129,6 +134,10 @@ pub struct WorkbenchView {
     inspect_upstream_focus: FocusHandle,
     inspect_roots_focus: FocusHandle,
     filter_focus: FocusHandle,
+    filter_query: String,
+    history_filter: HistoryFilter,
+    filter_error: Option<String>,
+    filter_task: Option<Task<()>>,
     /// Retry button of the history failure banner, between the filter and
     /// the history in the Tab order while a page read has failed.
     retry_focus: FocusHandle,
@@ -274,6 +283,10 @@ impl WorkbenchView {
             inspect_upstream_focus,
             inspect_roots_focus,
             filter_focus,
+            filter_query: String::new(),
+            history_filter: HistoryFilter::default(),
+            filter_error: None,
+            filter_task: None,
             retry_focus,
             history_focus,
             detail_focus,
@@ -501,14 +514,32 @@ impl WorkbenchView {
     }
 
     fn update_filter(&mut self, query: String, cx: &mut Context<Self>) {
-        self.snapshot = self.core.set_filter(query);
-        self.consume_notifications();
-        cx.notify();
-    }
-
-    fn clear_filter(&mut self, cx: &mut Context<Self>) {
-        self.snapshot = self.core.clear_filter();
-        self.consume_notifications();
+        self.filter_query = query;
+        self.filter_error = None;
+        let timer = cx.background_executor().timer(Duration::from_millis(150));
+        self.filter_task = Some(cx.spawn(async move |view, cx| {
+            timer.await;
+            view.update(cx, |this, cx| {
+                match HistoryFilter::parse(&this.filter_query) {
+                    Ok(filter) => {
+                        this.filter_error = None;
+                        if filter != this.history_filter {
+                            this.history_filter = filter;
+                            this.reload_filtered_history(true, cx);
+                        }
+                    }
+                    Err(error) => {
+                        let offset = this.filter_query.floor_char_boundary(error.offset);
+                        let column = this.filter_query[..offset].chars().count() + 1;
+                        this.filter_error = Some(format!(
+                            "Filter error at column {column}. {error}. Previous results remain visible."
+                        ));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 
@@ -557,12 +588,12 @@ impl Render for WorkbenchView {
         let history_focused = self.history_focus.is_focused(window);
         let detail_focused = self.detail_focus.is_focused(window);
 
-        let filter_display = if self.snapshot.filter_query.is_empty() && !filter_focused {
-            "Filter history (Ctrl+L)".to_string()
+        let filter_display = if self.filter_query.is_empty() && !filter_focused {
+            "method = GET and host = example.test and status = 200".to_string()
         } else if filter_focused {
-            format!("{}▏", self.snapshot.filter_query)
+            format!("{}▏", self.filter_query)
         } else {
-            self.snapshot.filter_query.clone()
+            self.filter_query.clone()
         };
 
         let retry_hint = if self.history_failure().is_some() {
@@ -587,9 +618,7 @@ impl Render for WorkbenchView {
         let project_label = self.snapshot.project.label();
         let history = self.render_history(cx);
         let detail = self.render_detail(window, cx);
-        // Field filters arrive with M4.1; until then the history is unfiltered.
-        let filter_note = (!self.snapshot.filter_query.trim().is_empty() && self.browse.is_some())
-            .then_some("Field filters are not available yet; the history shows every exchange.");
+        let filter_error = self.filter_error.clone();
 
         let el = div()
             .id("workbench")
@@ -690,9 +719,10 @@ impl Render for WorkbenchView {
                     .child(
                         div()
                             .id("filter")
+                            .test_support()
                             .role(Role::SearchInput)
                             .aria_label("History filter")
-                            .aria_value(self.snapshot.filter_query.clone())
+                            .aria_value(self.filter_query.clone())
                             .aria_placeholder("Filter history")
                             .key_context("Filter")
                             .track_focus(&self.filter_focus)
@@ -704,18 +734,26 @@ impl Render for WorkbenchView {
                                 if let Some(ch) = &e.keystroke.key_char
                                     && !ch.chars().any(char::is_control)
                                 {
-                                    let next = format!("{}{}", this.snapshot.filter_query, ch);
+                                    let next = format!("{}{}", this.filter_query, ch);
                                     this.update_filter(next, cx);
                                     cx.stop_propagation();
                                 }
                             }))
                             .on_action(cx.listener(|this, _: &FilterBackspace, _w, cx| {
-                                let mut next = this.snapshot.filter_query.clone();
+                                let mut next = this.filter_query.clone();
                                 next.pop();
                                 this.update_filter(next, cx);
                             }))
                             .on_action(cx.listener(|this, _: &ClearFilter, _w, cx| {
-                                this.clear_filter(cx);
+                                this.update_filter(String::new(), cx);
+                            }))
+                            .on_action(cx.listener(|this, _: &PasteFilter, _w, cx| {
+                                if let Some(text) =
+                                    cx.read_from_clipboard().and_then(|item| item.text())
+                                {
+                                    let text = text.replace(['\r', '\n', '\t'], " ");
+                                    this.update_filter(format!("{}{text}", this.filter_query), cx);
+                                }
                             }))
                             .on_click(cx.listener(|this, _, w, cx| w.focus(&this.filter_focus, cx)))
                             .flex_1()
@@ -730,23 +768,23 @@ impl Render for WorkbenchView {
                             } else {
                                 rgb(0x45475a)
                             })
-                            .when(
-                                self.snapshot.filter_query.is_empty() && !filter_focused,
-                                |d| d.text_color(rgb(0x6c7086)),
-                            )
+                            .when(self.filter_query.is_empty() && !filter_focused, |d| {
+                                d.text_color(rgb(0x6c7086))
+                            })
                             .child(filter_display),
                     ),
             )
-            .when_some(filter_note, |d, note| {
+            .when_some(filter_error, |d, error| {
                 d.child(
                     div()
-                        .id("filter-note")
-                        .role(Role::Status)
-                        .aria_label(note)
+                        .id("filter-error")
+                        .test_support()
+                        .role(Role::Alert)
+                        .aria_label(error.clone())
                         .px_3()
                         .text_xs()
                         .text_color(rgb(0xf9e2af))
-                        .child(note),
+                        .child(error),
                 )
             })
             // Outside the history listbox, so its Retry button is not read

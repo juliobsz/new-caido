@@ -13,7 +13,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::{CaptureConfig, StopCause, StorageFaults};
+use super::{CaptureConfig, DEFAULT_STORAGE_STALL_TIMEOUT, StopCause, StorageFaults};
 use crate::project::{
     BodyCompleteness, ConnectionState, DEFAULT_BODY_CHUNK_SIZE, ErrorCategory, ExchangeDetail,
     ExchangeId, ExchangeState, ListOrder, MessageState, RECOVERY_INTERRUPTED_REASON,
@@ -209,6 +209,136 @@ fn wait_for_terminal(core: &WorkbenchCore, path: &str) -> ExchangeDetail {
     });
     assert!(done, "exchange {path} never reached a terminal state");
     last.unwrap()
+}
+
+/// Margin for scheduling and socket delays on top of the watchdog's bound.
+const WATCHDOG_MARGIN: Duration = Duration::from_secs(5);
+
+/// How long a test fixture waits for an exchange's storage, and so its
+/// delivery, to make progress before it reports a stall. The capture
+/// session's watchdog (`CaptureWriter::await_progress`) checks successive
+/// [`DEFAULT_STORAGE_STALL_TIMEOUT`] windows and fails only after a whole
+/// window without progress. One commit early in a window therefore buys
+/// nearly another full window, so a healthy session can pause delivery for
+/// just under two windows. Waiting two windows plus a margin lets the
+/// product declare a genuine stall first; the test then fails on the
+/// truncated delivery or terminal state, not on its own clock.
+const STORAGE_PROGRESS_WAIT: Duration =
+    Duration::from_secs(2 * DEFAULT_STORAGE_STALL_TIMEOUT.as_secs() + WATCHDOG_MARGIN.as_secs());
+const _: () = assert!(
+    STORAGE_PROGRESS_WAIT.as_millis()
+        >= 2 * DEFAULT_STORAGE_STALL_TIMEOUT.as_millis() + WATCHDOG_MARGIN.as_millis()
+);
+
+/// Upper bound on a whole progress wait, so storage that keeps creeping
+/// forward cannot hold a test indefinitely.
+const STORAGE_PROGRESS_CAP: Duration = Duration::from_secs(180);
+
+/// Durable progress of one exchange: committed response body bytes, then
+/// whether its terminal state is recorded. Both only ever move forward.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct StorageProgress {
+    committed: u64,
+    terminal: bool,
+}
+
+/// Polls `poll` until it yields a value. Fails if the reported progress ever
+/// goes backwards, stops advancing for `stall`, or the whole wait exceeds
+/// `cap`. Slow storage that keeps committing never trips the stall bound.
+fn wait_while_progressing<T>(
+    stall: Duration,
+    cap: Duration,
+    mut poll: impl FnMut() -> (StorageProgress, Option<T>),
+) -> Result<T, String> {
+    let start = Instant::now();
+    let mut best = StorageProgress::default();
+    let mut since = Instant::now();
+    loop {
+        let (now, done) = poll();
+        if now < best {
+            return Err(format!(
+                "storage progress went backwards: {best:?} -> {now:?}"
+            ));
+        }
+        if let Some(value) = done {
+            return Ok(value);
+        }
+        if now > best {
+            best = now;
+            since = Instant::now();
+        }
+        if since.elapsed() >= stall {
+            return Err(format!(
+                "storage made no progress for {stall:?} (last {best:?}, waited {:?})",
+                start.elapsed()
+            ));
+        }
+        if start.elapsed() >= cap {
+            return Err(format!(
+                "storage still progressing after the {cap:?} cap (last {best:?})"
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits for the exchange at `path` to reach a terminal state for as long as
+/// its committed response bytes or state keep advancing (see
+/// [`wait_while_progressing`]).
+fn wait_for_terminal_while_progressing(
+    core: &WorkbenchCore,
+    path: &str,
+    stall: Duration,
+) -> Result<ExchangeDetail, String> {
+    wait_while_progressing(stall, STORAGE_PROGRESS_CAP, || {
+        let reader = core.open_reader().unwrap();
+        let page = reader
+            .list_exchanges(ListOrder::Ascending, Some(100), None)
+            .unwrap();
+        let Some(row) = page.iter().find(|r| r.path == path) else {
+            return (StorageProgress::default(), None);
+        };
+        let detail = reader.read_exchange(row.id).unwrap();
+        let progress = StorageProgress {
+            committed: detail
+                .response
+                .as_ref()
+                .and_then(|r| r.body.as_ref())
+                .map_or(0, |b| b.committed_len),
+            terminal: row.state.is_terminal(),
+        };
+        let done = progress.terminal.then_some(detail);
+        (progress, done)
+    })
+}
+
+/// How a client's read loop ended.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadEnd {
+    /// The peer closed the stream.
+    Eof,
+    /// No byte arrived within the socket read timeout.
+    TimedOut,
+    /// Any other I/O error, such as a reset.
+    Failed(ErrorKind),
+}
+
+/// Reads until the stream ends and reports how it ended, so a client read
+/// timeout is never mistaken for the end of the body.
+fn read_to_end_checked(stream: &mut TcpStream) -> (Vec<u8>, ReadEnd) {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return (out, ReadEnd::Eof),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return (out, ReadEnd::TimedOut);
+            }
+            Err(err) => return (out, ReadEnd::Failed(err.kind())),
+        }
+    }
 }
 
 fn committed_bytes(core: &WorkbenchCore, detail: &ExchangeDetail) -> Vec<u8> {
@@ -658,6 +788,10 @@ fn slow_client_backpressures_origin() {
     let written = Arc::new(AtomicUsize::new(0));
     let origin_written = Arc::clone(&written);
     let (origin, o) = spawn_origin(move |mut s| {
+        // Backpressure from slow storage blocks the origin's writes as long
+        // as it delays the client, so the origin, like the client, waits
+        // longer than the session's stall watchdog before giving up.
+        s.set_write_timeout(Some(STORAGE_PROGRESS_WAIT)).unwrap();
         s.write_all(response_head(LEN).as_bytes()).unwrap();
         for start in (0..LEN).step_by(16 * 1024) {
             let n = (LEN - start).min(16 * 1024);
@@ -666,6 +800,10 @@ fn slow_client_backpressures_origin() {
         }
     });
     let (mut c, _) = client_get(listener, origin, "/slow-client");
+    // Storage may be slow (one durable commit per body chunk). A gap in
+    // delivery only means failure once the session's own stall watchdog
+    // would have fired, so the client waits longer than that.
+    c.set_read_timeout(Some(STORAGE_PROGRESS_WAIT)).unwrap();
 
     // Let the origin write until backpressure stops it.
     let mut last = 0;
@@ -683,17 +821,211 @@ fn slow_client_backpressures_origin() {
         "origin wrote the whole {LEN}-byte body to a client that read nothing"
     );
 
-    let received = read_to_end_lossy(&mut c);
+    let (received, end) = read_to_end_checked(&mut c);
+    assert_eq!(
+        end,
+        ReadEnd::Eof,
+        "client read ended after {} of {LEN} bytes",
+        received.len()
+    );
     o.join().unwrap();
     assert_eq!(received.len(), LEN);
     assert!(received == pattern_bytes(0, LEN));
-    let done = wait_for_terminal(&core, "/slow-client");
+    // Up to the queued-bytes budget may still be committing after delivery.
+    let done = wait_for_terminal_while_progressing(&core, "/slow-client", STORAGE_PROGRESS_WAIT)
+        .unwrap_or_else(|err| panic!("/slow-client: {err}"));
     assert_eq!(done.summary.state, ExchangeState::Complete);
     assert_eq!(
         done.response.unwrap().body.unwrap().committed_len,
         LEN as u64
     );
     eprintln!("slow client: origin blocked after {last} of {LEN} bytes");
+    core.stop_capture().unwrap();
+}
+
+/// The progress wait succeeds for storage that is slow overall but keeps
+/// advancing, and fails promptly once it stops or regresses. Synthetic
+/// progress makes the timing deterministic.
+#[test]
+fn progress_wait_tolerates_slow_progress_and_reports_stalls() {
+    let stall = Duration::from_millis(300);
+    let step = Duration::from_millis(100);
+
+    // Advances every 100 ms for 1.2 s, four times the stall bound.
+    let start = Instant::now();
+    let slow = wait_while_progressing(stall, Duration::from_secs(10), || {
+        let steps = (start.elapsed().as_millis() / step.as_millis()) as u64;
+        let progress = StorageProgress {
+            committed: steps.min(12),
+            terminal: steps >= 12,
+        };
+        (progress, progress.terminal.then_some(progress.committed))
+    });
+    assert_eq!(slow, Ok(12));
+    assert!(start.elapsed() > 3 * stall, "{:?}", start.elapsed());
+
+    // Advances to 5, then never again: reported once the stall bound passes.
+    let start = Instant::now();
+    let stalled = wait_while_progressing::<()>(stall, Duration::from_secs(10), || {
+        let steps = (start.elapsed().as_millis() / step.as_millis()) as u64;
+        let progress = StorageProgress {
+            committed: steps.min(5),
+            terminal: false,
+        };
+        (progress, None)
+    });
+    let err = stalled.unwrap_err();
+    assert!(err.contains("no progress"), "{err}");
+    let waited = start.elapsed();
+    assert!(
+        waited >= 5 * step + stall && waited < 5 * step + 4 * stall,
+        "{waited:?}"
+    );
+
+    // Progress that goes backwards is an error, not a stall.
+    let mut calls = 0u64;
+    let regressed = wait_while_progressing::<()>(stall, Duration::from_secs(10), || {
+        calls += 1;
+        let committed = if calls < 3 { 10 } else { 4 };
+        let progress = StorageProgress {
+            committed,
+            terminal: false,
+        };
+        (progress, None)
+    });
+    assert!(regressed.unwrap_err().contains("backwards"));
+
+    // The cap bounds storage that creeps forward forever.
+    let mut n = 0u64;
+    let capped = wait_while_progressing::<()>(stall, Duration::from_millis(200), || {
+        n += 1;
+        let progress = StorageProgress {
+            committed: n,
+            terminal: false,
+        };
+        (progress, None)
+    });
+    assert!(capped.unwrap_err().contains("cap"));
+}
+
+/// Real capture whose writer stops mid-body: the terminal wait reports the
+/// stall instead of hanging, and the client read times out rather than
+/// treating the half-delivered body as complete.
+#[test]
+fn stalled_storage_fails_the_progress_wait_and_times_out_the_client() {
+    let dir = TempDir::new("stalled-progress");
+    let mut core = WorkbenchCore::new();
+    core.create_project(dir.project()).unwrap();
+    const LEN: usize = 1024 * 1024;
+    const QUEUE: usize = 64 * 1024;
+    let faults = StorageFaults::new();
+    let _resume = ResumeOnDrop(faults.clone());
+    let mut config = CaptureConfig::loopback(0);
+    config.max_queued_bytes = QUEUE;
+    // The test's stall bound must fire before the product's watchdog here.
+    config.storage_stall_timeout = Duration::from_secs(60);
+    config.faults = Some(faults.clone());
+    let listener = start(&mut core, config);
+
+    // The origin sends the first half, then waits for the gate before the
+    // second. The writer is let drain the whole first half and go idle (the
+    // fast-storage ordering), then paused, and only then is the second half
+    // released. A pause applies to the writer's next command, so the second
+    // half's first append is what it holds on; an idle writer reports held
+    // only once such a command arrives.
+    let (gate, gated) = mpsc::channel();
+    let (origin, o) = gated_origin(LEN, 2, gated);
+    let (mut c, head) = client_get(listener, origin, "/stalled-progress");
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    gate.send(()).unwrap();
+    assert!(
+        wait_until(|| faults.bytes_passed() >= LEN / 2),
+        "storage passed only {} bytes of the first half",
+        faults.bytes_passed()
+    );
+    faults.pause_writer();
+    gate.send(())
+        .expect("origin still waiting for the second half");
+    assert!(
+        wait_until(|| faults.writer_held()),
+        "storage never held the second half"
+    );
+
+    // The relay forwards a frame only after every piece of it is queued for
+    // storage, and the held command keeps its queue permits. So the client
+    // gets at most one queue budget (`max(max_queued_bytes,
+    // DEFAULT_BODY_CHUNK_SIZE)`, as the writer sizes it) beyond the bytes
+    // storage has let through, which stay at exactly the first half.
+    let budget = QUEUE.max(DEFAULT_BODY_CHUNK_SIZE);
+    c.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let (partial, end) = read_to_end_checked(&mut c);
+    assert_eq!(end, ReadEnd::TimedOut, "after {} bytes", partial.len());
+    let passed = faults.bytes_passed();
+    assert_eq!(
+        passed,
+        LEN / 2,
+        "a held writer let second-half bytes through"
+    );
+    assert!(
+        partial.len() >= passed && partial.len() <= passed + budget,
+        "{} bytes reached the client with {passed} passed to storage",
+        partial.len()
+    );
+    assert!(partial == pattern_bytes(0, partial.len()));
+
+    let stall = Duration::from_millis(700);
+    let start = Instant::now();
+    let err = wait_for_terminal_while_progressing(&core, "/stalled-progress", stall).unwrap_err();
+    assert!(err.contains("no progress"), "{err}");
+    assert!(
+        start.elapsed() < stall + Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+
+    faults.resume_writer();
+    drop(c);
+    core.stop_capture().unwrap();
+    let _ = o.join();
+}
+
+/// An origin that closes before its announced length truncates the body:
+/// the client sees the stream end short of that length, and the exchange
+/// reaches a terminal state that is not `Complete`.
+#[test]
+fn truncated_body_is_reported_as_short_end_and_not_complete() {
+    let dir = TempDir::new("truncated-progress");
+    let mut core = WorkbenchCore::new();
+    core.create_project(dir.project()).unwrap();
+    let listener = start(&mut core, CaptureConfig::loopback(0));
+
+    const LEN: usize = 256 * 1024;
+    const SENT: usize = 100 * 1024;
+    let (origin, o) = spawn_origin(move |mut s| {
+        s.write_all(response_head(LEN).as_bytes()).unwrap();
+        s.write_all(&pattern_bytes(0, SENT)).unwrap();
+        s.flush().unwrap();
+        let _ = s.shutdown(Shutdown::Both);
+    });
+    let (mut c, _) = client_get(listener, origin, "/truncated-progress");
+    c.set_read_timeout(Some(STORAGE_PROGRESS_WAIT)).unwrap();
+    let (received, end) = read_to_end_checked(&mut c);
+    o.join().unwrap();
+    assert!(
+        matches!(end, ReadEnd::Eof | ReadEnd::Failed(_)),
+        "a closed origin ends the client stream, not a timeout: {end:?}"
+    );
+    assert!(received.len() < LEN, "{} of {LEN}", received.len());
+    assert!(received == pattern_bytes(0, received.len()));
+
+    let done =
+        wait_for_terminal_while_progressing(&core, "/truncated-progress", STORAGE_PROGRESS_WAIT)
+            .unwrap();
+    assert_ne!(done.summary.state, ExchangeState::Complete);
+    let body = done.response.unwrap().body.unwrap();
+    assert!(body.committed_len <= SENT as u64);
+    assert!(!body.completeness.is_complete());
     core.stop_capture().unwrap();
 }
 
