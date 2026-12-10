@@ -2848,11 +2848,31 @@ async fn message_search_follows_saved_filters_in_tab_order(cx: &mut TestAppConte
         .unwrap()
     };
 
-    // Panel closed: the search button directly follows the detail pane.
+    // With annotations (#17) present, the annotation controls above the
+    // body come between the detail pane and the search button below it.
+    const ANNOTATION: [&str; 5] = [
+        "annotation-colors",
+        "annotation-note",
+        "annotation-save",
+        "annotation-revert",
+        "annotation-remove",
+    ];
+    let through_annotation = |cx: &mut TestAppContext, key: &str, order: &[&'static str]| {
+        for id in order {
+            press(handle, cx, key);
+            assert!(focused(cx, id), "{key} should reach {id}");
+        }
+    };
+    let mut reversed = ANNOTATION;
+    reversed.reverse();
+
+    // Panel closed: detail, the annotation controls, then the search button.
     press(handle, cx, "ctrl-2");
     assert!(detail_focused(cx));
+    through_annotation(cx, "tab", &ANNOTATION);
     press(handle, cx, "tab");
     assert!(focused(cx, "message-search-open"));
+    through_annotation(cx, "shift-tab", &reversed);
     press(handle, cx, "shift-tab");
     assert!(detail_focused(cx));
 
@@ -2865,8 +2885,10 @@ async fn message_search_follows_saved_filters_in_tab_order(cx: &mut TestAppConte
     assert!(focused(cx, "saved-filter-name"));
     press(handle, cx, "tab");
     assert!(focused(cx, "saved-filter-save"));
+    through_annotation(cx, "tab", &ANNOTATION);
     press(handle, cx, "tab");
     assert!(focused(cx, "message-search-open"));
+    through_annotation(cx, "shift-tab", &reversed);
     press(handle, cx, "shift-tab");
     assert!(focused(cx, "saved-filter-save"));
     press(handle, cx, "shift-tab");
