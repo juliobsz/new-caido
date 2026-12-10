@@ -18,7 +18,7 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use super::*;
 use crate::fixture::{self, DEFAULT_SEED, StoreOptions, StoredShape};
-use crate::project::list_exchanges_query;
+use crate::project::{history_query, list_exchanges_query};
 use crate::{
     BodyCaptureLayer, FinishExchange, FinishMessage, HeaderFidelity, HeaderField, NewBody,
     NewRequest, NewResponse, Project, ProjectReader, StartedExchange,
@@ -376,6 +376,9 @@ fn stale_results_are_discarded_and_empty_bodies_stay_distinct() {
         page: 0,
         before_seq: None,
         limit: 10,
+        filter: HistoryFilter::default(),
+        response_watermark: None,
+        epoch: 0,
     };
     let result = foreign.run(&reader);
     assert_eq!(session.accept_page(foreign, result), Accepted::Stale);
@@ -666,7 +669,7 @@ fn failed_append_stays_visible_and_is_not_reissued_on_repaint() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].page, 1);
     assert_eq!(
-        session.accept_page(requests[0], Err(read_failure("page 1 is corrupt"))),
+        session.accept_page(requests[0].clone(), Err(read_failure("page 1 is corrupt"))),
         Accepted::Applied
     );
     let shown = session.append_error().map(str::to_string);
@@ -781,8 +784,8 @@ fn failed_refill_stays_visible_at_its_rows_and_is_not_reissued_on_repaint() {
         "retry already in flight"
     );
     let mut changed = requests[0].run(&reader).unwrap();
-    changed.pop();
-    session.accept_page(requests[0], Ok(changed));
+    changed.rows.pop();
+    session.accept_page(requests[0].clone(), Ok(changed));
     assert!(
         session
             .row_error(0)
@@ -802,7 +805,7 @@ fn failed_refill_stays_visible_at_its_rows_and_is_not_reissued_on_repaint() {
     assert_eq!(requests.iter().map(|r| r.page).collect::<Vec<_>>(), [0]);
     assert!(session.page_loading());
     let result = requests[0].run(&reader);
-    session.accept_page(requests[0], result);
+    session.accept_page(requests[0].clone(), result);
     assert_eq!(session.row_error(0), None);
     assert_eq!(session.page_error(), None);
     assert!(session.complete());
@@ -932,6 +935,362 @@ fn live_refresh_prepends_arrivals_preserves_selection_and_reads_no_body_chunks()
     assert_eq!(reader.read_stats().body_range_reads, 0);
 }
 
+#[test]
+fn filtered_history_pages_and_live_arrivals_do_not_read_bodies() {
+    let dir = TempDir::new("filtered-history");
+    let path = dir.0.join("history.wbproj");
+    let mut project = Project::create(&path).unwrap();
+    let first = store_exchange(&mut project, "/first", Some(b"first"), None);
+    store_exchange(&mut project, "/no-status", None, None);
+    let second = store_exchange(&mut project, "/second", Some(b"second"), None);
+    let mut reader = project.open_reader().unwrap();
+    let probe = ReadProbe::attach(&mut reader);
+    probe.deny_body_chunks(true);
+    let filter =
+        HistoryFilter::parse("method = POST AND host = PROBE.test and status=200").unwrap();
+    let mut browse = BrowseSession::with_filter(1, project.info().id.clone(), 1, filter);
+    let page = browse.next_page_request().unwrap();
+    let rows = page.run(&reader);
+    assert_eq!(browse.accept_page(page, rows), Accepted::Applied);
+    assert_eq!(browse.row(0).unwrap().id, second.exchange_id);
+    let _ = browse.select(Some(second.exchange_id));
+    let third = store_exchange(&mut project, "/third", Some(b"third"), None);
+    store_exchange(&mut project, "/still-no-status", None, None);
+    page_all(&mut browse, &reader, |_| {});
+    assert_eq!(browse.row_count(), 2);
+    assert_eq!(browse.row(1).unwrap().id, first.exchange_id);
+
+    let refresh = browse.live_refresh_request(&[]).unwrap();
+    let rows = refresh.run(&reader);
+    assert_eq!(browse.accept_live_refresh(refresh, rows).1.prepended, 1);
+    assert_eq!(browse.row(0).unwrap().id, third.exchange_id);
+    assert_eq!(browse.selected(), Some(second.exchange_id));
+    assert_eq!(browse.selected_row(), Some(1));
+    assert_eq!(probe.counts().1, 0);
+    assert_eq!(probe.counts().2, 0);
+    assert_eq!(reader.read_stats().body_range_reads, 0);
+}
+
+#[test]
+fn filtered_history_queries_seek_field_indexes() {
+    use rusqlite::types::Value;
+    let dir = TempDir::new("filter-plans");
+    let project = Project::create(dir.0.join("history.wbproj")).unwrap();
+    let mut reader = project.open_reader().unwrap();
+    for (text, expected, terms) in [
+        (
+            "method=POST",
+            Some("idx_exchanges_method_seq"),
+            vec![Value::Text("POST".into())],
+        ),
+        (
+            "host=probe.test",
+            Some("idx_exchanges_host_seq"),
+            vec![Value::Text("probe.test".into())],
+        ),
+        (
+            "status=200",
+            Some("idx_exchanges_status_seq"),
+            vec![Value::Integer(200), Value::Integer(80)],
+        ),
+        (
+            "method=POST and host=probe.test and status=200",
+            None,
+            vec![
+                Value::Text("POST".into()),
+                Value::Text("probe.test".into()),
+                Value::Integer(200),
+                Value::Integer(80),
+            ],
+        ),
+    ] {
+        let filter = HistoryFilter::parse(text).unwrap();
+        for cursor in [false, true] {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                history_query(
+                    ListOrder::Descending,
+                    cursor,
+                    &filter,
+                    filter.status.is_some()
+                )
+            );
+            let mut stmt = reader.connection_mut().prepare(&sql).unwrap();
+            let mut values = vec![Value::Integer(25)];
+            if cursor {
+                values.push(Value::Integer(1000));
+            }
+            values.extend(terms.iter().cloned());
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(values), |row| row.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                plan.iter().any(
+                    |step| step.starts_with("SEARCH e USING INDEX idx_exchanges_")
+                        && expected.is_none_or(|index| step.contains(index))
+                        && (!cursor || step.contains("seq<?"))
+                ),
+                "{plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn status_membership_stays_pinned_until_live_requery() {
+    let dir = TempDir::new("late-status");
+    let mut project = Project::create(dir.0.join("history.wbproj")).unwrap();
+    let oldest = store_exchange(&mut project, "/oldest", Some(b"old"), None);
+    let pending = project
+        .begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "POST".into(),
+            authority: "Probe.TEST:8443".into(),
+            path: "/pending".into(),
+            protocol_version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            fidelity: HeaderFidelity::ParsedFields,
+            started_at_ms: 1,
+            body: None,
+        })
+        .unwrap();
+    let newest = store_exchange(&mut project, "/newest", Some(b"new"), None);
+    let mut reader = project.open_reader().unwrap();
+    let probe = ReadProbe::attach(&mut reader);
+    probe.deny_body_chunks(true);
+    let filter = HistoryFilter::parse("host=probe.test and status=200").unwrap();
+    let mut browse = BrowseSession::with_filter(1, project.info().id.clone(), 1, filter.clone());
+    let first_page = browse.next_page_request().unwrap();
+    let rows = first_page.run(&reader);
+    browse.accept_page(first_page, rows);
+    assert_eq!(browse.row(0).unwrap().id, newest.exchange_id);
+
+    project
+        .begin_response(
+            pending.exchange_id,
+            &NewResponse {
+                status_code: 200,
+                reason_phrase: None,
+                protocol_version: "HTTP/1.1".into(),
+                headers: Vec::new(),
+                fidelity: HeaderFidelity::ParsedFields,
+                recorded_at_ms: 2,
+                body: None,
+            },
+        )
+        .unwrap();
+
+    page_all(&mut browse, &reader, |_| {});
+    assert_eq!(browse.row_count(), 2);
+    assert_eq!(browse.row(1).unwrap().id, oldest.exchange_id);
+    let refresh = browse.live_refresh_request(&[]).unwrap();
+    let changes = refresh.run(&reader);
+    assert!(browse.accept_live_refresh(refresh, changes).1.requery);
+
+    let mut fresh = BrowseSession::with_filter(2, project.info().id.clone(), 1, filter);
+    page_all(&mut fresh, &reader, |_| {});
+    assert_eq!(fresh.row_count(), 3);
+    assert_eq!(fresh.row(1).unwrap().id, pending.exchange_id);
+    assert_eq!(probe.counts().2, 0);
+}
+
+/// A membership requery rereads pages but keeps the selection, its loaded
+/// detail and body window, and detail reads already in flight. Pages and
+/// live refreshes requested before the requery are discarded.
+#[test]
+fn requery_keeps_selection_detail_and_body_window() {
+    let dir = TempDir::new("requery-keeps-selection");
+    let mut project = Project::create(dir.0.join("history.wbproj")).unwrap();
+    let oldest = store_exchange(&mut project, "/oldest", Some(b"old"), None);
+    let pending = project
+        .begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "POST".into(),
+            authority: "probe.test".into(),
+            path: "/pending".into(),
+            protocol_version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            fidelity: HeaderFidelity::ParsedFields,
+            started_at_ms: 1,
+            body: None,
+        })
+        .unwrap();
+    let newest = store_exchange(&mut project, "/newest", Some(b"new"), None);
+    let reader = project.open_reader().unwrap();
+    let filter = HistoryFilter::parse("host=probe.test and status=200").unwrap();
+    let mut browse = BrowseSession::with_filter(1, project.info().id.clone(), 1, filter);
+    page_all(&mut browse, &reader, |_| {});
+    assert_eq!(browse.row_count(), 2);
+
+    // Select the older match and load its detail and body window.
+    let detail = browse.select(Some(oldest.exchange_id)).unwrap();
+    let result = detail.run(&reader);
+    let (_, window) = browse.accept_detail(detail, result);
+    let window = window.unwrap();
+    let result = window.run(&reader);
+    assert_eq!(browse.accept_window(window, result), Accepted::Applied);
+    let shown = |browse: &BrowseSession| match browse.detail() {
+        DetailPane::Loaded(loaded) => match &loaded.body {
+            BodyPane::Ready(window) => Some((loaded.detail.summary.id, window.offset)),
+            _ => None,
+        },
+        _ => None,
+    };
+    assert_eq!(shown(&browse), Some((oldest.exchange_id, 0)));
+
+    // A late response makes the pending exchange match.
+    project
+        .begin_response(
+            pending.exchange_id,
+            &NewResponse {
+                status_code: 200,
+                reason_phrase: None,
+                protocol_version: "HTTP/1.1".into(),
+                headers: Vec::new(),
+                fidelity: HeaderFidelity::ParsedFields,
+                recorded_at_ms: 2,
+                body: None,
+            },
+        )
+        .unwrap();
+    let stale_live = browse.live_refresh_request(&[]).unwrap();
+    let refresh_detail = browse.refresh_selected_detail().unwrap();
+    let session = browse.session();
+
+    browse.requery(None);
+    assert_eq!(browse.page_epoch(), 1);
+    assert_eq!(browse.session(), session);
+    assert_eq!(browse.selected(), Some(oldest.exchange_id));
+    assert_eq!(
+        browse.selected_row(),
+        None,
+        "its row is found again by paging"
+    );
+    assert_eq!(shown(&browse), Some((oldest.exchange_id, 0)));
+    let changes = stale_live.run(&reader);
+    assert_eq!(
+        browse.accept_live_refresh(stale_live, changes).0,
+        Accepted::Stale
+    );
+    // The detail read issued before the requery is still current.
+    let result = refresh_detail.run(&reader);
+    assert_eq!(
+        browse.accept_detail(refresh_detail, result).0,
+        Accepted::Applied
+    );
+    assert_eq!(shown(&browse), Some((oldest.exchange_id, 0)));
+
+    // A page requested before the requery is discarded; new pages include the
+    // late match and locate the selection.
+    let mut before = BrowseSession::with_filter(
+        session,
+        project.info().id.clone(),
+        1,
+        HistoryFilter::parse("host=probe.test and status=200").unwrap(),
+    );
+    let old_page = before.next_page_request().unwrap();
+    let result = old_page.run(&reader);
+    assert_eq!(browse.accept_page(old_page, result), Accepted::Stale);
+    page_all(&mut browse, &reader, |_| {});
+    let ids: Vec<_> = (0..browse.row_count())
+        .map(|row| browse.row(row).unwrap().id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec![newest.exchange_id, pending.exchange_id, oldest.exchange_id]
+    );
+    assert_eq!(browse.selected_row(), Some(2));
+    assert_eq!(shown(&browse), Some((oldest.exchange_id, 0)));
+}
+
+/// A requery anchor deeper than the resident page limit is found before the
+/// page holding it is evicted, keeps its pages resident, and stops paging
+/// there instead of reading to the end of the history.
+#[test]
+fn requery_finds_an_anchor_beyond_the_resident_page_limit() {
+    let dir = TempDir::new("requery-deep-anchor");
+    let mut project = Project::create(dir.0.join("history.wbproj")).unwrap();
+    let ids: Vec<_> = (0..24)
+        .map(|n| {
+            store_exchange(&mut project, &format!("/row/{n}"), Some(b"body"), None).exchange_id
+        })
+        .collect();
+    let reader = project.open_reader().unwrap();
+    let filter = HistoryFilter::parse("status=200").unwrap();
+    // Two rows per page and at most two resident pages.
+    let mut browse = BrowseSession::with_residency(1, project.info().id.clone(), 2, 2);
+    browse.filter = filter;
+    page_all(&mut browse, &reader, |_| {});
+    assert_eq!(browse.row_count(), 24);
+    // Newest first: row 17 is page 8, far beyond the two resident pages.
+    let anchor = ids[24 - 1 - 17];
+    assert_eq!(browse.row_of(anchor), None, "the anchor's page was evicted");
+
+    browse.requery(Some(anchor));
+    assert!(browse.anchor_pending());
+    let mut pages = 0;
+    let row = loop {
+        let request = browse
+            .next_page_request()
+            .expect("the anchor is found first");
+        let result = request.run(&reader);
+        assert_eq!(browse.accept_page(request, result), Accepted::Applied);
+        pages += 1;
+        if let Some(row) = browse.take_anchor_row() {
+            break row;
+        }
+    };
+    assert_eq!(row, 17);
+    assert_eq!(pages, 9, "paging stops at the anchor's page");
+    assert!(!browse.anchor_pending());
+    assert!(!browse.exhausted());
+    assert_eq!(
+        browse.row_of(anchor),
+        Some(17),
+        "the anchor's page stays resident"
+    );
+    assert_eq!(browse.take_anchor_row(), None, "reported once");
+}
+
+#[test]
+fn opening_existing_project_installs_host_index_without_format_change() {
+    let dir = TempDir::new("existing-host-index");
+    let path = dir.0.join("history.wbproj");
+    let mut project = Project::create(&path).unwrap();
+    let existing = store_exchange(&mut project, "/stored", None, None);
+    let format = project.info().format_version;
+    project.close().unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("DROP INDEX idx_exchanges_host_seq")
+        .unwrap();
+    drop(raw);
+
+    let project = Project::open(&path).unwrap();
+    assert_eq!(project.info().format_version, format);
+    let mut reader = project.open_reader().unwrap();
+    let index_exists: bool = reader
+        .connection_mut()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'idx_exchanges_host_seq')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(index_exists);
+    let filter = HistoryFilter::parse("host=PROBE.TEST").unwrap();
+    let mut browse = BrowseSession::with_filter(1, project.info().id.clone(), 25, filter);
+    page_all(&mut browse, &reader, |_| {});
+    assert_eq!(browse.row(0).unwrap().id, existing.exchange_id);
+}
+
 fn begin_connect(project: &mut Project, authority: &str) -> StartedExchange {
     let started = project
         .begin_exchange(&NewRequest {
@@ -1015,6 +1374,12 @@ fn tunnel_notes_distinguish_unopened_and_refresh_when_a_selected_tunnel_settles(
         .unwrap();
 
     let reader = project.open_reader().unwrap();
+    let filter = HistoryFilter::parse("method=CONNECT and host=127.0.0.1 and status=200").unwrap();
+    let mut filtered = BrowseSession::with_filter(4, project.info().id.clone(), 20, filter);
+    page_all(&mut filtered, &reader, |_| {});
+    assert_eq!(filtered.row_count(), 1);
+    assert_eq!(filtered.row(0).unwrap().id, open.exchange_id);
+
     let mut session = BrowseSession::new(3, project.info().id.clone(), 20);
     let page = session.next_page_request().unwrap();
     let page_res = page.run(&reader);

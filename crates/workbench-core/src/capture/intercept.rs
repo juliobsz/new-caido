@@ -37,9 +37,10 @@ use crate::project::{
 use crate::trust::CaIdentity;
 use crate::trust::leaf::{LeafIssuer, ring_provider};
 
+use super::client::{ClientConn, HalfCloseIo, PendingExchange};
 use super::http1::{
     CaptureBody, Route, ServerContext, Target, elapsed_ms, format_http_version, forward_exchange,
-    now_ms, plain_response, text_response,
+    now_ms, plain_response, serve_request, text_response,
 };
 use super::inspect::InspectionTarget;
 use super::tunnel::{CONNECT_METHOD, record_established, wait_for_shutdown};
@@ -156,6 +157,7 @@ impl InspectedRoute {
 /// Answers a `CONNECT` to selected host `index`: records the inspected
 /// session's metadata row, returns `200`, and serves the session in a task
 /// holding the drain guard.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_inspected_connect(
     mut req: Request<Incoming>,
     conn_id: ConnectionId,
@@ -164,12 +166,13 @@ pub(super) async fn handle_inspected_connect(
     ctx: Arc<ServerContext>,
     inspection: Arc<Inspection>,
     index: usize,
+    client: &Arc<ClientConn>,
 ) -> Response<CaptureBody> {
     let authority = inspection.hosts[index].target.authority();
     let started_instant = Instant::now();
-    let started = match ctx
-        .writer
-        .begin_exchange(NewRequest {
+    let Some((started, pending)) = PendingExchange::begin(
+        &ctx,
+        NewRequest {
             connection_id: Some(conn_id),
             stream_id: None,
             method: CONNECT_METHOD.to_string(),
@@ -180,20 +183,21 @@ pub(super) async fn handle_inspected_connect(
             fidelity: HeaderFidelity::ParsedFields,
             started_at_ms: now_ms(),
             body: None,
-        })
-        .await
-    {
-        Ok(started) => started,
-        Err(_) => {
-            return plain_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Capture storage failed; listener stopped accepting traffic.\n",
-            );
-        }
+        },
+        started_instant,
+    )
+    .await
+    else {
+        return plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Capture storage failed; listener stopped accepting traffic.\n",
+        );
     };
     ctx.writer
         .finish_message(started.request_revision_id, FinishMessage::complete())
         .await;
+    // From here the session task owns finishing the exchange.
+    pending.disarm();
 
     let on_upgrade = hyper::upgrade::on(&mut req);
     tunneled.store(true, Ordering::Release);
@@ -205,6 +209,7 @@ pub(super) async fn handle_inspected_connect(
         started_instant,
         peer,
         index,
+        client: client.nested(),
     };
     tokio::spawn(async move {
         let _drain_guard = drain_guard;
@@ -227,6 +232,8 @@ struct Session {
     started_instant: Instant,
     peer: SocketAddr,
     index: usize,
+    /// Request state of the TLS session served inside this connection.
+    client: Arc<ClientConn>,
 }
 
 /// How an inspected session ended.
@@ -305,7 +312,7 @@ async fn run_session(
                                 Err(_) => SessionEnd::RecordFailed,
                                 Ok(id) => {
                                     inner_conn = Some(id);
-                                    serve_inner(tls, id, session.index, &inspection, &route, &ctx).await
+                                    serve_inner(tls, id, session.index, &inspection, &route, &ctx, &session.client).await
                                 }
                             }
                         }
@@ -419,32 +426,39 @@ async fn serve_inner(
     inspection: &Arc<Inspection>,
     route: &Arc<InspectedRoute>,
     ctx: &Arc<ServerContext>,
+    client: &Arc<ClientConn>,
 ) -> SessionEnd {
     let svc_inspection = Arc::clone(inspection);
     let svc_route = Arc::clone(route);
     let svc_ctx = Arc::clone(ctx);
+    let svc_client = Arc::clone(client);
     let service = service_fn(move |req: Request<Incoming>| {
         let inspection = Arc::clone(&svc_inspection);
         let route = Arc::clone(&svc_route);
         let ctx = Arc::clone(&svc_ctx);
-        async move {
-            Ok::<_, Infallible>(
-                handle_inner_request(
-                    req,
-                    inner_conn,
-                    &inspection.hosts[index].target,
-                    &route,
-                    ctx,
-                )
-                .await,
+        let client = Arc::clone(&svc_client);
+        let method = req.method().clone();
+        let served = serve_request(&svc_client, &method, async move {
+            handle_inner_request(
+                req,
+                inner_conn,
+                &inspection.hosts[index].target,
+                &route,
+                ctx,
+                &client,
             )
-        }
+            .await
+        });
+        async move { Ok::<_, Infallible>(served.await) }
     });
     let mut conn = Box::pin(
         server_http1::Builder::new()
             .keep_alive(true)
             .preserve_header_case(true)
-            .serve_connection(TokioIo::new(tls), service),
+            .serve_connection(
+                TokioIo::new(HalfCloseIo::new(tls, Arc::clone(client))),
+                service,
+            ),
     );
     let mut shutdown_rx = ctx.shutdown_rx.clone();
     let mut graceful = false;
@@ -480,6 +494,7 @@ async fn handle_inner_request(
     target: &InspectionTarget,
     route: &InspectedRoute,
     ctx: Arc<ServerContext>,
+    client: &Arc<ClientConn>,
 ) -> Response<CaptureBody> {
     if *ctx.shutdown_rx.borrow() || ctx.writer.is_failed() {
         return plain_response(
@@ -522,7 +537,15 @@ async fn handle_inner_request(
         connect_port: upstream.port(),
         origin_path_and_query,
     };
-    forward_exchange(req, inner_conn, forward_target, Route::Tls(route), ctx).await
+    forward_exchange(
+        req,
+        inner_conn,
+        forward_target,
+        Route::Tls(route),
+        ctx,
+        client,
+    )
+    .await
 }
 
 /// Explains a failed client handshake without recording SNI or certificate

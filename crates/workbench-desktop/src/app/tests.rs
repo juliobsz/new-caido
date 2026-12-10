@@ -7,8 +7,8 @@ use super::{WorkbenchView, bind_keys};
 use crate::StartupProject;
 use gpui_kit::test::{TestAppContextExt, TestQueryExt, TestWindowExt};
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Bounds, Entity, Point, Role, ScrollStrategy, TestAppContext,
-    WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext, Bounds, ClipboardItem, Entity, Point, Role, ScrollStrategy,
+    TestAppContext, WindowBounds, WindowOptions, px, size,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -202,6 +202,88 @@ fn press(handle: AnyWindowHandle, cx: &mut TestAppContext, key: &str) {
     cx.update_window(handle, |_, window, cx| window.press(key, cx))
         .unwrap();
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+async fn history_filter_keeps_last_valid_rows_and_restores_selection(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("history-filter", 20);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 20)
+    })
+    .await;
+
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    let (selected, other_method, matching_rows) = view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        let first = session.row(0).unwrap();
+        let rows = (0..20).map(|index| session.row(index).unwrap());
+        let other_method = rows
+            .clone()
+            .find(|row| row.method != first.method)
+            .unwrap()
+            .method
+            .clone();
+        let count = rows.filter(|row| row.method == other_method).count();
+        (first.id, other_method, count)
+    });
+
+    press(handle, cx, "ctrl-l");
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(format!(
+            "method = {other_method}"
+        )));
+    });
+    press(handle, cx, "ctrl-v");
+    cx.wait_for(handle, WAIT, |window, cx| {
+        let view = view.read(cx);
+        view.browse.as_ref().unwrap().session.row_count() == matching_rows
+            && window
+                .try_find_by_label("The selected exchange is hidden by the history filter.")
+                .is_some()
+    })
+    .await;
+    let filtered_session = view.read_with(cx, |this, _| {
+        let browse = this.browse.as_ref().unwrap();
+        assert_eq!(browse.selection, Some(selected));
+        assert_eq!(browse.session.selected(), None);
+        browse.session.session()
+    });
+
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            " and host = localhost:8080".into(),
+        ));
+    });
+    press(handle, cx, "ctrl-v");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find("filter-error").is_some()
+    })
+    .await;
+    view.read_with(cx, |this, _| {
+        let column = format!("method = {other_method} and host = localhost").len() + 1;
+        assert!(this.filter_error.as_ref().unwrap().starts_with(&format!(
+            "Filter error at column {column}. Remove the port."
+        )));
+        let browse = this.browse.as_ref().unwrap();
+        assert_eq!(browse.session.session(), filtered_session);
+        assert_eq!(browse.session.row_count(), matching_rows);
+        assert_eq!(browse.selection, Some(selected));
+    });
+
+    press(handle, cx, "escape");
+    cx.wait_for(handle, WAIT, |window, cx| {
+        let browse = view.read(cx).browse.as_ref().unwrap();
+        browse.session.row_count() == 20
+            && browse.session.selected() == Some(selected)
+            && browse.session.selected_row() == Some(0)
+            && window.try_find("filter-error").is_none()
+    })
+    .await;
 }
 
 /// Page zero fails: no row is shown, only the banner. Repainting reads
@@ -2718,4 +2800,220 @@ async fn desktop_inspect_valid_selection_shows_inspecting_indicator(cx: &mut Tes
     })
     .await;
     assert!(view.read_with(cx, |this, _| this.core.inspected_hosts().is_empty()));
+}
+
+/// Review blockers on #15: pending exchanges answered with 200 in reverse
+/// order make older rows match `status = 200`, so live refresh requeries the
+/// filtered history. With the view scrolled beyond the resident page limit,
+/// every requery must put the exchange the user actually saw back at the top,
+/// read only the pages down to it, and keep the selection, its loaded detail
+/// and body window and the body cursor, with no transient deselection.
+#[gpui_kit::test]
+async fn late_status_requery_keeps_selection_body_and_scroll_position(cx: &mut TestAppContext) {
+    use workbench_core::browse::{BodyPane, DetailPane, HistoryFilter};
+    use workbench_core::{FinishExchange, FinishMessage, HeaderFidelity, NewRequest, NewResponse};
+
+    const PENDING: usize = 6;
+    // Deeper than the eight resident pages of 200 rows.
+    const TOP: usize = 2019;
+    const SELECT: usize = 2046;
+    let fixture = Fixture::new("late-status-requery", 9_000);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() > 0 && !b.session.page_loading())
+    })
+    .await;
+
+    // Exchanges newer than every stored row, still waiting for a response.
+    let pending = view.update(cx, |this, cx| {
+        let ids = (0..PENDING)
+            .map(|n| {
+                let started = this
+                    .core
+                    .begin_exchange(&NewRequest {
+                        connection_id: None,
+                        stream_id: None,
+                        method: "GET".into(),
+                        authority: "late.test".into(),
+                        path: format!("/late/{n}"),
+                        protocol_version: "HTTP/1.1".into(),
+                        headers: Vec::new(),
+                        fidelity: HeaderFidelity::ParsedFields,
+                        started_at_ms: 1_800_000_000_000 + n as i64,
+                        body: None,
+                    })
+                    .unwrap();
+                this.core
+                    .finish_message(started.request_revision_id, &FinishMessage::complete())
+                    .unwrap();
+                started.exchange_id
+            })
+            .collect::<Vec<_>>();
+        this.refresh(cx);
+        this.maybe_spawn_live_refresh(cx);
+        ids
+    });
+
+    view.update(cx, |this, cx| this.update_filter("status = 200".into(), cx));
+    let filter = HistoryFilter::parse("status = 200").unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        this.history_filter == filter
+            && this
+                .browse
+                .as_ref()
+                .is_some_and(|b| b.session.row_count() > 0 && !b.session.page_loading())
+    })
+    .await;
+    // Read down past the resident page limit, then scroll there.
+    loop {
+        let count = view.read_with(cx, |this, _| {
+            this.browse.as_ref().unwrap().session.row_count()
+        });
+        if count > SELECT + 60 {
+            break;
+        }
+        view.update(cx, |this, cx| {
+            this.show_history_rows(count.saturating_sub(30)..count, cx)
+        });
+        cx.wait_for(handle, WAIT, |_, cx| {
+            view.read(cx)
+                .browse
+                .as_ref()
+                .is_some_and(|b| !b.session.page_loading())
+        })
+        .await;
+        let grown = view.read_with(cx, |this, _| {
+            this.browse.as_ref().unwrap().session.row_count()
+        });
+        assert!(
+            grown > count,
+            "fixture has too few status 200 rows ({grown})"
+        );
+    }
+    view.update(cx, |this, cx| {
+        this.list_scroll
+            .scroll_to_item_strict(TOP, ScrollStrategy::Top);
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    view.update(cx, |this, cx| this.select_row(SELECT, cx));
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).browse.as_ref().is_some_and(|b| {
+            matches!(b.session.detail(), DetailPane::Loaded(l) if matches!(l.body, BodyPane::Ready(_)))
+        })
+    })
+    .await;
+    view.update(cx, |this, _| this.body_cursor = 2);
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    let visible_top = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            let top = super::browse::history_top_row(&this.list_scroll);
+            (top, session.row(top).map(|row| row.id))
+        })
+    };
+    let (top, anchor) = visible_top(cx);
+    assert!(
+        top > 8 * DEFAULT_PAGE_SIZE,
+        "viewport top {top} is within the resident page limit"
+    );
+    let anchor = anchor.expect("the visible top row is resident");
+    let selected = view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        assert_eq!(session.selected_row(), Some(SELECT));
+        session.selected().unwrap()
+    });
+    let shown = |this: &WorkbenchView| {
+        let browse = this.browse.as_ref().unwrap();
+        match browse.session.detail() {
+            DetailPane::Loaded(loaded) => match &loaded.body {
+                BodyPane::Ready(window) => Some((loaded.detail.summary.id, window.offset)),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+
+    // Answer the pending exchanges newest first.
+    for (done, &id) in pending.iter().rev().enumerate() {
+        view.update(cx, |this, cx| {
+            let response = this
+                .core
+                .begin_response(
+                    id,
+                    &NewResponse {
+                        status_code: 200,
+                        reason_phrase: Some("OK".into()),
+                        protocol_version: "HTTP/1.1".into(),
+                        headers: Vec::new(),
+                        fidelity: HeaderFidelity::ParsedFields,
+                        recorded_at_ms: 1_800_000_001_000,
+                        body: None,
+                    },
+                )
+                .unwrap();
+            this.core
+                .finish_message(response.revision_id, &FinishMessage::complete())
+                .unwrap();
+            this.core
+                .finish_exchange(id, &FinishExchange::complete(None, None))
+                .unwrap();
+            this.refresh(cx);
+            this.maybe_spawn_live_refresh(cx);
+        });
+        cx.wait_for(handle, WAIT, |_, cx| {
+            let this = view.read(cx);
+            let browse = this.browse.as_ref().unwrap();
+            // Never deselected, never reloaded, cursor kept, while settling.
+            assert_eq!(browse.selection, Some(selected));
+            assert_eq!(browse.session.selected(), Some(selected));
+            assert_eq!(shown(this), Some((selected, 0)));
+            assert_eq!(this.body_cursor, 2);
+            !this.live_refresh_needed
+                && !browse.session.page_loading()
+                && !browse.session.live_loading()
+                && !browse.session.anchor_pending()
+                && browse.session.row_of(anchor).is_some()
+        })
+        .await;
+        let (top_after, top_id) = visible_top(cx);
+        assert_eq!(
+            top_id,
+            Some(anchor),
+            "completion {done}: the visible exchange moved (top row {top_after})"
+        );
+        // Each completion adds one matching row above the anchor.
+        assert_eq!(top_after, top + done + 1, "completion {done}");
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            assert_eq!(session.selected_row(), Some(SELECT + done + 1));
+            assert!(!session.exhausted(), "completion {done} read to the end");
+        });
+        // Bounded paging: a requery appends pages only down to the anchor's
+        // page (one more may be read ahead while rendering), never to the end.
+        view.read_with(cx, |this, _| {
+            let session = &this.browse.as_ref().unwrap().session;
+            let anchor_page = top_after / DEFAULT_PAGE_SIZE;
+            assert!(
+                session.pages_loaded() <= anchor_page + 2,
+                "completion {done} read {} pages for an anchor on page {anchor_page}",
+                session.pages_loaded()
+            );
+        });
+    }
+
+    view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        // The first completion arrives above the high water; each older one
+        // is a late match behind it and requeries.
+        assert_eq!(session.page_epoch(), (PENDING - 1) as u64);
+    });
 }
