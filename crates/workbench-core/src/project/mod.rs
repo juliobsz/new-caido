@@ -30,6 +30,7 @@
 
 mod exchange;
 mod inspect;
+mod scope;
 mod storage;
 
 use std::fmt;
@@ -43,6 +44,7 @@ use rusqlite::backup::Backup;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+use crate::scope::ScopeRule;
 use crate::trust::{CaIdentity, verify_certificate_der};
 
 pub use exchange::{
@@ -54,7 +56,10 @@ pub use exchange::{
     NewRequest, NewResponse, RECOVERY_INTERRUPTED_REASON, ReadStats, RecoveryReport, RevisionId,
     StartedExchange, StartedResponse, TerminalOutcome,
 };
+pub use scope::ScopeError;
 pub use storage::{LOCK_SUFFIX, is_user_private};
+
+pub(crate) use scope::ScopeChange;
 
 use exchange::{REQUIRED_V2_TABLES, ReadCounters, SCHEMA_V2_EXTENSIONS};
 use inspect::{Verdict, sidecar};
@@ -406,6 +411,12 @@ impl ProjectReader {
         exchange::read_exchange(&self.conn, &self.info.path, exchange_id, &self.counters)
     }
 
+    /// Reads the project's scope rules in creation order. Reads no exchange
+    /// rows.
+    pub fn scope_rules(&self) -> Result<Vec<ScopeRule>, ProjectError> {
+        scope::read_rules(&self.conn, &self.info.path)
+    }
+
     pub fn read_body_meta(&self, body_id: BodyId) -> Result<BodyMeta, ProjectError> {
         exchange::read_body_meta(&self.conn, &self.info.path, body_id)
     }
@@ -751,6 +762,12 @@ impl Project {
         exchange::read_exchange(&self.conn, &self.info.path, exchange_id, &self.counters)
     }
 
+    /// Reads the project's scope rules in creation order. Reads no exchange
+    /// rows.
+    pub fn scope_rules(&self) -> Result<Vec<ScopeRule>, ProjectError> {
+        scope::read_rules(&self.conn, &self.info.path)
+    }
+
     /// Reads body metadata independently of its chunk bytes.
     pub fn read_body_meta(&self, body_id: BodyId) -> Result<BodyMeta, ProjectError> {
         exchange::read_body_meta(&self.conn, &self.info.path, body_id)
@@ -777,6 +794,38 @@ impl Project {
             len,
             &self.counters,
         )
+    }
+
+    /// Adds, changes or removes one scope rule in its own transaction and
+    /// returns the stored rule (`None` after a removal). Capture evidence is
+    /// never modified.
+    pub(crate) fn apply_scope_change(
+        &mut self,
+        change: &ScopeChange,
+    ) -> Result<Option<ScopeRule>, ScopeError> {
+        scope::apply_change(&mut self.conn, &self.info.path, &self.info.id, change)
+    }
+
+    /// Applies a scope change through a short-lived connection of its own,
+    /// for when a capture session or trust job holds the project's main
+    /// connection. The caller must hold the project's writer claim for the
+    /// whole call; SQLite serializes this write with the main connection.
+    pub(crate) fn apply_scope_change_for_info(
+        info: &ProjectInfo,
+        change: &ScopeChange,
+    ) -> Result<Option<ScopeRule>, ScopeError> {
+        let mut conn = connect(&info.path, &info.path)?;
+        set_checkpoint_on_close(&conn, false, &info.path)?;
+        configure(&conn, &info.path)?;
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(|err| ProjectError::sqlite(&info.path, err))?;
+        let result = scope::apply_change(&mut conn, &info.path, &info.id, change);
+        let closed = conn
+            .close()
+            .map_err(|(_, err)| ProjectError::sqlite(&info.path, err));
+        let stored = result?;
+        closed?;
+        Ok(stored)
     }
 
     /// Reads the project's public local CA metadata, if configured.
@@ -1122,6 +1171,9 @@ fn attach(
         pre_upgrade_backup = Some(backup);
     }
 
+    // Additive organization table; created under the writer claim without
+    // changing the project format.
+    scope::ensure_table(&conn, display)?;
     let recovery_report = exchange::recover_orphaned_records(&mut conn, display)?;
     set_checkpoint_on_close(&conn, true, display)?;
     Ok((conn, info, recovery_report, pre_upgrade_backup))
@@ -1404,6 +1456,7 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
          {SCHEMA_V3_EXTENSIONS}"
     ))
     .map_err(sql)?;
+    scope::ensure_table(&tx, display)?;
     tx.execute(
         "INSERT INTO project (singleton, project_id, created_at_ms)
          VALUES (1, lower(hex(randomblob(16))), ?1)",

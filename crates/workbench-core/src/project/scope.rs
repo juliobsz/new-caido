@@ -1,0 +1,296 @@
+//! Storage of project scope rules (see [`crate::scope`] for semantics).
+//!
+//! Rules live in their own additive table, created when a project is created
+//! or attached under the writer claim, so the project format version is
+//! unchanged and later format migrations keep the table. Adding, changing or
+//! removing a rule never touches exchange, message, header or body rows.
+
+use std::fmt;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use super::{ProjectError, ProjectId};
+use crate::scope::{ScopeKind, ScopePattern, ScopePatternError, ScopeRule, ScopeRuleId};
+
+/// Additive table; `pattern` holds the canonical text form, so one pattern
+/// has exactly one kind.
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS scope_rules (
+    id            INTEGER PRIMARY KEY,
+    kind          TEXT    NOT NULL CHECK (kind IN ('in', 'out')),
+    pattern       TEXT    NOT NULL UNIQUE CHECK (length(pattern) BETWEEN 1 AND 2048),
+    created_at_ms INTEGER NOT NULL
+) STRICT;";
+
+pub(super) fn ensure_table(conn: &Connection, path: &Path) -> Result<(), ProjectError> {
+    conn.execute_batch(SCHEMA)
+        .map_err(|err| ProjectError::sqlite(path, err))
+}
+
+/// Why a scope change was not saved. Nothing was written.
+#[derive(Debug)]
+pub enum ScopeError {
+    Project(ProjectError),
+    InvalidPattern(ScopePatternError),
+    /// Another rule already has this pattern.
+    Duplicate {
+        existing: ScopeRuleId,
+        kind: ScopeKind,
+    },
+    /// The rule no longer exists.
+    Missing(ScopeRuleId),
+    /// The change names a project that is no longer the open one.
+    ProjectChanged {
+        expected: ProjectId,
+    },
+}
+
+impl fmt::Display for ScopeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Project(err) => err.fmt(f),
+            Self::InvalidPattern(err) => write!(f, "Invalid scope pattern: {err}"),
+            Self::Duplicate { kind, .. } => write!(
+                f,
+                "A rule for that pattern already exists ({}). Change that rule instead.",
+                kind.label()
+            ),
+            Self::Missing(_) => f.write_str("That scope rule no longer exists."),
+            Self::ProjectChanged { expected } => write!(
+                f,
+                "Project {} is no longer open, so the scope change was not saved to it.",
+                expected.short()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ScopeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Project(err) => Some(err),
+            Self::InvalidPattern(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ProjectError> for ScopeError {
+    fn from(err: ProjectError) -> Self {
+        Self::Project(err)
+    }
+}
+
+/// One requested scope change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ScopeChange {
+    Add {
+        kind: ScopeKind,
+        pattern: String,
+    },
+    Update {
+        id: ScopeRuleId,
+        kind: ScopeKind,
+        pattern: String,
+    },
+    Remove {
+        id: ScopeRuleId,
+    },
+}
+
+pub(crate) fn read_rules(conn: &Connection, path: &Path) -> Result<Vec<ScopeRule>, ProjectError> {
+    let sql = |err| ProjectError::sqlite(path, err);
+    let mut stmt = conn
+        .prepare("SELECT id, kind, pattern, created_at_ms FROM scope_rules ORDER BY id")
+        .map_err(sql)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(sql)?;
+    let mut rules = Vec::new();
+    for row in rows {
+        let (id, kind, pattern, created_at_ms) = row.map_err(sql)?;
+        let integrity = |reason: String| ProjectError::Integrity {
+            path: path.to_path_buf(),
+            reason,
+        };
+        let kind = ScopeKind::from_stored(&kind)
+            .ok_or_else(|| integrity(format!("unknown scope rule kind {kind:?}")))?;
+        let pattern = ScopePattern::parse(&pattern)
+            .map_err(|err| integrity(format!("unreadable scope pattern {pattern:?}: {err}")))?;
+        rules.push(ScopeRule {
+            id: ScopeRuleId(id),
+            kind,
+            pattern,
+            created_at_ms,
+        });
+    }
+    Ok(rules)
+}
+
+/// Applies one change in a single `IMMEDIATE` transaction and returns the
+/// stored rule (`None` after a removal). The change is refused with
+/// [`ScopeError::ProjectChanged`] unless the database is `expected_project`.
+pub(crate) fn apply_change(
+    conn: &mut Connection,
+    path: &Path,
+    expected_project: &ProjectId,
+    change: &ScopeChange,
+) -> Result<Option<ScopeRule>, ScopeError> {
+    let parsed = match change {
+        ScopeChange::Add { pattern, .. } | ScopeChange::Update { pattern, .. } => {
+            Some(ScopePattern::parse(pattern).map_err(ScopeError::InvalidPattern)?)
+        }
+        ScopeChange::Remove { .. } => None,
+    };
+    let sql = |err| ScopeError::Project(ProjectError::sqlite(path, err));
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    let found: String = tx
+        .query_row(
+            "SELECT project_id FROM project WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if found != expected_project.as_str() {
+        return Err(ScopeError::ProjectChanged {
+            expected: expected_project.clone(),
+        });
+    }
+    let duplicate = |tx: &rusqlite::Transaction<'_>, canonical: &str, except: Option<i64>| {
+        tx.query_row(
+            "SELECT id, kind FROM scope_rules WHERE pattern = ?1 AND id IS NOT ?2",
+            params![canonical, except],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+    };
+    let stored = match (change, parsed) {
+        (ScopeChange::Add { kind, .. }, Some(pattern)) => {
+            let canonical = pattern.to_string();
+            if let Some((id, existing)) = duplicate(&tx, &canonical, None).map_err(sql)? {
+                return Err(duplicate_error(id, &existing));
+            }
+            let created_at_ms = now_ms();
+            tx.execute(
+                "INSERT INTO scope_rules (kind, pattern, created_at_ms) VALUES (?1, ?2, ?3)",
+                params![kind.as_str(), canonical, created_at_ms],
+            )
+            .map_err(sql)?;
+            Some(ScopeRule {
+                id: ScopeRuleId(tx.last_insert_rowid()),
+                kind: *kind,
+                pattern,
+                created_at_ms,
+            })
+        }
+        (ScopeChange::Update { id, kind, .. }, Some(pattern)) => {
+            let created_at_ms: i64 = tx
+                .query_row(
+                    "SELECT created_at_ms FROM scope_rules WHERE id = ?1",
+                    [id.0],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql)?
+                .ok_or(ScopeError::Missing(*id))?;
+            let canonical = pattern.to_string();
+            if let Some((other, existing)) = duplicate(&tx, &canonical, Some(id.0)).map_err(sql)? {
+                return Err(duplicate_error(other, &existing));
+            }
+            tx.execute(
+                "UPDATE scope_rules SET kind = ?1, pattern = ?2 WHERE id = ?3",
+                params![kind.as_str(), canonical, id.0],
+            )
+            .map_err(sql)?;
+            Some(ScopeRule {
+                id: *id,
+                kind: *kind,
+                pattern,
+                created_at_ms,
+            })
+        }
+        (ScopeChange::Remove { id }, _) => {
+            let removed = tx
+                .execute("DELETE FROM scope_rules WHERE id = ?1", [id.0])
+                .map_err(sql)?;
+            if removed == 0 {
+                return Err(ScopeError::Missing(*id));
+            }
+            None
+        }
+        _ => unreachable!("add and update always carry a parsed pattern"),
+    };
+    tx.commit().map_err(sql)?;
+    Ok(stored)
+}
+
+fn duplicate_error(id: i64, kind: &str) -> ScopeError {
+    ScopeError::Duplicate {
+        existing: ScopeRuleId(id),
+        kind: ScopeKind::from_stored(kind).unwrap_or(ScopeKind::In),
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::{env, fs, process};
+
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    use crate::WorkbenchCore;
+    use crate::scope::ScopeKind;
+
+    /// Reading the rules touches only `scope_rules`, never exchanges,
+    /// headers, bodies or chunks (checked by SQLite's authorizer).
+    #[test]
+    fn reading_rules_touches_only_the_scope_table() {
+        let dir = env::temp_dir().join(format!("wb-m41-scope-auth-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut core = WorkbenchCore::new();
+        let info = core.create_project(dir.join("p.wbproj")).unwrap();
+        core.add_scope_rule(&info.id, ScopeKind::In, "a.test")
+            .unwrap();
+
+        let mut reader = core.open_reader().unwrap();
+        let tables = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&tables);
+        reader
+            .connection_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Read { table_name, .. } = ctx.action {
+                    log.lock().unwrap().push(table_name.to_string());
+                    if table_name != "scope_rules" {
+                        return Authorization::Deny;
+                    }
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        assert_eq!(reader.scope_rules().unwrap().len(), 1);
+        let read = tables.lock().unwrap().clone();
+        assert!(!read.is_empty());
+        assert!(read.iter().all(|t| t == "scope_rules"), "{read:?}");
+        drop(reader);
+        core.close_project().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

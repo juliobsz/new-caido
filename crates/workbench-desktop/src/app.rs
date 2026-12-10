@@ -498,7 +498,8 @@ impl WorkbenchView {
                 | CoreNotification::ListenerStarted { .. }
                 | CoreNotification::ListenerStopped { .. }
                 | CoreNotification::ListenerFailed { .. }
-                | CoreNotification::TrustUpdated { .. } => {}
+                | CoreNotification::TrustUpdated { .. }
+                | CoreNotification::ScopeUpdated { .. } => {}
             }
         }
         if batch.dropped > 0 {
