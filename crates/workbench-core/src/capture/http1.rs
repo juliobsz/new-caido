@@ -33,7 +33,7 @@ use tokio::task::JoinSet;
 use crate::project::{
     BodyCaptureLayer, BodyId, ConnectionId, ConnectionState, ErrorCategory, ExchangeId,
     FinishExchange, FinishMessage, HeaderFidelity, HeaderField, NewBody, NewConnection, NewRequest,
-    NewResponse, RevisionId, TerminalOutcome,
+    NewResponse, RevisionId, StartedExchange, TerminalOutcome,
 };
 
 use super::writer::CaptureWriter;
@@ -588,6 +588,40 @@ pub(super) async fn forward_exchange(
         }
     };
 
+    // From here on the exchange is recorded. If hyper drops this future
+    // because it observed the client connection end (EOF or reset) while the
+    // request is pending, the guard records the cancellation at once instead
+    // of leaving the exchange active until Stop.
+    let pending = PendingExchange::arm(&ctx, started.exchange_id, started_instant);
+    let response = forward_started(
+        req,
+        started,
+        target,
+        route,
+        ctx,
+        started_instant,
+        method,
+        req_has_te,
+        req_content_length,
+    )
+    .await;
+    pending.disarm();
+    response
+}
+
+/// Second half of [`forward_exchange`], run once the exchange is recorded.
+#[allow(clippy::too_many_arguments)]
+async fn forward_started(
+    req: Request<Incoming>,
+    started: StartedExchange,
+    target: Target,
+    route: Route<'_>,
+    ctx: Arc<ServerContext>,
+    started_instant: Instant,
+    method: Method,
+    req_has_te: bool,
+    req_content_length: Option<u64>,
+) -> Response<CaptureBody> {
     let (req_parts, req_incoming) = req.into_parts();
     let origin_uri: Uri = match target.origin_path_and_query.parse() {
         Ok(uri) => uri,
@@ -1136,6 +1170,77 @@ async fn pump_response_body(
         .await;
 
     drop(tx);
+}
+
+/// Terminal reason stored when the client leaves while its request is pending.
+pub(super) const CLIENT_GONE_REASON: &str = "client disconnected while the request was pending";
+
+/// Records a recorded-but-unanswered exchange as cancelled by the client when
+/// the future serving it is dropped without finishing it.
+///
+/// hyper serves HTTP/1.1 without half-close, so an EOF or reset from the
+/// client while a request is pending ends the client connection and drops the
+/// in-flight service future. That drop is the observable signal. The guard is
+/// disarmed whenever the future returns normally (every return path either
+/// finished the exchange or handed it to a body pump). A session that is
+/// already cancelled (drain expired) or failed is left to its own sweep, which
+/// records the truthful stop or storage cause.
+pub(super) struct PendingExchange {
+    writer: Option<CaptureWriter>,
+    drain_guard: mpsc::Sender<()>,
+    exchange_id: ExchangeId,
+    started_instant: Instant,
+}
+
+impl PendingExchange {
+    pub(super) fn arm(
+        ctx: &ServerContext,
+        exchange_id: ExchangeId,
+        started_instant: Instant,
+    ) -> Self {
+        Self {
+            writer: Some(ctx.writer.clone()),
+            drain_guard: ctx.drain_guard.clone(),
+            exchange_id,
+            started_instant,
+        }
+    }
+
+    /// The exchange was finished or handed off; nothing to record on drop.
+    pub(super) fn disarm(mut self) {
+        self.writer = None;
+    }
+}
+
+impl Drop for PendingExchange {
+    fn drop(&mut self) {
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
+        let health = writer.health();
+        if health.is_failed() || health.is_cancelled() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let finish = FinishExchange {
+            outcome: TerminalOutcome::Interrupted,
+            ended_at_ms: Some(now_ms()),
+            duration_ms: Some(elapsed_ms(&self.started_instant)),
+            error_category: Some(ErrorCategory::ClientCancelled),
+            reason: Some(CLIENT_GONE_REASON.to_string()),
+        };
+        let exchange_id = self.exchange_id;
+        // Holding a drain guard keeps an orderly Stop waiting for this record.
+        let drain_guard = self.drain_guard.clone();
+        runtime.spawn(async move {
+            let _drain_guard = drain_guard;
+            // A finish that loses a race with another terminal record is
+            // refused as an invalid state and does not fail the session.
+            let _ = writer.finish_exchange(exchange_id, finish, true).await;
+        });
+    }
 }
 
 /// Why the upstream could not be reached: the stored reason and the

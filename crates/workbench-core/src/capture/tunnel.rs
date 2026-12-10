@@ -27,12 +27,12 @@ use tokio::sync::watch;
 
 use crate::project::{
     ConnectionId, ConnectionState, ErrorCategory, ExchangeId, FinishExchange, FinishMessage,
-    HeaderFidelity, NewRequest, NewResponse, RevisionId, TerminalOutcome,
+    HeaderFidelity, NewRequest, NewResponse, RevisionId, StartedExchange, TerminalOutcome,
 };
 
 use super::http1::{
-    CaptureBody, ServerContext, UPSTREAM_CONNECT_TIMEOUT, elapsed_ms, fail_before_response,
-    format_http_version, is_self_target, now_ms, plain_response,
+    CaptureBody, PendingExchange, ServerContext, UPSTREAM_CONNECT_TIMEOUT, elapsed_ms,
+    fail_before_response, format_http_version, is_self_target, now_ms, plain_response,
 };
 
 /// Method recorded on tunnel exchanges.
@@ -49,7 +49,7 @@ const RELAY_BUFFER: usize = 16 * 1024;
 /// Sets `tunneled` once the client connection is handed to the relay, which
 /// then owns finishing the client's connection record.
 pub(super) async fn handle_connect(
-    mut req: Request<Incoming>,
+    req: Request<Incoming>,
     conn_id: ConnectionId,
     peer: std::net::SocketAddr,
     tunneled: &AtomicBool,
@@ -120,6 +120,37 @@ pub(super) async fn handle_connect(
             );
         }
     };
+    // The client may leave while the origin connect is pending (up to the
+    // connect timeout); record that when hyper drops this future.
+    let pending = PendingExchange::arm(&ctx, started.exchange_id, started_instant);
+    let response = open_tunnel(
+        req,
+        conn_id,
+        tunneled,
+        ctx,
+        &host,
+        port,
+        &started,
+        started_instant,
+    )
+    .await;
+    pending.disarm();
+    response
+}
+
+/// Connects to the origin and hands the upgraded client connection to the
+/// relay. Runs once the tunnel exchange is recorded.
+#[allow(clippy::too_many_arguments)]
+async fn open_tunnel(
+    mut req: Request<Incoming>,
+    conn_id: ConnectionId,
+    tunneled: &AtomicBool,
+    ctx: Arc<ServerContext>,
+    host: &str,
+    port: u16,
+    started: &StartedExchange,
+    started_instant: Instant,
+) -> Response<CaptureBody> {
     ctx.writer
         .finish_message(started.request_revision_id, FinishMessage::complete())
         .await;
