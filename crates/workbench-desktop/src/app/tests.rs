@@ -2811,6 +2811,80 @@ async fn saved_filter_panel_follows_detail_in_tab_order(cx: &mut TestAppContext)
     .unwrap();
 }
 
+/// With a selected exchange and the saved-filter panel open, Tab runs from
+/// the detail pane to the saved-filter name field and then to the message
+/// search button, in both directions. Ctrl+F and Ctrl+Shift+F each reach
+/// their own panel from the other.
+#[gpui_kit::test]
+async fn message_search_follows_saved_filters_in_tab_order(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("search-saved-filter-tabs", 5);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 5)
+    })
+    .await;
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |_, cx| view.read(cx).ready_window().is_some())
+        .await;
+    let focused = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).and_then(|e| e.focused()) == Some(true)
+        })
+        .unwrap()
+    };
+    let detail_focused = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            view.read(cx).detail_focus.is_focused(window)
+        })
+        .unwrap()
+    };
+
+    // Panel closed: the search button directly follows the detail pane.
+    press(handle, cx, "ctrl-2");
+    assert!(detail_focused(cx));
+    press(handle, cx, "tab");
+    assert!(focused(cx, "message-search-open"));
+    press(handle, cx, "shift-tab");
+    assert!(detail_focused(cx));
+
+    // Panel open: detail, saved-filter name and Save, then the search button.
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(cx, "saved-filter-name"));
+    press(handle, cx, "shift-tab");
+    assert!(detail_focused(cx));
+    press(handle, cx, "tab");
+    assert!(focused(cx, "saved-filter-name"));
+    press(handle, cx, "tab");
+    assert!(focused(cx, "saved-filter-save"));
+    press(handle, cx, "tab");
+    assert!(focused(cx, "message-search-open"));
+    press(handle, cx, "shift-tab");
+    assert!(focused(cx, "saved-filter-save"));
+    press(handle, cx, "shift-tab");
+    assert!(focused(cx, "saved-filter-name"));
+
+    // Ctrl+F leaves the name field for the search input; Escape closes the
+    // search and Ctrl+Shift+F then reaches the saved-filter name again.
+    press(handle, cx, "ctrl-f");
+    assert!(focused(cx, "message-search-input"));
+    press(handle, cx, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("message-search-input").is_none());
+        assert!(window.try_find("saved-filter-panel").is_some());
+    })
+    .unwrap();
+    press(handle, cx, "ctrl-shift-f");
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(cx, "saved-filter-name"));
+}
+
 // --- Selected-host HTTPS inspection form (M3.2) -------------------------------
 
 /// A loopback port that was free a moment ago.
