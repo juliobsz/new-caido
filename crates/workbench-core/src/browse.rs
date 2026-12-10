@@ -1414,6 +1414,22 @@ pub struct TextPreview {
 /// `more_follows` says whether committed bytes continue after it, so a
 /// character split across the window edge is not reported as an error.
 pub fn decode_text_window(bytes: &[u8], offset: u64, more_follows: bool) -> TextPreview {
+    let (text, mut preview) = decode_text(bytes, offset, more_follows);
+    for line in text.split('\n') {
+        let mut chars = line.chars().peekable();
+        if chars.peek().is_none() {
+            preview.rows.push(String::new());
+        }
+        while chars.peek().is_some() {
+            preview
+                .rows
+                .push(chars.by_ref().take(TEXT_ROW_CHARS).collect());
+        }
+    }
+    preview
+}
+
+pub(crate) fn decode_text(bytes: &[u8], offset: u64, more_follows: bool) -> (String, TextPreview) {
     let mut leading = 0;
     if offset > 0 {
         while leading < 3 && bytes.get(leading).is_some_and(|b| b & 0xC0 == 0x80) {
@@ -1462,24 +1478,15 @@ pub fn decode_text_window(bytes: &[u8], offset: u64, more_follows: bool) -> Text
             }
         }
     }
-    let mut rows = Vec::new();
-    for line in text.split('\n') {
-        let mut chars = line.chars().peekable();
-        if chars.peek().is_none() {
-            rows.push(String::new());
-        }
-        while chars.peek().is_some() {
-            rows.push(chars.by_ref().take(TEXT_ROW_CHARS).collect());
-        }
-    }
-    TextPreview {
+    let preview = TextPreview {
         encoding: "UTF-8",
-        rows,
+        rows: Vec::new(),
         decode_errors: errors,
         first_error_offset: first_error,
         leading_continuation: leading,
         trailing_incomplete: trailing,
-    }
+    };
+    (text, preview)
 }
 
 fn push_visible(out: &mut String, s: &str) {
