@@ -1165,7 +1165,7 @@ fn requery_keeps_selection_detail_and_body_window() {
     let refresh_detail = browse.refresh_selected_detail().unwrap();
     let session = browse.session();
 
-    browse.requery();
+    browse.requery(None);
     assert_eq!(browse.page_epoch(), 1);
     assert_eq!(browse.session(), session);
     assert_eq!(browse.selected(), Some(oldest.exchange_id));
@@ -1209,6 +1209,55 @@ fn requery_keeps_selection_detail_and_body_window() {
     );
     assert_eq!(browse.selected_row(), Some(2));
     assert_eq!(shown(&browse), Some((oldest.exchange_id, 0)));
+}
+
+/// A requery anchor deeper than the resident page limit is found before the
+/// page holding it is evicted, keeps its pages resident, and stops paging
+/// there instead of reading to the end of the history.
+#[test]
+fn requery_finds_an_anchor_beyond_the_resident_page_limit() {
+    let dir = TempDir::new("requery-deep-anchor");
+    let mut project = Project::create(dir.0.join("history.wbproj")).unwrap();
+    let ids: Vec<_> = (0..24)
+        .map(|n| {
+            store_exchange(&mut project, &format!("/row/{n}"), Some(b"body"), None).exchange_id
+        })
+        .collect();
+    let reader = project.open_reader().unwrap();
+    let filter = HistoryFilter::parse("status=200").unwrap();
+    // Two rows per page and at most two resident pages.
+    let mut browse = BrowseSession::with_residency(1, project.info().id.clone(), 2, 2);
+    browse.filter = filter;
+    page_all(&mut browse, &reader, |_| {});
+    assert_eq!(browse.row_count(), 24);
+    // Newest first: row 17 is page 8, far beyond the two resident pages.
+    let anchor = ids[24 - 1 - 17];
+    assert_eq!(browse.row_of(anchor), None, "the anchor's page was evicted");
+
+    browse.requery(Some(anchor));
+    assert!(browse.anchor_pending());
+    let mut pages = 0;
+    let row = loop {
+        let request = browse
+            .next_page_request()
+            .expect("the anchor is found first");
+        let result = request.run(&reader);
+        assert_eq!(browse.accept_page(request, result), Accepted::Applied);
+        pages += 1;
+        if let Some(row) = browse.take_anchor_row() {
+            break row;
+        }
+    };
+    assert_eq!(row, 17);
+    assert_eq!(pages, 9, "paging stops at the anchor's page");
+    assert!(!browse.anchor_pending());
+    assert!(!browse.exhausted());
+    assert_eq!(
+        browse.row_of(anchor),
+        Some(17),
+        "the anchor's page stays resident"
+    );
+    assert_eq!(browse.take_anchor_row(), None, "reported once");
 }
 
 #[test]

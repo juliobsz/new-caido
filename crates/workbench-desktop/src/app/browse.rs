@@ -208,10 +208,15 @@ impl WorkbenchView {
         let Some(browse) = self.browse.as_mut() else {
             return;
         };
-        browse.scroll_anchor = (top > 0)
-            .then(|| browse.session.row(top).map(|row| (row.id, top)))
-            .flatten();
-        browse.session.requery();
+        // While an earlier requery is still restoring, the list is short and
+        // its scroll offset clamped, so keep the anchor the user last saw.
+        if browse.scroll_anchor.is_none() {
+            browse.scroll_anchor = (top > 0)
+                .then(|| browse.session.row(top).map(|row| (row.id, top)))
+                .flatten();
+        }
+        let anchor = browse.scroll_anchor.map(|(id, _)| id);
+        browse.session.requery(anchor);
         browse.pending_row = None;
         browse.retry_pages.clear();
         browse.retry_failures.clear();
@@ -228,22 +233,28 @@ impl WorkbenchView {
         self.check_filtered_selection(cx);
     }
 
-    /// Scrolls back to the requery anchor once its row is read, reading the
-    /// next page while it is still below the loaded rows.
+    /// Scrolls back to the requery anchor once the session finds its row,
+    /// reading the next page while it is still below the loaded rows. The
+    /// session reports the row before evicting pages, so an anchor beyond the
+    /// resident page limit is restored without reading further.
     fn restore_scroll_anchor(&mut self, cx: &mut Context<Self>) {
         let Some(browse) = self.browse.as_mut() else {
             return;
         };
-        let Some((id, fallback)) = browse.scroll_anchor else {
+        let Some((_, fallback)) = browse.scroll_anchor else {
             return;
         };
         let session = &mut browse.session;
-        if let Some(row) = session.row_of(id) {
+        if let Some(row) = session.take_anchor_row() {
             browse.scroll_anchor = None;
             self.list_scroll
                 .scroll_to_item_strict(row, ScrollStrategy::Top);
-        } else if session.exhausted() || session.append_error().is_some() {
+        } else if !session.anchor_pending()
+            || session.exhausted()
+            || session.append_error().is_some()
+        {
             // The anchor no longer matches; keep the same depth instead.
+            session.clear_anchor();
             browse.scroll_anchor = None;
             let count = session.row_count();
             if count > 0 {

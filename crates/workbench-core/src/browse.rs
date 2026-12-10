@@ -377,6 +377,9 @@ pub struct BrowseSession {
     /// Incremented by [`BrowseSession::requery`] so page and live results
     /// read before it are discarded while detail reads stay current.
     page_epoch: u64,
+    /// Exchange to locate after a requery, and the row it was found at.
+    anchor: Option<ExchangeId>,
+    anchor_row: Option<usize>,
     exhausted: bool,
     appending: Option<PageRequest>,
     refilling: Vec<PageRequest>,
@@ -418,8 +421,16 @@ impl BrowseSession {
     /// changes which rows match. Page and live results read before the
     /// requery are discarded. Request the first page with
     /// [`next_page_request`](Self::next_page_request).
-    pub fn requery(&mut self) {
+    ///
+    /// `anchor` is the exchange to keep in view. Each appended page is
+    /// checked for it before old pages are evicted; once found, its row is
+    /// reported by [`take_anchor_row`](Self::take_anchor_row) and the pages
+    /// around it stay resident, so it can be restored beyond the resident
+    /// page limit without reading the rest of the history.
+    pub fn requery(&mut self, anchor: Option<ExchangeId>) {
         self.page_epoch += 1;
+        self.anchor = anchor;
+        self.anchor_row = None;
         self.live.clear();
         self.live_seq.clear();
         self.live_high_water = None;
@@ -464,6 +475,8 @@ impl BrowseSession {
             response_watermark: None,
             checked_response: None,
             page_epoch: 0,
+            anchor: None,
+            anchor_row: None,
             exhausted: false,
             appending: None,
             refilling: Vec::new(),
@@ -693,8 +706,33 @@ impl BrowseSession {
             }
             self.fill(request.page, request.page * self.page_size, page);
         }
+        if let Some(anchor) = self.anchor
+            && let Some(row) = self.row_of(anchor)
+        {
+            // Keep the anchor's pages while older ones are evicted.
+            self.anchor = None;
+            self.anchor_row = Some(row);
+            self.viewport = row..row + 1;
+        }
         self.evict();
         Accepted::Applied
+    }
+
+    /// Whether a requery is still reading pages to find its anchor.
+    pub const fn anchor_pending(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    /// The row the requery anchor was found at, once.
+    pub fn take_anchor_row(&mut self) -> Option<usize> {
+        self.anchor_row.take()
+    }
+
+    /// Stops looking for the requery anchor (for example when the history
+    /// ended without it).
+    pub fn clear_anchor(&mut self) {
+        self.anchor = None;
+        self.anchor_row = None;
     }
 
     /// Requests newly committed exchanges above the session's current high
