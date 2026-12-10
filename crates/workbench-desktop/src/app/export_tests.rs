@@ -945,6 +945,114 @@ async fn saved_filter_application_keeps_marks_and_tab_order(cx: &mut TestAppCont
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With an exchange shown, the detail pane's annotation controls and the
+/// export panel are both reachable: Tab walks the annotation controls, then
+/// every export control in order, and Shift+Tab walks back, without the two
+/// interleaving.
+#[gpui_kit::test]
+async fn export_controls_follow_annotation_controls_in_tab_order(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("annotate-tabs");
+    let (handle, view) = open_loaded(cx, &fixture).await;
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find("annotation-colors").is_some()
+    })
+    .await;
+    press(handle, cx, "ctrl-shift-e");
+    let stops: Vec<&'static str> = ExportControl::ALL.iter().map(|c| c.id()).collect();
+    let annotation = [
+        "annotation-colors",
+        "annotation-note",
+        "annotation-save",
+        "annotation-revert",
+        "annotation-remove",
+    ];
+    let current = |cx: &mut TestAppContext| -> Option<&'static str> {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            annotation.iter().chain(stops.iter()).copied().find(|id| {
+                window
+                    .try_find(*id)
+                    .is_some_and(|e| e.focused() == Some(true))
+            })
+        })
+        .unwrap()
+    };
+    assert_eq!(current(cx), Some(ExportControl::FormatJson.id()));
+    let mut forward = vec![current(cx)];
+    for _ in 1..stops.len() {
+        press(handle, cx, "tab");
+        forward.push(current(cx));
+    }
+    let expected: Vec<Option<&'static str>> = stops.iter().copied().map(Some).collect();
+    assert_eq!(forward, expected, "Tab walks the export controls in order");
+
+    // Back from JSON, Shift+Tab leaves export for the annotation controls.
+    press(handle, cx, "ctrl-shift-e");
+    press(handle, cx, "ctrl-shift-e");
+    assert_eq!(current(cx), Some(ExportControl::FormatJson.id()));
+    press(handle, cx, "shift-tab");
+    let before = current(cx);
+    assert!(
+        before.is_some_and(|id| annotation.contains(&id)),
+        "Shift+Tab from JSON reached {before:?}"
+    );
+    press(handle, cx, "tab");
+    assert_eq!(current(cx), Some(ExportControl::FormatJson.id()));
+    // From the annotation colors, Tab walks the annotation controls before
+    // reaching export.
+    press(handle, cx, "ctrl-3");
+    press(handle, cx, "shift-tab");
+    assert_eq!(current(cx), Some("annotation-colors"));
+    let mut walked = Vec::new();
+    loop {
+        press(handle, cx, "tab");
+        let id = current(cx);
+        if id == Some(ExportControl::FormatJson.id()) {
+            break;
+        }
+        assert!(
+            id.is_some_and(|id| annotation.contains(&id)),
+            "Tab from the annotation colors reached {id:?} before export"
+        );
+        walked.push(id);
+        assert!(walked.len() < 8, "Tab never reached export");
+    }
+    assert_eq!(walked.first(), Some(&Some("annotation-note")));
+
+    // A saved note is annotation data, not capture evidence: export schema
+    // v1 carries no annotation fields, so the note never reaches the output.
+    let shown = view.read_with(cx, |this, _| {
+        this.browse.as_ref().unwrap().session.selected().unwrap()
+    });
+    const NOTE: &str = "synthetic-annotation-note";
+    press(handle, cx, "ctrl-3");
+    cx.update_window(handle, |_, window, cx| window.input(NOTE, cx))
+        .unwrap();
+    press(handle, cx, "ctrl-s");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let core = &view.read(cx).core;
+        !core.annotation_busy()
+            && core
+                .read_annotation(shown)
+                .ok()
+                .flatten()
+                .is_some_and(|a| a.annotation.note == NOTE)
+    })
+    .await;
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "space");
+    assert_eq!(marks(&view, cx), vec![shown]);
+    preview(handle, &view, cx).await;
+    view.read_with(cx, |this, _| {
+        let plan = this.export.plan.as_ref().unwrap();
+        assert_eq!(plan.preview().exchange_ids, vec![shown]);
+        assert!(!plan.text().contains(NOTE));
+        assert!(!plan.text().contains("annotation"));
+    });
+}
+
 /// A failed write shows the error and keeps the plan and panel; a folder as
 /// destination is refused; a retry writes exactly the planned bytes and
 /// reports path, size, digest and count.

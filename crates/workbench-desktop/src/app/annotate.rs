@@ -254,12 +254,19 @@ fn paste_text(text: &str) -> String {
         .collect()
 }
 
+/// First annotation Tab index: after the detail pane and the saved-filter
+/// panel that follows it.
+const FIRST_TAB_INDEX: isize = super::saved_filters::TAB_INDEX + 1;
+
+/// Tab index after the five annotation controls; later panels start here.
+pub(super) const END_TAB_INDEX: isize = FIRST_TAB_INDEX + 5;
+
 impl Annotate {
     /// Focus targets come after the detail pane and the saved-filter panel
     /// that follows it in the Tab order: color choices, note, Save, Revert,
     /// Remove.
     pub(super) fn new(cx: &mut Context<WorkbenchView>) -> Self {
-        let first = super::saved_filters::TAB_INDEX + 1;
+        let first = FIRST_TAB_INDEX;
         Self {
             colors_focus: cx.focus_handle().tab_index(first).tab_stop(true),
             note_focus: cx.focus_handle().tab_index(first + 1).tab_stop(true),

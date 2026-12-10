@@ -132,8 +132,9 @@ pub fn bind_keys(cx: &mut App) {
     export::bind_keys(cx);
 }
 
-/// Tab index of the detail pane, the last main-window stop. Panels that
-/// follow it in Tab order (export) start after this index.
+/// Tab index of the detail pane, the last main-window stop. The saved-filter
+/// panel, the annotation controls and the export panel follow it, in that
+/// order.
 pub(super) const DETAIL_TAB_INDEX: isize = 8;
 
 pub struct WorkbenchView {
