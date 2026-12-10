@@ -33,9 +33,10 @@ use tokio::task::JoinSet;
 use crate::project::{
     BodyCaptureLayer, BodyId, ConnectionId, ConnectionState, ErrorCategory, ExchangeId,
     FinishExchange, FinishMessage, HeaderFidelity, HeaderField, NewBody, NewConnection, NewRequest,
-    NewResponse, RevisionId, TerminalOutcome,
+    NewResponse, RevisionId, StartedExchange, TerminalOutcome,
 };
 
+use super::client::{ClientConn, HalfCloseIo, PendingExchange, SharedTcp};
 use super::writer::CaptureWriter;
 
 pub(super) const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,7 +75,10 @@ impl CaptureBody {
     }
 
     fn full_text(text: &'static str) -> Self {
-        let bytes = Bytes::from_static(text.as_bytes());
+        Self::full_bytes(Bytes::from_static(text.as_bytes()))
+    }
+
+    fn full_bytes(bytes: Bytes) -> Self {
         let len = bytes.len() as u64;
         let (tx, rx) = mpsc::channel(1);
         let _ = tx.try_send(Ok(Frame::data(bytes)));
@@ -181,6 +185,9 @@ pub(crate) struct ServerContext {
     pub(crate) writer: CaptureWriter,
     pub(crate) shutdown_rx: watch::Receiver<bool>,
     pub(crate) drain_guard: mpsc::Sender<()>,
+    /// Hosts explicitly selected for inspection; `None` passes every
+    /// `CONNECT` through opaquely.
+    pub(crate) inspection: Option<Arc<super::intercept::Inspection>>,
 }
 
 /// Runs the TCP accept loop until `shutdown_rx` signals `true`. Drops the
@@ -290,7 +297,9 @@ async fn handle_client_connection(
         Err(_) => return,
     };
 
-    let io = TokioIo::new(stream);
+    let (shared, tcp) = SharedTcp::new(stream);
+    let client = ClientConn::new(tcp);
+    let io = TokioIo::new(HalfCloseIo::new(shared, Arc::clone(&client)));
     // Set once a CONNECT hands this connection to an opaque tunnel, which then
     // owns finishing the connection record.
     let tunneled = Arc::new(AtomicBool::new(false));
@@ -299,11 +308,12 @@ async fn handle_client_connection(
     let service = service_fn(move |req: Request<Incoming>| {
         let req_ctx = Arc::clone(&svc_ctx);
         let req_tunneled = Arc::clone(&svc_tunneled);
-        async move {
-            Ok::<_, std::convert::Infallible>(
-                handle_request(req, conn_id, &req_tunneled, req_ctx).await,
-            )
-        }
+        let req_client = Arc::clone(&client);
+        let method = req.method().clone();
+        let served = serve_request(&client, &method, async move {
+            handle_request(req, conn_id, peer_addr, &req_tunneled, req_ctx, &req_client).await
+        });
+        async move { Ok::<_, std::convert::Infallible>(served.await) }
     });
 
     let mut conn = Box::pin(
@@ -349,11 +359,66 @@ async fn handle_client_connection(
         .await;
 }
 
-struct Target {
-    authority_display: String,
-    connect_host: String,
-    connect_port: u16,
-    origin_path_and_query: String,
+pub(super) struct Target {
+    pub(super) authority_display: String,
+    pub(super) connect_host: String,
+    pub(super) connect_port: u16,
+    pub(super) origin_path_and_query: String,
+}
+
+/// How an exchange reaches its origin.
+pub(super) enum Route<'a> {
+    /// Plain HTTP/1.1 over TCP to the target.
+    Plain,
+    /// An inspected HTTPS host: TLS to the configured loopback origin,
+    /// authenticated against the host's configured roots and name.
+    Tls(&'a super::intercept::InspectedRoute),
+}
+
+/// Upstream byte stream: plain TCP or validated TLS.
+enum UpstreamIo {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl tokio::io::AsyncRead for UpstreamIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for UpstreamIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
 }
 
 enum TargetError {
@@ -446,8 +511,10 @@ pub(super) fn is_self_target(host: &str, port: u16, listener_addr: SocketAddr) -
 async fn handle_request(
     req: Request<Incoming>,
     conn_id: ConnectionId,
+    peer: SocketAddr,
     tunneled: &AtomicBool,
     ctx: Arc<ServerContext>,
+    client: &Arc<ClientConn>,
 ) -> Response<CaptureBody> {
     if *ctx.shutdown_rx.borrow() || ctx.writer.is_failed() {
         return plain_response(
@@ -457,7 +524,7 @@ async fn handle_request(
     }
 
     if *req.method() == Method::CONNECT {
-        return super::tunnel::handle_connect(req, conn_id, tunneled, ctx).await;
+        return super::tunnel::handle_connect(req, conn_id, peer, tunneled, ctx, client).await;
     }
 
     let target = match resolve_target(req.method(), req.uri(), req.headers(), ctx.listener_addr) {
@@ -472,7 +539,19 @@ async fn handle_request(
             return plain_response(StatusCode::BAD_GATEWAY, msg);
         }
     };
+    forward_exchange(req, conn_id, target, Route::Plain, ctx, client).await
+}
 
+/// Records one exchange and forwards it to its origin over `route`,
+/// streaming both bodies through the capture writer.
+pub(super) async fn forward_exchange(
+    req: Request<Incoming>,
+    conn_id: ConnectionId,
+    target: Target,
+    route: Route<'_>,
+    ctx: Arc<ServerContext>,
+    client: &Arc<ClientConn>,
+) -> Response<CaptureBody> {
     let started_instant = Instant::now();
     let started_at_ms = now_ms();
     let method = req.method().clone();
@@ -486,35 +565,102 @@ async fn handle_request(
     };
     let req_has_body = !req.body().is_end_stream() || req_content_length.is_some();
 
-    let started = match ctx
-        .writer
-        .begin_exchange(NewRequest {
-            connection_id: Some(conn_id),
-            stream_id: None,
-            method: method.as_str().to_string(),
-            authority: target.authority_display.clone(),
-            path: target.origin_path_and_query.clone(),
-            protocol_version: format_http_version(req_version),
-            headers: req_headers_raw,
-            fidelity: HeaderFidelity::ParsedFields,
-            started_at_ms,
-            body: req_has_body.then_some(NewBody {
-                capture_layer: BodyCaptureLayer::PostTransferPreContentDecode,
-                expected_len: req_content_length,
-                chunk_limit: None,
-            }),
-        })
-        .await
-    {
-        Ok(started) => started,
-        Err(_) => {
+    let request = NewRequest {
+        connection_id: Some(conn_id),
+        stream_id: None,
+        method: method.as_str().to_string(),
+        authority: target.authority_display.clone(),
+        path: target.origin_path_and_query.clone(),
+        protocol_version: format_http_version(req_version),
+        headers: req_headers_raw,
+        fidelity: HeaderFidelity::ParsedFields,
+        started_at_ms,
+        body: req_has_body.then_some(NewBody {
+            capture_layer: BodyCaptureLayer::PostTransferPreContentDecode,
+            expected_len: req_content_length,
+            chunk_limit: None,
+        }),
+    };
+
+    let work = async {
+        // From the begin on, an exchange whose serving future is dropped
+        // (hyper observed the client end the connection) is recorded as a
+        // client cancellation, even while storage is backpressured.
+        let Some((started, pending)) = PendingExchange::begin(&ctx, request, started_instant).await
+        else {
             return plain_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Capture storage failed; listener stopped accepting traffic.\n",
             );
+        };
+        let response = forward_started(
+            req,
+            started,
+            target,
+            route,
+            Arc::clone(&ctx),
+            started_instant,
+            method,
+            req_has_te,
+            req_content_length,
+            Arc::clone(client),
+        )
+        .await;
+        pending.disarm();
+        response
+    };
+    let response = tokio::select! {
+        biased;
+        response = work => response,
+        // Dropping `work` above records the cancellation.
+        () = client.reset_after_half_close() => {
+            plain_response(StatusCode::BAD_REQUEST, "Client connection reset.\n")
         }
     };
+    response
+}
 
+/// Serves one request of a client connection. The request is marked in
+/// service before hyper polls its future (hyper may read the client's next
+/// bytes, or its EOF, first); a client that half-closed while it was served
+/// gets its response with `Connection: close`. `CONNECT` is excluded: its
+/// connection becomes a tunnel that must see the client's EOF.
+pub(super) fn serve_request<F>(
+    client: &Arc<ClientConn>,
+    method: &Method,
+    serve: F,
+) -> impl Future<Output = Response<CaptureBody>> + use<F>
+where
+    F: Future<Output = Response<CaptureBody>>,
+{
+    let in_service = (*method != Method::CONNECT).then(|| client.begin_request());
+    let client = Arc::clone(client);
+    async move {
+        let mut response = serve.await;
+        drop(in_service);
+        if client.half_closed() {
+            response
+                .headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+        }
+        response
+    }
+}
+
+/// Second half of [`forward_exchange`], run once the exchange is recorded.
+#[allow(clippy::too_many_arguments)]
+async fn forward_started(
+    req: Request<Incoming>,
+    started: StartedExchange,
+    target: Target,
+    route: Route<'_>,
+    ctx: Arc<ServerContext>,
+    started_instant: Instant,
+    method: Method,
+    req_has_te: bool,
+    req_content_length: Option<u64>,
+    client: Arc<ClientConn>,
+) -> Response<CaptureBody> {
     let (req_parts, req_incoming) = req.into_parts();
     let origin_uri: Uri = match target.origin_path_and_query.parse() {
         Ok(uri) => uri,
@@ -536,58 +682,27 @@ async fn handle_request(
         }
     };
 
-    // Connect to upstream origin.
-    let connect_host = target.connect_host.trim_matches(|c| c == '[' || c == ']');
-    let upstream_stream = match tokio::time::timeout(
-        UPSTREAM_CONNECT_TIMEOUT,
-        TcpStream::connect((connect_host, target.connect_port)),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => {
-            let _ = stream.set_nodelay(true);
-            stream
-        }
-        Ok(Err(err)) => {
+    // Connect to the upstream origin (and authenticate it for an inspected host).
+    let upstream_io = match connect_upstream(&target, &route).await {
+        Ok(io) => io,
+        Err(failure) => {
             fail_before_response(
                 &ctx.writer,
                 started.exchange_id,
                 started.request_revision_id,
                 started.request_body_id.is_none(),
                 ErrorCategory::UpstreamConnectFailed,
-                format!(
-                    "could not connect to {}:{}: {err}",
-                    target.connect_host, target.connect_port
-                ),
+                failure.reason,
                 started_instant,
             )
             .await;
-            return plain_response(StatusCode::BAD_GATEWAY, "Upstream connection failed.\n");
-        }
-        Err(_) => {
-            fail_before_response(
-                &ctx.writer,
-                started.exchange_id,
-                started.request_revision_id,
-                started.request_body_id.is_none(),
-                ErrorCategory::UpstreamConnectFailed,
-                format!(
-                    "timed out connecting to {}:{}",
-                    target.connect_host, target.connect_port
-                ),
-                started_instant,
-            )
-            .await;
-            return plain_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "Upstream connection timed out.\n",
-            );
+            return failure.response;
         }
     };
 
     let (mut sender, upstream_conn) = match client_http1::Builder::new()
         .preserve_header_case(true)
-        .handshake(TokioIo::new(upstream_stream))
+        .handshake(TokioIo::new(upstream_io))
         .await
     {
         Ok(pair) => pair,
@@ -628,7 +743,7 @@ async fn handle_request(
         let writer = ctx.writer.clone();
         let rev_id = started.request_revision_id;
         let handle = tokio::spawn(async move {
-            pump_request_body(req_incoming, req_body_id, rev_id, writer, tx).await
+            pump_request_body(req_incoming, req_body_id, rev_id, writer, tx, client).await
         });
         (CaptureBody::streaming(rx, req_content_length), Some(handle))
     } else {
@@ -842,8 +957,35 @@ async fn pump_request_body(
     revision_id: RevisionId,
     writer: CaptureWriter,
     tx: mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
+    client: Arc<ClientConn>,
 ) -> PumpResult {
-    while let Some(frame_res) = incoming.frame().await {
+    // An EOF the client sent while this request is in service is held back
+    // (see `client::HalfCloseIo`). Once held, take every frame hyper already
+    // decoded: the body either ends (a half-close after a complete request)
+    // or it is truncated, and then hyper must see the EOF to report it.
+    let mut eof_released = false;
+    loop {
+        let next = if eof_released {
+            incoming.frame().await
+        } else {
+            tokio::select! {
+                biased;
+                frame = incoming.frame() => frame,
+                () = client.eof_held() => {
+                    match tokio::time::timeout(Duration::ZERO, incoming.frame()).await {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            client.release_eof();
+                            eof_released = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+        let Some(frame_res) = next else {
+            break;
+        };
         if writer.health().is_cancelled() {
             return PumpResult::Cancelled;
         }
@@ -1096,6 +1238,73 @@ async fn pump_response_body(
     drop(tx);
 }
 
+/// Why the upstream could not be reached: the stored reason and the
+/// response the client receives.
+struct UpstreamFailure {
+    reason: String,
+    response: Response<CaptureBody>,
+}
+
+async fn connect_upstream(
+    target: &Target,
+    route: &Route<'_>,
+) -> Result<UpstreamIo, UpstreamFailure> {
+    let connect_host = target.connect_host.trim_matches(|c| c == '[' || c == ']');
+    let tcp = match tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        TcpStream::connect((connect_host, target.connect_port)),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            stream
+        }
+        Ok(Err(err)) => {
+            return Err(UpstreamFailure {
+                reason: format!(
+                    "could not connect to {}:{}: {err}",
+                    target.connect_host, target.connect_port
+                ),
+                response: plain_response(StatusCode::BAD_GATEWAY, "Upstream connection failed.\n"),
+            });
+        }
+        Err(_) => {
+            return Err(UpstreamFailure {
+                reason: format!(
+                    "timed out connecting to {}:{}",
+                    target.connect_host, target.connect_port
+                ),
+                response: plain_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Upstream connection timed out.\n",
+                ),
+            });
+        }
+    };
+    match route {
+        Route::Plain => Ok(UpstreamIo::Plain(tcp)),
+        Route::Tls(inspected) => match inspected.connect_tls(tcp).await {
+            Ok(tls) => Ok(UpstreamIo::Tls(Box::new(tls))),
+            Err(err) => {
+                let body = format!(
+                    "Upstream certificate rejected ({}): {}. The selected host's origin did not pass validation against its configured roots and host name, so this inspected connection is closed.\n",
+                    err.category,
+                    err.category.describe()
+                );
+                let mut response = text_response(StatusCode::BAD_GATEWAY, body);
+                response
+                    .headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+                Err(UpstreamFailure {
+                    reason: err.to_string(),
+                    response,
+                })
+            }
+        },
+    }
+}
+
 pub(super) async fn fail_before_response(
     writer: &CaptureWriter,
     exchange_id: ExchangeId,
@@ -1203,6 +1412,23 @@ pub(super) fn plain_response(status: StatusCode, body: &'static str) -> Response
     resp.headers_mut().insert(
         CONTENT_LENGTH,
         HeaderValue::from_str(&body.len().to_string()).expect("decimal length"),
+    );
+    resp
+}
+
+/// Plain-text response with an owned body.
+pub(super) fn text_response(status: StatusCode, body: String) -> Response<CaptureBody> {
+    let len = body.len();
+    let mut resp = Response::new(CaptureBody::full_bytes(Bytes::from(body)));
+    *resp.status_mut() = status;
+    *resp.version_mut() = Version::HTTP_11;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&len.to_string()).expect("decimal length"),
     );
     resp
 }

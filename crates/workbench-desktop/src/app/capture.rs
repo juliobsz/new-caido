@@ -14,14 +14,15 @@ use super::browse::history_top_row;
 use super::{MONO, WorkbenchView};
 
 impl WorkbenchView {
-    /// Parses the toolbar listener address and starts the explicit loopback
-    /// HTTP/1.1 capture listener off the UI thread.
+    /// Parses the toolbar listener address and the HTTPS inspection
+    /// selection, then starts the explicit loopback HTTP/1.1 capture listener
+    /// off the UI thread. An invalid selection refuses the start.
     pub(super) fn start_capture(&mut self, cx: &mut Context<Self>) {
-        if self.quit_requested {
+        if self.quit_requested || self.inspect_resolving {
             return;
         }
         match CaptureConfig::parse_loopback(&self.listener_addr_input) {
-            Ok(config) => self.start_capture_with(config, cx),
+            Ok(config) => self.start_capture_with_selection(config, cx),
             Err(err) => {
                 self.core.record_listener_error(&err);
                 self.refresh(cx);
@@ -162,12 +163,21 @@ impl WorkbenchView {
         let Some(request) = browse.session.live_refresh_request(&updated_ids) else {
             return;
         };
+        let recheck_selection = browse.selection.filter(|id| {
+            self.history_filter != browse::HistoryFilter::default()
+                && self.pending_updated_ids.contains(id)
+        });
         self.live_refresh_needed = false;
         self.pending_updated_ids.clear();
-        self.spawn_live_refresh(request, cx);
+        self.spawn_live_refresh(request, recheck_selection, cx);
     }
 
-    fn spawn_live_refresh(&mut self, request: LiveRefreshRequest, cx: &mut Context<Self>) {
+    fn spawn_live_refresh(
+        &mut self,
+        request: LiveRefreshRequest,
+        recheck_selection: Option<workbench_core::ExchangeId>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(browse) = self.browse.as_ref() else {
             return;
         };
@@ -191,6 +201,11 @@ impl WorkbenchView {
                 let prev_top = history_top_row(&this.list_scroll);
                 let (accepted, outcome) = browse.session.accept_live_refresh(request, result);
                 if accepted == browse::Accepted::Applied {
+                    if outcome.requery {
+                        this.requery_filtered_history(cx);
+                        cx.notify();
+                        return;
+                    }
                     if outcome.prepended > 0 && prev_top > 0 {
                         // Keep a user who scrolled away anchored on the same rows.
                         this.list_scroll.scroll_to_item_strict(
@@ -198,7 +213,12 @@ impl WorkbenchView {
                             ScrollStrategy::Top,
                         );
                     }
-                    if outcome.updated_selected
+                    if (recheck_selection.is_some() && recheck_selection == browse.selection)
+                        || (outcome.updated_selected
+                            && this.history_filter != browse::HistoryFilter::default())
+                    {
+                        this.check_filtered_selection(cx);
+                    } else if outcome.updated_selected
                         && let Some(detail_req) = browse.session.refresh_selected_detail()
                     {
                         this.spawn_detail(detail_req, cx);
@@ -225,7 +245,7 @@ impl WorkbenchView {
         let addr_focused = self.listener_addr_focus.is_focused(window);
         let btn_focused = self.listener_btn_focus.is_focused(window);
         let listener = &self.snapshot.listener;
-        let editable = listener.is_stopped();
+        let editable = listener.is_stopped() && !self.inspect_resolving;
         let project_open = matches!(self.snapshot.project, workbench_core::ProjectState::Open(_));
 
         let addr_display = if addr_focused && editable {
@@ -235,6 +255,11 @@ impl WorkbenchView {
         };
 
         let (btn_text, btn_label, btn_border) = match listener {
+            ListenerState::Stopped if self.inspect_resolving => (
+                "Starting…",
+                "Reading the upstream root CA file before starting capture",
+                rgb(0xf9e2af),
+            ),
             ListenerState::Stopped => (
                 "Start capture",
                 "Start HTTP/1.1 loopback capture (Ctrl+Shift+C)",
@@ -291,7 +316,7 @@ impl WorkbenchView {
                     .key_context("ListenerAddr")
                     .track_focus(&self.listener_addr_focus)
                     .on_key_down(cx.listener(|this, e: &KeyDownEvent, _w, cx| {
-                        if !this.core.listener_state().is_stopped() {
+                        if !this.core.listener_state().is_stopped() || this.inspect_resolving {
                             return;
                         }
                         let m = &e.keystroke.modifiers;
@@ -381,7 +406,7 @@ impl WorkbenchView {
     }
 
     pub(super) fn listener_addr_backspace(&mut self, cx: &mut Context<Self>) {
-        if self.core.listener_state().is_stopped() {
+        if self.core.listener_state().is_stopped() && !self.inspect_resolving {
             self.listener_addr_input.pop();
             cx.notify();
         }

@@ -9,6 +9,7 @@
 pub mod browse;
 pub mod capture;
 pub mod fixture;
+pub mod https_fixture;
 pub mod project;
 pub mod trust;
 
@@ -24,7 +25,10 @@ pub use capture::{
     CaptureConfig, CaptureError, CaptureEvent, CaptureSessionInfo, CaptureStartJob,
     CaptureStartOutcome, CaptureStopJob, CaptureStopOutcome, CaptureStopReport, CaptureWake,
     DEFAULT_DRAIN_TIMEOUT, DEFAULT_LISTEN_ADDR, DEFAULT_MAX_QUEUED_BYTES,
-    DEFAULT_MAX_QUEUED_MESSAGES, DEFAULT_STORAGE_STALL_TIMEOUT, StopCause,
+    DEFAULT_MAX_QUEUED_MESSAGES, DEFAULT_STORAGE_STALL_TIMEOUT, INSPECTED_PROTOCOL,
+    InspectionConfigError, InspectionTarget, MAX_UPSTREAM_ROOTS_FILE_BYTES, StopCause,
+    UPSTREAM_TLS_HANDSHAKE_TIMEOUT, UpstreamRoots, UpstreamRootsError, UpstreamTlsConnector,
+    UpstreamTlsError, UpstreamTrustCategory,
 };
 pub use project::{
     ActiveRecordsFinish, BodyAppendResult, BodyCaptureLayer, BodyChunkMeta, BodyCompleteness,
@@ -606,6 +610,15 @@ impl WorkbenchCore {
         self.status_line = msg;
     }
 
+    /// `host:port` of each HTTPS host the running session inspects; empty
+    /// when no session runs or every tunnel passes through opaquely.
+    pub fn inspected_hosts(&self) -> Vec<String> {
+        self.capture
+            .as_ref()
+            .map(|c| c.info().inspected_hosts)
+            .unwrap_or_default()
+    }
+
     /// Report of the most recently stopped capture session, if any.
     pub fn last_stop_report(&self) -> Option<&CaptureStopReport> {
         self.last_stop.as_ref()
@@ -984,6 +997,7 @@ impl WorkbenchCore {
             session_id,
             config,
             project,
+            credential_store: Arc::clone(&self.credential_store),
         })
     }
 
@@ -1907,3 +1921,5 @@ mod tests {
         );
     }
 }
+
+mod history_filter;
