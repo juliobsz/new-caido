@@ -387,7 +387,7 @@ impl WorkbenchView {
 
 fn search_button(id: &'static str, text: &'static str) -> Button {
     Button::new(id)
-        .tab_index(6)
+        .tab_index(9)
         .accessibility_label(text)
         .px_1()
         .border_1()

@@ -4,6 +4,8 @@
 
 mod browse;
 mod capture;
+mod inspect;
+mod inspect_smoke;
 mod message_search;
 #[cfg(test)]
 mod tests;
@@ -41,6 +43,7 @@ actions!(
         SearchBackspace,
         PasteMessageSearch,
         ListenerAddrBackspace,
+        InspectBackspace,
         ToggleCapture,
         NewProject,
         OpenProject,
@@ -93,6 +96,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("backspace", FilterBackspace, Some("Filter")),
         KeyBinding::new("backspace", ListenerAddrBackspace, Some("ListenerAddr")),
         KeyBinding::new("enter", ToggleCapture, Some("ListenerAddr")),
+        KeyBinding::new("backspace", InspectBackspace, Some("InspectInput")),
+        KeyBinding::new("enter", ToggleCapture, Some("InspectInput")),
         KeyBinding::new("enter", ToggleCapture, Some("ListenerButton")),
         KeyBinding::new("space", ToggleCapture, Some("ListenerButton")),
         KeyBinding::new("ctrl-shift-c", ToggleCapture, None),
@@ -127,6 +132,11 @@ pub struct WorkbenchView {
     snapshot: WorkbenchSnapshot,
     listener_addr_focus: FocusHandle,
     listener_btn_focus: FocusHandle,
+    /// HTTPS inspection selection inputs, between the listener address and
+    /// the Start button in the Tab order.
+    inspect_host_focus: FocusHandle,
+    inspect_upstream_focus: FocusHandle,
+    inspect_roots_focus: FocusHandle,
     filter_focus: FocusHandle,
     /// Retry button of the history failure banner, between the filter and
     /// the history in the Tab order while a page read has failed.
@@ -135,6 +145,14 @@ pub struct WorkbenchView {
     detail_focus: FocusHandle,
     /// Editable loopback bind address (`127.0.0.1:8080`, `[::1]:8080`, etc.).
     listener_addr_input: String,
+    /// Explicit HTTPS host selection applied at the next start.
+    inspect_form: inspect::InspectForm,
+    /// Why the last start was refused because of the selection.
+    inspect_error: Option<String>,
+    /// Selection the running session was started with.
+    inspect_selected: Option<inspect::InspectIndicator>,
+    /// The roots file is being read before a start.
+    inspect_resolving: bool,
     /// Foreground watcher waking on committed capture events.
     capture_wake_task: Option<Task<()>>,
     /// Coalesced live history refresh state.
@@ -182,6 +200,8 @@ pub enum CaptureSmoke {
     Exchange,
     /// `--smoke-interrupt`: Stop the listener mid-stream (M2.2).
     Interrupt,
+    /// `--smoke-inspect`: inspect an explicitly selected local HTTPS host (M3.2).
+    Inspect,
 }
 
 impl WorkbenchView {
@@ -243,11 +263,14 @@ impl WorkbenchView {
         let snapshot = core.snapshot();
         // Keep `retry_focus` immediately before `history_focus` in Tab order.
         let listener_addr_focus = cx.focus_handle().tab_index(0).tab_stop(true);
-        let listener_btn_focus = cx.focus_handle().tab_index(1).tab_stop(true);
-        let filter_focus = cx.focus_handle().tab_index(2).tab_stop(true);
-        let retry_focus = cx.focus_handle().tab_index(3).tab_stop(true);
-        let history_focus = cx.focus_handle().tab_index(4).tab_stop(true);
-        let detail_focus = cx.focus_handle().tab_index(5).tab_stop(true);
+        let inspect_host_focus = cx.focus_handle().tab_index(1).tab_stop(true);
+        let inspect_upstream_focus = cx.focus_handle().tab_index(2).tab_stop(true);
+        let inspect_roots_focus = cx.focus_handle().tab_index(3).tab_stop(true);
+        let listener_btn_focus = cx.focus_handle().tab_index(4).tab_stop(true);
+        let filter_focus = cx.focus_handle().tab_index(5).tab_stop(true);
+        let retry_focus = cx.focus_handle().tab_index(6).tab_stop(true);
+        let history_focus = cx.focus_handle().tab_index(7).tab_stop(true);
+        let detail_focus = cx.focus_handle().tab_index(8).tab_stop(true);
         window.focus(&history_focus, cx);
 
         let mut this = Self {
@@ -255,11 +278,18 @@ impl WorkbenchView {
             snapshot,
             listener_addr_focus,
             listener_btn_focus,
+            inspect_host_focus,
+            inspect_upstream_focus,
+            inspect_roots_focus,
             filter_focus,
             retry_focus,
             history_focus,
             detail_focus,
             listener_addr_input: DEFAULT_LISTEN_ADDR.to_string(),
+            inspect_form: inspect::InspectForm::default(),
+            inspect_error: None,
+            inspect_selected: None,
+            inspect_resolving: false,
             capture_wake_task: None,
             live_refresh_needed: false,
             pending_updated_ids: HashSet::new(),
@@ -553,6 +583,7 @@ impl Render for WorkbenchView {
             self.snapshot.status_line
         );
         let listener_controls = self.render_listener_controls(window, cx);
+        let inspect_controls = self.render_inspect_controls(window, cx);
         let listener_error = self.render_listener_error();
         let trust_button = self.render_trust_toolbar_button(cx);
         let trust_alert = self.render_trust_alert(cx);
@@ -652,6 +683,7 @@ impl Render for WorkbenchView {
                         _ => format!("{} exchanges", self.snapshot.exchange_count),
                     })),
             )
+            .child(inspect_controls)
             .children(listener_error)
             .children(trust_alert)
             .children(trust_panel)
@@ -923,6 +955,10 @@ impl Render for WorkbenchView {
                                             }
                                             CaptureSmoke::Interrupt => {
                                                 capture::smoke_interrupt(view.clone(), cx).await
+                                            }
+                                            CaptureSmoke::Inspect => {
+                                                inspect_smoke::smoke_inspect(view.clone(), cx)
+                                                    .await
                                             }
                                             CaptureSmoke::Off => {
                                                 browse::smoke_browse(view.clone(), row, cx).await

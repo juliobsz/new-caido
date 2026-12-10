@@ -21,9 +21,12 @@
 #[cfg(any(test, feature = "test-faults"))]
 mod faults;
 mod http1;
+mod inspect;
+mod intercept;
 #[cfg(test)]
 mod tests;
 mod tunnel;
+mod upstream_tls;
 mod writer;
 
 use std::fmt;
@@ -38,10 +41,17 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::project::{Project, ProjectId};
+use crate::trust::{CredentialStore, TrustStatus, evaluate_trust_status};
 
 #[cfg(any(test, feature = "test-faults"))]
 pub use faults::StorageFaults;
+pub use inspect::{InspectionConfigError, InspectionTarget, MAX_UPSTREAM_ROOTS_FILE_BYTES};
+pub use intercept::INSPECTED_PROTOCOL;
 pub(crate) use tunnel::CONNECT_METHOD;
+pub use upstream_tls::{
+    UPSTREAM_TLS_HANDSHAKE_TIMEOUT, UpstreamRoots, UpstreamRootsError, UpstreamTlsConnector,
+    UpstreamTlsError, UpstreamTrustCategory,
+};
 pub use writer::CaptureEvent;
 use writer::{CaptureEventBus, SessionHealth, WriterSettings, WriterThread};
 
@@ -71,6 +81,9 @@ pub struct CaptureConfig {
     /// Period without any writer progress after which a capture task waiting
     /// for queue capacity fails the session as a storage stall.
     pub storage_stall_timeout: Duration,
+    /// HTTPS hosts explicitly selected for inspection. Every other `CONNECT`
+    /// tunnel passes through opaquely. Empty by default.
+    pub inspect: Vec<InspectionTarget>,
     /// Injected storage faults (tests only).
     #[cfg(any(test, feature = "test-faults"))]
     pub faults: Option<StorageFaults>,
@@ -92,6 +105,7 @@ impl CaptureConfig {
             max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             storage_stall_timeout: DEFAULT_STORAGE_STALL_TIMEOUT,
+            inspect: Vec::new(),
             #[cfg(any(test, feature = "test-faults"))]
             faults: None,
         }
@@ -151,6 +165,19 @@ impl CaptureConfig {
                 addr: self.bind_addr,
             });
         }
+        inspect::validate_selection(&self.inspect).map_err(CaptureError::Inspection)?;
+        if let Some(target) = self
+            .inspect
+            .iter()
+            .find(|t| self.bind_addr.port() != 0 && t.upstream_addr() == self.bind_addr)
+        {
+            return Err(CaptureError::Inspection(
+                InspectionConfigError::InvalidUpstream {
+                    input: target.upstream_addr().to_string(),
+                    reason: "the upstream origin cannot be the capture listener itself".to_string(),
+                },
+            ));
+        }
         Ok(())
     }
 }
@@ -161,6 +188,9 @@ pub struct CaptureSessionInfo {
     pub session_id: u64,
     pub project_id: ProjectId,
     pub bind_addr: SocketAddr,
+    /// `host:port` of each HTTPS host selected for inspection, in selection
+    /// order. Empty when every tunnel passes through opaquely.
+    pub inspected_hosts: Vec<String>,
 }
 
 /// Why a capture session is ending; recorded on every exchange it cuts off.
@@ -261,6 +291,12 @@ pub enum CaptureError {
     RuntimeInit {
         source: io::Error,
     },
+    /// The HTTPS inspection selection is invalid.
+    Inspection(InspectionConfigError),
+    /// Inspection was selected but the project CA cannot issue certificates.
+    InspectionCaUnavailable {
+        reason: String,
+    },
 }
 
 impl fmt::Display for CaptureError {
@@ -310,6 +346,11 @@ impl fmt::Display for CaptureError {
             Self::RuntimeInit { source } => {
                 write!(f, "Could not start the capture runtime: {source}.")
             }
+            Self::Inspection(err) => write!(f, "{err}"),
+            Self::InspectionCaUnavailable { reason } => write!(
+                f,
+                "Cannot inspect the selected HTTPS host: {reason}. Clear the selection to pass all HTTPS through opaquely."
+            ),
         }
     }
 }
@@ -346,6 +387,7 @@ pub(crate) struct ActiveCapture {
     session_id: u64,
     project_id: ProjectId,
     bind_addr: SocketAddr,
+    inspected_hosts: Vec<String>,
     drain_timeout: Duration,
     shutdown_tx: watch::Sender<bool>,
     events: Arc<CaptureEventBus>,
@@ -372,6 +414,7 @@ impl ActiveCapture {
             session_id: self.session_id,
             project_id: self.project_id.clone(),
             bind_addr: self.bind_addr,
+            inspected_hosts: self.inspected_hosts.clone(),
         }
     }
 
@@ -455,6 +498,8 @@ pub struct CaptureStartJob {
     pub(crate) session_id: u64,
     pub(crate) config: CaptureConfig,
     pub(crate) project: Project,
+    /// Source of the project CA private key when hosts are selected.
+    pub(crate) credential_store: Arc<dyn CredentialStore>,
 }
 
 impl CaptureStartJob {
@@ -463,6 +508,7 @@ impl CaptureStartJob {
             session_id,
             config,
             project,
+            credential_store,
         } = self;
         let project_id = project.info().id.clone();
 
@@ -472,6 +518,20 @@ impl CaptureStartJob {
                 result: Err((project, err)),
             };
         }
+
+        let inspection = if config.inspect.is_empty() {
+            None
+        } else {
+            match prepare_inspection(&project, &config, credential_store.as_ref()) {
+                Ok(inspection) => Some(Arc::new(inspection)),
+                Err(reason) => {
+                    return CaptureStartOutcome {
+                        session_id,
+                        result: Err((project, CaptureError::InspectionCaUnavailable { reason })),
+                    };
+                }
+            }
+        };
 
         let runtime = match RuntimeBuilder::new_multi_thread()
             .worker_threads(2)
@@ -562,6 +622,7 @@ impl CaptureStartJob {
             writer,
             shutdown_rx,
             drain_guard,
+            inspection,
         });
         let accept_handle = runtime.spawn(http1::run_accept_loop(
             listener,
@@ -576,6 +637,11 @@ impl CaptureStartJob {
                 session_id,
                 project_id,
                 bind_addr,
+                inspected_hosts: config
+                    .inspect
+                    .iter()
+                    .map(InspectionTarget::authority)
+                    .collect(),
                 drain_timeout: config.drain_timeout,
                 shutdown_tx,
                 events,
@@ -587,6 +653,29 @@ impl CaptureStartJob {
             }),
         }
     }
+}
+
+/// Loads the project CA and its protected private key and issues the
+/// session's inspection leaves. The key is held only for issuance.
+fn prepare_inspection(
+    project: &Project,
+    config: &CaptureConfig,
+    store: &dyn CredentialStore,
+) -> Result<intercept::Inspection, String> {
+    let identity = project
+        .read_ca_identity()
+        .map_err(|_| "the project CA record could not be read".to_string())?
+        .ok_or_else(|| {
+            "this project has no local CA yet; create it in the Trust panel and trust it in the disposable test browser profile".to_string()
+        })?;
+    match evaluate_trust_status(Some(&identity), store) {
+        TrustStatus::Ready { .. } => {}
+        other => return Err(other.detail_message()),
+    }
+    let key = store
+        .get(&identity.credential_ref)
+        .map_err(|err| format!("the project CA private key is unavailable ({:?})", err.kind))?;
+    intercept::Inspection::prepare(&config.inspect, &identity, &key)
 }
 
 /// Result of [`CaptureStartJob::run`], applied by

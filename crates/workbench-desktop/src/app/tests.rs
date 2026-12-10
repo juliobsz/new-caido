@@ -2333,3 +2333,389 @@ async fn message_search_navigates_raw_and_decoded_body_matches(cx: &mut TestAppC
     })
     .await;
 }
+
+// --- Selected-host HTTPS inspection form (M3.2) -------------------------------
+
+/// A loopback port that was free a moment ago.
+fn free_loopback_addr() -> std::net::SocketAddr {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.local_addr().unwrap()
+}
+
+async fn open_settled(
+    cx: &mut TestAppContext,
+    fixture: &Fixture,
+) -> (AnyWindowHandle, Entity<WorkbenchView>) {
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.complete())
+    })
+    .await;
+    (handle, view)
+}
+
+fn inspect_value(handle: AnyWindowHandle, cx: &mut TestAppContext, id: &'static str) -> String {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let input = window.find(id);
+        assert_eq!(input.role(), Some(Role::TextInput));
+        input.value().unwrap_or_default().to_string()
+    })
+    .unwrap()
+}
+
+/// With no selection the running listener states that every HTTPS tunnel
+/// passes through, the session inspects nothing, and the selection inputs
+/// accept typing only while the listener is stopped.
+#[gpui_kit::test]
+async fn desktop_inspect_default_passes_all_https_through_and_locks_inputs(
+    cx: &mut TestAppContext,
+) {
+    let fixture = empty_project("inspect-default");
+    let (handle, view) = open_settled(cx, &fixture).await;
+
+    // Stopped: the three labelled inputs are visible and editable by keyboard.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for (id, label, placeholder) in [
+            (
+                "inspect-host",
+                "Inspect HTTPS host",
+                "app.example.test:8443",
+            ),
+            ("inspect-upstream", "Local origin", "127.0.0.1:8443"),
+            (
+                "inspect-roots",
+                "Upstream root CA (PEM path)",
+                super::inspect::ROOTS_PLACEHOLDER,
+            ),
+        ] {
+            let input = window.find(id);
+            assert_eq!(input.role(), Some(Role::TextInput));
+            assert_eq!(input.label(), Some(label));
+            assert_eq!(input.placeholder(), Some(placeholder));
+            assert!(input.visible());
+        }
+        assert!(window.try_find("inspect-status").is_none());
+        window.click("inspect-host", cx);
+    })
+    .unwrap();
+    for key in ["a", "p", "p", "x"] {
+        press(handle, cx, key);
+    }
+    press(handle, cx, "backspace");
+    assert_eq!(inspect_value(handle, cx, "inspect-host"), "app");
+    // Tab moves on to the local origin field, then the roots field.
+    press(handle, cx, "tab");
+    press(handle, cx, "q");
+    press(handle, cx, "tab");
+    press(handle, cx, "r");
+    assert_eq!(inspect_value(handle, cx, "inspect-upstream"), "q");
+    assert_eq!(inspect_value(handle, cx, "inspect-roots"), "r");
+    view.update(cx, |this, cx| {
+        this.inspect_form = super::inspect::InspectForm::default();
+        this.listener_addr_input = "127.0.0.1:0".to_string();
+        cx.notify();
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("listener-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_listening()
+    })
+    .await;
+    assert!(view.read_with(cx, |this, _| this.core.inspected_hosts().is_empty()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let status = window.find("inspect-status");
+        assert_eq!(status.role(), Some(Role::Status));
+        assert_eq!(status.label(), Some("HTTPS: pass-through only"));
+        assert!(status.visible());
+        assert!(window.try_find("inspect-roots-file").is_none());
+        assert!(
+            window
+                .find("inspect-host")
+                .label()
+                .is_some_and(|l| l.contains("read-only"))
+        );
+        window.click("inspect-host", cx);
+    })
+    .unwrap();
+
+    // Listening: typing and Backspace leave every field unchanged.
+    press(handle, cx, "z");
+    press(handle, cx, "backspace");
+    assert_eq!(inspect_value(handle, cx, "inspect-host"), "");
+    press(handle, cx, "tab");
+    press(handle, cx, "z");
+    assert_eq!(inspect_value(handle, cx, "inspect-upstream"), "");
+    assert_eq!(
+        view.read_with(cx, |this, _| this.inspect_form.clone()),
+        super::inspect::InspectForm::default()
+    );
+
+    let bind_addr = view.read_with(cx, |this, _| {
+        this.core.listener_state().bind_addr().unwrap()
+    });
+    cx.update_window(handle, |_, window, cx| window.click("listener-toggle", cx))
+        .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+    assert!(super::capture::check_test_rebind(bind_addr).is_ok());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("inspect-status").is_none());
+    })
+    .unwrap();
+    // Stopped again: Ctrl+Shift+L then Tab reaches the host field, which is
+    // editable once more.
+    press(handle, cx, "ctrl-shift-l");
+    press(handle, cx, "tab");
+    press(handle, cx, "m");
+    assert_eq!(inspect_value(handle, cx, "inspect-host"), "m");
+}
+
+/// An invalid or partially filled selection refuses the start: the reason is
+/// in the listener alert and inline under the form, the listener stays
+/// stopped, and the port is never bound.
+#[gpui_kit::test]
+async fn desktop_inspect_invalid_selection_refuses_start_without_binding(cx: &mut TestAppContext) {
+    let fixture = empty_project("inspect-invalid");
+    let (handle, view) = open_settled(cx, &fixture).await;
+    let missing_roots = fixture
+        .dir
+        .join("missing-roots.pem")
+        .to_string_lossy()
+        .into_owned();
+
+    for (host, upstream, roots, expected) in [
+        (
+            "example.com:443",
+            "127.0.0.1:8443",
+            missing_roots.as_str(),
+            "only local development hosts can be inspected",
+        ),
+        (
+            "app.m32.test",
+            "127.0.0.1:8443",
+            missing_roots.as_str(),
+            "an explicit port is required",
+        ),
+        (
+            "app.m32.test:8443",
+            "192.168.1.2:8443",
+            missing_roots.as_str(),
+            "the origin must listen on a loopback address",
+        ),
+        (
+            "app.m32.test:8443",
+            "",
+            "",
+            "enter the loopback ip:port your local origin listens on",
+        ),
+        ("", "127.0.0.1:8443", "", "enter the host:port to inspect"),
+        (
+            "app.m32.test:8443",
+            "127.0.0.1:8443",
+            "",
+            "enter the path of the PEM file",
+        ),
+        (
+            "app.m32.test:8443",
+            "127.0.0.1:8443",
+            missing_roots.as_str(),
+            "cannot read 'missing-roots.pem'",
+        ),
+    ] {
+        let addr = free_loopback_addr();
+        view.update(cx, |this, cx| {
+            this.inspect_form = super::inspect::InspectForm {
+                host: host.into(),
+                upstream: upstream.into(),
+                roots: roots.into(),
+            };
+            this.inspect_error = None;
+            this.listener_addr_input = addr.to_string();
+            cx.notify();
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("listener-toggle", cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, WAIT, |_, cx| {
+            let this = view.read(cx);
+            !this.inspect_resolving && this.inspect_error.is_some()
+        })
+        .await;
+        cx.run_until_parked();
+
+        assert!(view.read_with(cx, |this, _| this.core.listener_state().is_stopped()));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let alert = window.find("listener-error");
+            assert_eq!(alert.role(), Some(Role::Alert));
+            assert!(
+                alert.label().is_some_and(|l| l.contains(expected)),
+                "{host:?}/{upstream:?}: {:?}",
+                alert.label()
+            );
+            let inline = window.find("inspect-error");
+            assert_eq!(inline.role(), Some(Role::Alert));
+            assert!(inline.label().is_some_and(|l| l.contains(expected)));
+            assert_eq!(
+                window.find("listener-status").label(),
+                Some("Listener stopped")
+            );
+            assert!(window.try_find("inspect-status").is_none());
+        })
+        .unwrap();
+        std::net::TcpListener::bind(addr)
+            .unwrap_or_else(|e| panic!("{addr} must stay unbound after a refused start: {e}"));
+    }
+
+    // Editing the selection clears the inline error; clearing every field
+    // starts plain pass-through capture and clears the alert.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("inspect-roots", cx);
+    })
+    .unwrap();
+    press(handle, cx, "backspace");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("inspect-error").is_none());
+    })
+    .unwrap();
+    view.update(cx, |this, cx| {
+        this.inspect_form = super::inspect::InspectForm::default();
+        this.listener_addr_input = "127.0.0.1:0".to_string();
+        cx.notify();
+    });
+    press(handle, cx, "ctrl-shift-c");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_listening()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("listener-error").is_none());
+        assert_eq!(
+            window.find("inspect-status").label(),
+            Some("HTTPS: pass-through only")
+        );
+    })
+    .unwrap();
+    press(handle, cx, "ctrl-shift-c");
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+}
+
+/// A complete, valid selection starts an inspecting session whose indicator
+/// names the selected host, its local origin and the roots file name (never
+/// its contents), and the running session reports the same inspected host.
+///
+/// Uses the project CA exported through the trust panel as the upstream roots file.
+#[gpui_kit::test]
+async fn desktop_inspect_valid_selection_shows_inspecting_indicator(cx: &mut TestAppContext) {
+    let fixture = empty_project("inspect-valid");
+    let store = std::sync::Arc::new(workbench_core::MemoryCredentialStore::with_backend_name(
+        "Test desktop store",
+    ));
+    let (handle, view) = open_with_store(cx, &fixture.path, store);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.project_info().is_some() && !view.read(cx).core.project_busy()
+    })
+    .await;
+
+    // Inspection needs a Ready project CA; its public certificate doubles as
+    // a well-formed upstream root for this selection.
+    press(handle, cx, "ctrl-shift-t");
+    cx.update_window(handle, |_, window, cx| window.click("trust-create", cx))
+        .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        matches!(
+            view.read(cx).core.trust_status(),
+            workbench_core::TrustStatus::Ready { .. }
+        ) && !view.read(cx).core.trust_busy()
+    })
+    .await;
+    let roots_path = fixture.dir.join("origin-roots.pem");
+    view.update(cx, |this, cx| {
+        this.export_ca_cert_to(&roots_path, workbench_core::ExportFormat::Pem, cx);
+    });
+    cx.wait_for(handle, WAIT, |_, _| roots_path.exists()).await;
+    let roots_pem = std::fs::read_to_string(&roots_path).unwrap();
+
+    view.update(cx, |this, cx| {
+        this.inspect_form = super::inspect::InspectForm {
+            host: "App.M32.Test:8443".into(),
+            upstream: "127.0.0.1:8443".into(),
+            roots: roots_path.to_string_lossy().into_owned(),
+        };
+        this.listener_addr_input = "127.0.0.1:0".to_string();
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("listener-toggle", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        this.core.listener_state().is_listening() || this.core.listener_error().is_some()
+    })
+    .await;
+    assert_eq!(
+        view.read_with(cx, |this, _| this.core.listener_error().map(str::to_string)),
+        None
+    );
+    assert_eq!(
+        view.read_with(cx, |this, _| this.core.inspected_hosts()),
+        vec!["app.m32.test:8443".to_string()]
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let status = window.find("inspect-status");
+        assert_eq!(status.role(), Some(Role::Status));
+        assert_eq!(
+            status.label(),
+            Some(
+                "Inspecting HTTPS: app.m32.test:8443 → 127.0.0.1:8443 · all other HTTPS passes through"
+            )
+        );
+        let roots = window.find("inspect-roots-file");
+        assert_eq!(roots.label(), Some("Upstream roots: origin-roots.pem"));
+        let pem_body_line = roots_pem.lines().nth(1).unwrap_or_default();
+        for id in ["inspect-status", "inspect-roots-file"] {
+            let label = window.find(id).label().unwrap_or_default().to_string();
+            assert!(!label.contains("BEGIN CERTIFICATE"));
+            assert!(pem_body_line.is_empty() || !label.contains(pem_body_line));
+        }
+        assert!(
+            window
+                .find("inspect-host")
+                .label()
+                .is_some_and(|l| l.contains("read-only"))
+        );
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| window.click("listener-toggle", cx))
+        .unwrap();
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx).core.listener_state().is_stopped()
+    })
+    .await;
+    assert!(view.read_with(cx, |this, _| this.core.inspected_hosts().is_empty()));
+}

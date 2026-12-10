@@ -70,6 +70,10 @@ where
                 smoke_launch = true;
                 smoke_capture = crate::app::CaptureSmoke::Interrupt;
             }
+            "--smoke-inspect" => {
+                smoke_launch = true;
+                smoke_capture = crate::app::CaptureSmoke::Inspect;
+            }
             "--smoke-trust" => {
                 smoke_launch = true;
                 smoke_trust_mode = Some("full");
@@ -151,7 +155,7 @@ where
 }
 
 fn usage() -> &'static str {
-    "Usage: workbench-desktop [--create <path> | --open <path>] [--smoke-launch [--smoke-row <n>] [--smoke-capture | --smoke-interrupt | --smoke-trust | --smoke-trust-reopen | --smoke-trust-missing]] [--help]\n\n\
+    "Usage: workbench-desktop [--create <path> | --open <path>] [--smoke-launch [--smoke-row <n>] [--smoke-capture | --smoke-interrupt | --smoke-inspect | --smoke-trust | --smoke-trust-reopen | --smoke-trust-missing]] [--help]\n\n\
      Options:\n  \
      --create <path>           Create a new project at <path> and open it.\n  \
      --open <path>             Open the existing project at <path>.\n  \
@@ -163,6 +167,10 @@ fn usage() -> &'static str {
      --smoke-interrupt         With --create or --open, Stop the listener while a local exchange is\n                            \
      streaming; verify the row turns interrupted, the unclean drain is shown and the port\n                            \
      is released, and quit.\n  \
+     --smoke-inspect           With --create and --smoke-trust-memory, create the project CA, select\n                            \
+     one owned local HTTPS host in the inspection form, capture it through an explicitly\n                            \
+     proxied client, pass another origin through opaquely, show an unknown_issuer\n                            \
+     upstream rejection, and quit. Uses only loopback origins.\n  \
      --smoke-trust             With --create or --open, create a local project CA, export and verify\n                            \
      its public PEM, regenerate explicitly, and quit.\n  \
      --smoke-trust-reopen      With --open, verify the reopened project CA loads Ready.\n  \
