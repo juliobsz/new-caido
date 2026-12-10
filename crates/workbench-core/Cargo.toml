@@ -22,6 +22,8 @@ http-body = "1.1.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", default-features = false, features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+# Shared client socket: write half-close and reset probing (`capture::client`).
+socket2 = "0.6.5"
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
 
 # Local project CA identity, fingerprint and certificate validation (M3.1).

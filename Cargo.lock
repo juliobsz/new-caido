@@ -8940,6 +8940,7 @@ dependencies = [
  "secret-service",
  "security-framework",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "windows-sys 0.61.2",

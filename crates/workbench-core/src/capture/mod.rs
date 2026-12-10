@@ -18,6 +18,7 @@
 //! admission stops at once, active streams are cancelled, and the failure is
 //! held in memory so it stays visible even if the database cannot record it.
 
+mod client;
 #[cfg(any(test, feature = "test-faults"))]
 mod faults;
 mod http1;
