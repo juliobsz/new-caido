@@ -110,6 +110,12 @@ CREATE TABLE project_ca (
 pub struct ProjectId(String);
 
 impl ProjectId {
+    /// Fixed identity for unit tests that need one without a project file.
+    #[cfg(test)]
+    pub(crate) fn for_tests(hex32: &str) -> Self {
+        Self(hex32.to_string())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

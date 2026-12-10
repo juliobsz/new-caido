@@ -14,14 +14,15 @@ use super::browse::history_top_row;
 use super::{MONO, WorkbenchView};
 
 impl WorkbenchView {
-    /// Parses the toolbar listener address and starts the explicit loopback
-    /// HTTP/1.1 capture listener off the UI thread.
+    /// Parses the toolbar listener address and the HTTPS inspection
+    /// selection, then starts the explicit loopback HTTP/1.1 capture listener
+    /// off the UI thread. An invalid selection refuses the start.
     pub(super) fn start_capture(&mut self, cx: &mut Context<Self>) {
-        if self.quit_requested {
+        if self.quit_requested || self.inspect_resolving {
             return;
         }
         match CaptureConfig::parse_loopback(&self.listener_addr_input) {
-            Ok(config) => self.start_capture_with(config, cx),
+            Ok(config) => self.start_capture_with_selection(config, cx),
             Err(err) => {
                 self.core.record_listener_error(&err);
                 self.refresh(cx);
@@ -244,7 +245,7 @@ impl WorkbenchView {
         let addr_focused = self.listener_addr_focus.is_focused(window);
         let btn_focused = self.listener_btn_focus.is_focused(window);
         let listener = &self.snapshot.listener;
-        let editable = listener.is_stopped();
+        let editable = listener.is_stopped() && !self.inspect_resolving;
         let project_open = matches!(self.snapshot.project, workbench_core::ProjectState::Open(_));
 
         let addr_display = if addr_focused && editable {
@@ -254,6 +255,11 @@ impl WorkbenchView {
         };
 
         let (btn_text, btn_label, btn_border) = match listener {
+            ListenerState::Stopped if self.inspect_resolving => (
+                "Starting…",
+                "Reading the upstream root CA file before starting capture",
+                rgb(0xf9e2af),
+            ),
             ListenerState::Stopped => (
                 "Start capture",
                 "Start HTTP/1.1 loopback capture (Ctrl+Shift+C)",
@@ -310,7 +316,7 @@ impl WorkbenchView {
                     .key_context("ListenerAddr")
                     .track_focus(&self.listener_addr_focus)
                     .on_key_down(cx.listener(|this, e: &KeyDownEvent, _w, cx| {
-                        if !this.core.listener_state().is_stopped() {
+                        if !this.core.listener_state().is_stopped() || this.inspect_resolving {
                             return;
                         }
                         let m = &e.keystroke.modifiers;
@@ -400,7 +406,7 @@ impl WorkbenchView {
     }
 
     pub(super) fn listener_addr_backspace(&mut self, cx: &mut Context<Self>) {
-        if self.core.listener_state().is_stopped() {
+        if self.core.listener_state().is_stopped() && !self.inspect_resolving {
             self.listener_addr_input.pop();
             cx.notify();
         }

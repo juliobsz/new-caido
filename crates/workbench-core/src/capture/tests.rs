@@ -1256,13 +1256,21 @@ fn sibling_storage_failure_records_open_tunnel_as_storage_failure() {
         assert_eq!(conn.state, ConnectionState::Failed, "{stage}");
     };
 
-    // Before Stop.
+    // Before Stop. The relay commits the exchange's end and then its
+    // connection's end as two writer commands, so a reader can see the first
+    // without the second. Wait for both before checking either.
     assert!(
         wait_until(|| {
             let reader = core.open_reader().unwrap();
-            tunnel_row(&reader).state.is_terminal()
+            let row = tunnel_row(&reader);
+            row.state.is_terminal()
+                && reader
+                    .read_connection(row.connection_id.unwrap())
+                    .unwrap()
+                    .state
+                    .is_terminal()
         }),
-        "the tunnel record never settled"
+        "the tunnel records never settled"
     );
     assert!(faults.commands_failed() > 0, "no append failed");
     check(&core.open_reader().unwrap(), "before stop");
