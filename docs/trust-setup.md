@@ -75,6 +75,22 @@ In the disposable Firefox window:
 
 ---
 
+## Step 3b: Inspect one selected local HTTPS host (M3.2)
+
+HTTPS passes through opaquely by default. Only metadata is stored: the authority, timings and byte counts. To inspect your own local development origin:
+
+1. In the toolbar, fill the inspection form while capture is stopped:
+   - **Inspect HTTPS host:** the `host:port` the test browser opens, for example `app.example.test:8443`. Only `localhost`, `*.localhost`, `*.test` and loopback IPs are accepted, and the port is required.
+   - **Local origin:** the loopback `ip:port` your origin listens on, for example `127.0.0.1:8443`.
+   - **Upstream root CA (PEM path):** the public root certificate your origin's certificate chains to. The workbench validates the origin against this file and the host name only. It never uses the OS trust store and never skips validation.
+2. Start capture. The indicator reads `Inspecting HTTPS: <host> → <origin> · all other HTTPS passes through`. Every other host still passes through opaquely.
+3. In the disposable Firefox profile, set the manual HTTP proxy to the listener address and tick **Also use this proxy for HTTPS**, then open `https://<host>:<port>/`. Firefox must trust the project CA from Step 3. If it does not, it rejects the session, and the `CONNECT` row records `client trust: rejected`.
+4. If the origin fails validation against the configured root and host name, the browser receives a `502` that names the category: `unknown_issuer`, `hostname_mismatch`, `expired`, `not_yet_valid`, `invalid_certificate` or `handshake_failed`. The inspected connection is then closed, and no request reaches the origin.
+
+The project CA private key is read from the OS credential store only when capture starts with a selection. It is never written to the project or to diagnostics. Clear the host field to return to pass-through only.
+
+---
+
 ## Step 4: Remove / distrust the CA and verify removal (all OSes)
 
 When finished testing, or after regenerating the project CA:

@@ -17,6 +17,7 @@
 //! usable.
 
 pub mod ca;
+pub(crate) mod leaf;
 pub mod store;
 
 use std::fmt;

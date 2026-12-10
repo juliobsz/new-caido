@@ -8941,6 +8941,7 @@ dependencies = [
  "security-framework",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "windows-sys 0.61.2",
  "x509-parser",
  "zeroize",
