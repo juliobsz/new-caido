@@ -47,7 +47,7 @@ pub const HEX_ROW_LEN: usize = 16;
 /// characters so the text view can be virtualized.
 pub const TEXT_ROW_CHARS: usize = 160;
 
-pub use crate::history_filter::{FilterError, HistoryFilter};
+pub use crate::history_filter::{FilterError, HISTORY_FILTER_GRAMMAR_VERSION, HistoryFilter};
 
 // --- requests ----------------------------------------------------------------
 
