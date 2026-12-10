@@ -387,7 +387,9 @@ impl WorkbenchView {
 
 fn search_button(id: &'static str, text: &'static str) -> Button {
     Button::new(id)
-        .tab_index(9)
+        // After the annotation controls above the body (9-13), so Tab
+        // follows the detail pane top to bottom.
+        .tab_index(14)
         .accessibility_label(text)
         .px_1()
         .border_1()
