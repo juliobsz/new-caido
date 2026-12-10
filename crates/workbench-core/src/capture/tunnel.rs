@@ -30,9 +30,10 @@ use crate::project::{
     HeaderFidelity, NewRequest, NewResponse, RevisionId, StartedExchange, TerminalOutcome,
 };
 
+use super::client::{ClientConn, PendingExchange};
 use super::http1::{
-    CaptureBody, PendingExchange, ServerContext, UPSTREAM_CONNECT_TIMEOUT, elapsed_ms,
-    fail_before_response, format_http_version, is_self_target, now_ms, plain_response,
+    CaptureBody, ServerContext, UPSTREAM_CONNECT_TIMEOUT, elapsed_ms, fail_before_response,
+    format_http_version, is_self_target, now_ms, plain_response,
 };
 
 /// Method recorded on tunnel exchanges.
@@ -54,6 +55,7 @@ pub(super) async fn handle_connect(
     peer: std::net::SocketAddr,
     tunneled: &AtomicBool,
     ctx: Arc<ServerContext>,
+    client: &Arc<ClientConn>,
 ) -> Response<CaptureBody> {
     let Some(authority) = req.uri().authority().cloned() else {
         return plain_response(
@@ -88,7 +90,7 @@ pub(super) async fn handle_connect(
         && let Some(index) = inspection.find(&host, port)
     {
         return super::intercept::handle_inspected_connect(
-            req, conn_id, peer, tunneled, ctx, inspection, index,
+            req, conn_id, peer, tunneled, ctx, inspection, index, client,
         )
         .await;
     }
@@ -96,9 +98,12 @@ pub(super) async fn handle_connect(
     let started_instant = Instant::now();
     // Metadata only: CONNECT request fields (for example Proxy-Authorization)
     // are not stored, and neither direction gets a body record.
-    let started = match ctx
-        .writer
-        .begin_exchange(NewRequest {
+    // The client may leave while storage is backpressured or the origin
+    // connect is pending (up to the connect timeout); record that when hyper
+    // drops this future.
+    let Some((started, pending)) = PendingExchange::begin(
+        &ctx,
+        NewRequest {
             connection_id: Some(conn_id),
             stream_id: None,
             method: CONNECT_METHOD.to_string(),
@@ -109,20 +114,16 @@ pub(super) async fn handle_connect(
             fidelity: HeaderFidelity::ParsedFields,
             started_at_ms: now_ms(),
             body: None,
-        })
-        .await
-    {
-        Ok(started) => started,
-        Err(_) => {
-            return plain_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Capture storage failed; listener stopped accepting traffic.\n",
-            );
-        }
+        },
+        started_instant,
+    )
+    .await
+    else {
+        return plain_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Capture storage failed; listener stopped accepting traffic.\n",
+        );
     };
-    // The client may leave while the origin connect is pending (up to the
-    // connect timeout); record that when hyper drops this future.
-    let pending = PendingExchange::arm(&ctx, started.exchange_id, started_instant);
     let response = open_tunnel(
         req,
         conn_id,

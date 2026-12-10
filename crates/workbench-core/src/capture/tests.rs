@@ -1287,3 +1287,91 @@ fn sibling_storage_failure_records_open_tunnel_as_storage_failure() {
     assert!(!reopened.last_recovery_report().unwrap().recovered_any());
     check(&reopened.open_reader().unwrap(), "after reopen");
 }
+
+// --- Client cancellation while storage is backpressured -----------------------
+
+/// A client that resets its connection while its exchange's
+/// `begin_exchange` is still waiting on paused storage is recorded as a
+/// client cancellation once the begin commits, on both begin paths (plain
+/// HTTP forwarding, which inspected HTTPS requests share, and `CONNECT`),
+/// without waiting for Stop; the outcome survives reopen.
+#[test]
+fn reset_during_backpressured_begin_is_recorded_once_storage_resumes() {
+    let dir = TempDir::new("begin-reset");
+    let mut core = WorkbenchCore::new();
+    core.create_project(dir.project()).unwrap();
+    let faults = StorageFaults::new();
+    let _resume = ResumeOnDrop(faults.clone());
+    let mut config = CaptureConfig::loopback(0);
+    config.faults = Some(faults.clone());
+    let listener = start(&mut core, config);
+    // Accepts and never answers; nothing should reach it anyway.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = silent.local_addr().unwrap();
+
+    let heads = [
+        format!("GET http://{origin}/begin-reset HTTP/1.1\r\nHost: {origin}\r\n\r\n"),
+        format!("CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n\r\n"),
+    ];
+    for (i, head) in heads.iter().enumerate() {
+        let mut client = TcpStream::connect(listener).unwrap();
+        // Let the connection record commit before storage is paused.
+        thread::sleep(Duration::from_millis(300));
+        faults.pause_writer();
+        client.write_all(head.as_bytes()).unwrap();
+        assert!(
+            wait_until(|| faults.writer_held()),
+            "begin_exchange never reached storage"
+        );
+        thread::sleep(Duration::from_millis(100));
+        socket2::SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+        // The listener observes the reset while the begin is still queued.
+        thread::sleep(Duration::from_millis(300));
+        faults.resume_writer();
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let row = loop {
+            let rows = core
+                .list_exchanges(ListOrder::Ascending, None, None)
+                .unwrap();
+            if let Some(row) = rows.get(i).filter(|r| r.state != ExchangeState::Active) {
+                break row.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "case {i} stayed pending: {rows:#?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(row.state, ExchangeState::Interrupted, "{row:?}");
+        assert_eq!(
+            row.error_category,
+            Some(ErrorCategory::ClientCancelled),
+            "{row:?}"
+        );
+        assert_eq!(
+            row.terminal_reason.as_deref(),
+            Some(super::client::CLIENT_GONE_REASON),
+            "{row:?}"
+        );
+    }
+
+    let report = core.stop_capture().unwrap().unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(report.finalized.exchanges_interrupted, 0, "{report:?}");
+    let before = core
+        .list_exchanges(ListOrder::Ascending, None, None)
+        .unwrap();
+    core.close_project().unwrap();
+    core.open_project(dir.project()).unwrap();
+    assert_eq!(
+        core.list_exchanges(ListOrder::Ascending, None, None)
+            .unwrap(),
+        before
+    );
+    assert_eq!(before.len(), 2);
+    drop(silent);
+}

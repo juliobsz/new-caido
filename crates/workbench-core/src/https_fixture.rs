@@ -78,6 +78,17 @@ impl OriginPki {
 
     /// Starts an origin on `127.0.0.1:0` presenting a leaf for `host`.
     pub fn spawn_origin(&self, host: &str, leaf: OriginLeaf) -> Result<OwnedHttpsOrigin, String> {
+        self.spawn_origin_delayed(host, leaf, Duration::ZERO)
+    }
+
+    /// Like [`spawn_origin`](Self::spawn_origin), answering each request
+    /// only after `delay`.
+    pub fn spawn_origin_delayed(
+        &self,
+        host: &str,
+        leaf: OriginLeaf,
+        delay: Duration,
+    ) -> Result<OwnedHttpsOrigin, String> {
         let key = KeyPair::generate().map_err(|e| e.to_string())?;
         let name = match leaf {
             OriginLeaf::WrongHost => "wrong-host.m32.test".to_string(),
@@ -101,7 +112,7 @@ impl OriginPki {
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
             )
             .map_err(|e| e.to_string())?;
-        OwnedHttpsOrigin::spawn(Arc::new(config))
+        OwnedHttpsOrigin::spawn(Arc::new(config), delay)
     }
 }
 
@@ -123,7 +134,7 @@ impl std::fmt::Debug for OwnedHttpsOrigin {
 }
 
 impl OwnedHttpsOrigin {
-    fn spawn(config: Arc<ServerConfig>) -> Result<Self, String> {
+    fn spawn(config: Arc<ServerConfig>, delay: Duration) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
@@ -138,7 +149,7 @@ impl OwnedHttpsOrigin {
         let handle = thread::spawn(move || {
             while !s.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((tcp, _)) => serve_one(tcp, Arc::clone(&config), &h, &r),
+                    Ok((tcp, _)) => serve_one(tcp, Arc::clone(&config), &h, &r, delay),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
@@ -184,6 +195,7 @@ fn serve_one(
     config: Arc<ServerConfig>,
     handshakes: &AtomicUsize,
     requests: &AtomicUsize,
+    delay: Duration,
 ) {
     let mut tcp = tcp;
     if tcp.set_nonblocking(false).is_err() || tcp.set_read_timeout(Some(IO_TIMEOUT)).is_err() {
@@ -208,6 +220,7 @@ fn serve_one(
         return;
     }
     requests.fetch_add(1, Ordering::AcqRel);
+    thread::sleep(delay);
     let _ = write!(
         tls,
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
