@@ -903,33 +903,44 @@ fn stalled_storage_fails_the_progress_wait_and_times_out_the_client() {
     let mut core = WorkbenchCore::new();
     core.create_project(dir.project()).unwrap();
     const LEN: usize = 1024 * 1024;
+    const QUEUE: usize = 64 * 1024;
     let faults = StorageFaults::new();
     let _resume = ResumeOnDrop(faults.clone());
     let mut config = CaptureConfig::loopback(0);
-    config.max_queued_bytes = 64 * 1024;
+    config.max_queued_bytes = QUEUE;
     // The test's stall bound must fire before the product's watchdog here.
     config.storage_stall_timeout = Duration::from_secs(60);
     config.faults = Some(faults.clone());
     let listener = start(&mut core, config);
 
-    let (origin, o) = spawn_origin(move |mut s| {
-        s.write_all(response_head(LEN).as_bytes()).unwrap();
-        let _ = s.write_all(&pattern_bytes(0, LEN));
-    });
+    // The origin sends the first half, then waits for the gate. Storage is
+    // held before the second half exists, so delivery cannot finish however
+    // fast the first half is committed.
+    let (gate, gated) = mpsc::channel();
+    let (origin, o) = gated_origin(LEN, 2, gated);
     let (mut c, head) = client_get(listener, origin, "/stalled-progress");
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    gate.send(()).unwrap();
     assert!(
         wait_until(|| faults.appends_seen() > 0),
         "no body append reached storage"
     );
     faults.pause_writer();
     assert!(wait_until(|| faults.writer_held()), "storage never held");
+    gate.send(()).unwrap();
 
+    // Each chunk reaches the client only after it is queued for storage, so
+    // with the writer held at most the queue budget passes the first half.
     c.set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
     let (partial, end) = read_to_end_checked(&mut c);
     assert_eq!(end, ReadEnd::TimedOut, "after {} bytes", partial.len());
-    assert!(partial.len() < LEN);
+    assert!(
+        partial.len() <= LEN / 2 + 2 * QUEUE,
+        "{} bytes passed a held writer",
+        partial.len()
+    );
+    assert!(partial == pattern_bytes(0, partial.len()));
 
     let stall = Duration::from_millis(700);
     let start = Instant::now();
