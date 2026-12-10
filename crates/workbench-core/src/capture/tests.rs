@@ -211,14 +211,24 @@ fn wait_for_terminal(core: &WorkbenchCore, path: &str) -> ExchangeDetail {
     last.unwrap()
 }
 
-/// How long a test waits for an exchange's storage to make progress before
-/// it reports a stall. Longer than the capture session's own stall watchdog
-/// ([`DEFAULT_STORAGE_STALL_TIMEOUT`]), so a genuinely stalled writer is
-/// declared failed by the product first and the test then fails on the
+/// Margin for scheduling and socket delays on top of the watchdog's bound.
+const WATCHDOG_MARGIN: Duration = Duration::from_secs(5);
+
+/// How long a test fixture waits for an exchange's storage, and so its
+/// delivery, to make progress before it reports a stall. The capture
+/// session's watchdog (`CaptureWriter::await_progress`) checks successive
+/// [`DEFAULT_STORAGE_STALL_TIMEOUT`] windows and fails only after a whole
+/// window without progress. One commit early in a window therefore buys
+/// nearly another full window, so a healthy session can pause delivery for
+/// just under two windows. Waiting two windows plus a margin lets the
+/// product declare a genuine stall first; the test then fails on the
 /// truncated delivery or terminal state, not on its own clock.
-const STORAGE_PROGRESS_WAIT: Duration = Duration::from_secs(15);
-const _: () =
-    assert!(STORAGE_PROGRESS_WAIT.as_millis() > DEFAULT_STORAGE_STALL_TIMEOUT.as_millis());
+const STORAGE_PROGRESS_WAIT: Duration =
+    Duration::from_secs(2 * DEFAULT_STORAGE_STALL_TIMEOUT.as_secs() + WATCHDOG_MARGIN.as_secs());
+const _: () = assert!(
+    STORAGE_PROGRESS_WAIT.as_millis()
+        >= 2 * DEFAULT_STORAGE_STALL_TIMEOUT.as_millis() + WATCHDOG_MARGIN.as_millis()
+);
 
 /// Upper bound on a whole progress wait, so storage that keeps creeping
 /// forward cannot hold a test indefinitely.
