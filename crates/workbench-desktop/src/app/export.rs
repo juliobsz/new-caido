@@ -62,6 +62,9 @@ pub(super) enum ExportControl {
     Close,
 }
 
+/// First export tab index, immediately after the detail pane.
+const EXPORT_TAB_BASE: isize = super::DETAIL_TAB_INDEX + 1;
+
 impl ExportControl {
     const ALL: [Self; 8] = [
         Self::FormatJson,
@@ -119,7 +122,8 @@ pub(super) struct ExportUi {
 }
 
 impl ExportUi {
-    /// Panel controls follow the detail pane (tab index 5) in Tab order.
+    /// Panel controls follow the detail pane in Tab order, in
+    /// [`ExportControl::ALL`] order, then the output list.
     pub(super) fn new(cx: &mut App) -> Self {
         let focus = ExportControl::ALL
             .iter()
@@ -127,13 +131,15 @@ impl ExportUi {
             .map(|(i, &c)| {
                 (
                     c,
-                    cx.focus_handle().tab_index(6 + i as isize).tab_stop(true),
+                    cx.focus_handle()
+                        .tab_index(EXPORT_TAB_BASE + i as isize)
+                        .tab_stop(true),
                 )
             })
             .collect();
         let output_focus = cx
             .focus_handle()
-            .tab_index(6 + ExportControl::ALL.len() as isize)
+            .tab_index(EXPORT_TAB_BASE + ExportControl::ALL.len() as isize)
             .tab_stop(true);
         Self {
             marks: BTreeSet::new(),

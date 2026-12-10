@@ -114,6 +114,10 @@ pub fn bind_keys(cx: &mut App) {
     export::bind_keys(cx);
 }
 
+/// Tab index of the detail pane, the last main-window stop. Panels that
+/// follow it in Tab order (export) start after this index.
+pub(super) const DETAIL_TAB_INDEX: isize = 8;
+
 pub struct WorkbenchView {
     core: WorkbenchCore,
     snapshot: WorkbenchSnapshot,
@@ -258,7 +262,7 @@ impl WorkbenchView {
         let filter_focus = cx.focus_handle().tab_index(5).tab_stop(true);
         let retry_focus = cx.focus_handle().tab_index(6).tab_stop(true);
         let history_focus = cx.focus_handle().tab_index(7).tab_stop(true);
-        let detail_focus = cx.focus_handle().tab_index(8).tab_stop(true);
+        let detail_focus = cx.focus_handle().tab_index(DETAIL_TAB_INDEX).tab_stop(true);
         window.focus(&history_focus, cx);
 
         let mut this = Self {

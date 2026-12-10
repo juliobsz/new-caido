@@ -460,17 +460,41 @@ async fn default_preview_lists_omitted_sensitive_headers_and_bodies(cx: &mut Tes
     })
     .unwrap();
 
-    // Tab reaches Preview through the panel's controls; Enter activates it.
-    for _ in 0..4 {
+    // Tab walks the panel's controls in order and Shift+Tab walks back;
+    // Enter on Preview activates it.
+    let assert_focused = |cx: &mut TestAppContext, control: ExportControl| {
+        cx.update_window(handle, |_, window, _| {
+            assert_eq!(
+                window.find(control.id()).focused(),
+                Some(true),
+                "{control:?} focused"
+            );
+        })
+        .unwrap();
+    };
+    let forward = [
+        ExportControl::FormatCsv,
+        ExportControl::Bodies,
+        ExportControl::Sensitive,
+        ExportControl::Preview,
+    ];
+    for control in forward {
         press(handle, cx, "tab");
+        assert_focused(cx, control);
     }
-    cx.update_window(handle, |_, window, _| {
-        assert_eq!(
-            window.find(ExportControl::Preview.id()).focused(),
-            Some(true)
-        );
-    })
-    .unwrap();
+    for control in [
+        ExportControl::Sensitive,
+        ExportControl::Bodies,
+        ExportControl::FormatCsv,
+        ExportControl::FormatJson,
+    ] {
+        press(handle, cx, "shift-tab");
+        assert_focused(cx, control);
+    }
+    for control in forward {
+        press(handle, cx, "tab");
+        assert_focused(cx, control);
+    }
     press(handle, cx, "enter");
     cx.wait_for(handle, WAIT, |_, cx| view.read(cx).export.plan.is_some())
         .await;
