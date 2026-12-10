@@ -696,3 +696,144 @@ async fn scope_labels_follow_the_filtered_history(cx: &mut TestAppContext) {
     assert_eq!(reads.0.body_range_reads, 0);
     assert_eq!(reads.0.detail_reads, 0);
 }
+
+/// Focus targets around the scope panel, by element ID; the detail pane,
+/// which registers no test element, is named from its focus handle.
+const TAB_IDS: &[&str] = &[
+    "listener-addr",
+    "inspect-host",
+    "inspect-upstream",
+    "inspect-roots",
+    "listener-toggle",
+    "scope-hide",
+    "scope-pattern",
+    "scope-kind",
+    "scope-submit",
+    "scope-cancel",
+    "scope-rules",
+    "scope-change",
+    "scope-remove",
+    "filter",
+    "history-retry",
+    "history",
+];
+
+fn focused_stop(
+    handle: AnyWindowHandle,
+    view: &Entity<WorkbenchView>,
+    cx: &mut TestAppContext,
+) -> String {
+    let detail = view.read_with(cx, |this, _| this.detail_focus.clone());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        if detail.is_focused(window) {
+            return "detail".to_string();
+        }
+        let hits: Vec<&str> = TAB_IDS
+            .iter()
+            .copied()
+            .filter(|id| {
+                window
+                    .try_find(*id)
+                    .is_some_and(|e| e.focused() == Some(true))
+            })
+            .collect();
+        match hits.as_slice() {
+            [one] => (*one).to_string(),
+            other => format!("{other:?}"),
+        }
+    })
+    .unwrap()
+}
+
+/// Presses `key` until focus returns to where it started, recording every
+/// stop on the way.
+fn tab_stops(
+    handle: AnyWindowHandle,
+    view: &Entity<WorkbenchView>,
+    cx: &mut TestAppContext,
+    key: &str,
+) -> Vec<String> {
+    let mut stops = vec![focused_stop(handle, view, cx)];
+    for _ in 0..40 {
+        press(handle, cx, key);
+        let stop = focused_stop(handle, view, cx);
+        if stop == stops[0] {
+            return stops;
+        }
+        stops.push(stop);
+    }
+    panic!("Tab never returned to {}: {stops:?}", stops[0]);
+}
+
+/// With rules in the panel, Tab runs from the listener address through the
+/// whole selected-host inspection form and the listener button, then
+/// through every scope control (rules list, Change and Remove included, and
+/// Cancel while a rule is being changed), then to the history filter.
+/// Shift+Tab visits the same stops in reverse.
+#[gpui_kit::test]
+async fn scope_panel_tab_order_follows_the_listener_controls(cx: &mut TestAppContext) {
+    let a = Fixture::new("tab-order", TARGETS);
+    let (handle, view) = open(cx, &a.path);
+    wait_loaded(handle, &view, cx, &a.path, 4).await;
+
+    press(handle, cx, "ctrl-shift-s");
+    type_text(handle, cx, "*.example.com");
+    press(handle, cx, "enter");
+    type_text(handle, cx, "other.test");
+    press(handle, cx, "enter");
+    assert_eq!(stored_rules(&view, cx).len(), 2);
+
+    let check = |view: &Entity<WorkbenchView>, cx: &mut TestAppContext, scope: &[&str]| {
+        press(handle, cx, "ctrl-shift-l");
+        let mut expected = vec![
+            "listener-addr",
+            "inspect-host",
+            "inspect-upstream",
+            "inspect-roots",
+            "listener-toggle",
+        ];
+        expected.extend_from_slice(scope);
+        expected.extend_from_slice(&["filter", "history", "detail"]);
+        let forward = tab_stops(handle, view, cx, "tab");
+        assert_eq!(forward, expected, "Tab order");
+        let mut backward = tab_stops(handle, view, cx, "shift-tab");
+        backward[1..].reverse();
+        assert_eq!(backward, expected, "Shift+Tab is not the reverse of Tab");
+    };
+
+    check(
+        &view,
+        cx,
+        &[
+            "scope-hide",
+            "scope-pattern",
+            "scope-kind",
+            "scope-submit",
+            "scope-rules",
+            "scope-change",
+            "scope-remove",
+        ],
+    );
+
+    // Change the selected rule from the keyboard: Cancel joins the order.
+    cx.update_window(handle, |_, window, cx| window.click("scope-rules", cx))
+        .unwrap();
+    cx.run_until_parked();
+    press(handle, cx, "enter");
+    assert!(view.read_with(cx, |this, _| this.scope.editing.is_some()));
+    check(
+        &view,
+        cx,
+        &[
+            "scope-hide",
+            "scope-pattern",
+            "scope-kind",
+            "scope-submit",
+            "scope-cancel",
+            "scope-rules",
+            "scope-change",
+            "scope-remove",
+        ],
+    );
+}

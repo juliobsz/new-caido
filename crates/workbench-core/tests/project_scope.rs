@@ -600,3 +600,82 @@ fn labels_follow_filtered_history_without_reading_bodies() {
     );
     core.close_project().unwrap();
 }
+
+/// Saved history filters and scope rules live side by side: applying a saved
+/// filter's text labels exactly the rows it keeps, rule IDs stay stable and
+/// are not reissued while filters are saved and removed, and both survive
+/// reopen unchanged.
+#[test]
+fn saved_filters_and_scope_rules_coexist_across_reopen() {
+    use workbench_core::browse::{Accepted, BrowseSession, HistoryFilter};
+
+    let dir = TempDir::new("saved-filters");
+    let path = dir.join("saved.wbproj");
+    let mut core = WorkbenchCore::new();
+    let info = core.create_project(&path).unwrap();
+    store(&mut core, "app.example.com", "/", b"\x00one");
+    store(&mut core, "app.example.com", "/logout", b"two");
+    store(&mut core, "other.org", "/", b"three");
+    let wide = core
+        .add_scope_rule(&info.id, ScopeKind::In, "*.example.com")
+        .unwrap();
+    let removed = core
+        .add_scope_rule(&info.id, ScopeKind::Out, "other.org")
+        .unwrap();
+    let saved = core
+        .save_history_filter("App host", " host = app.example.com ")
+        .unwrap();
+    core.remove_scope_rule(&info.id, removed.id).unwrap();
+    let logout = core
+        .add_scope_rule(&info.id, ScopeKind::Out, "app.example.com/logout")
+        .unwrap();
+    assert!(logout.id > removed.id, "a removed rule ID was issued again");
+    core.save_history_filter("Other", "host = other.org")
+        .unwrap();
+    core.remove_history_filter("Other").unwrap();
+
+    let labels_for = |core: &WorkbenchCore, query: &str| -> Vec<(String, ScopeLabel)> {
+        let rules = core.scope_rules().unwrap();
+        let reader = core.open_reader().unwrap();
+        let mut session = BrowseSession::with_filter(
+            1,
+            info.id.clone(),
+            10,
+            HistoryFilter::parse(query).unwrap(),
+        );
+        while let Some(request) = session.next_page_request() {
+            let result = request.run(&reader);
+            assert_eq!(session.accept_page(request, result), Accepted::Applied);
+        }
+        assert_eq!(reader.read_stats().body_chunk_rows, 0);
+        (0..session.row_count())
+            .map(|i| {
+                let s = session.row(i).unwrap();
+                (
+                    format!("{}{}", s.authority, s.path),
+                    rules.classify_summary(s),
+                )
+            })
+            .collect()
+    };
+    let expected = vec![
+        ("app.example.com/logout".to_string(), ScopeLabel::Out),
+        ("app.example.com/".to_string(), ScopeLabel::In),
+    ];
+    assert_eq!(labels_for(&core, &saved.query), expected);
+    let rows = rule_rows(&core);
+    core.close_project().unwrap();
+
+    core.open_project(&path).unwrap();
+    assert_eq!(
+        core.saved_history_filters().unwrap(),
+        std::slice::from_ref(&saved)
+    );
+    assert_eq!(rule_rows(&core), rows);
+    assert_eq!(
+        rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [wide.id.as_i64(), logout.id.as_i64()]
+    );
+    assert_eq!(labels_for(&core, &saved.query), expected);
+    core.close_project().unwrap();
+}
