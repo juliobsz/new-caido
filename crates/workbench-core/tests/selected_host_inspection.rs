@@ -855,3 +855,120 @@ fn stop_during_an_inspected_session_is_prompt_and_the_port_serves_again() {
     assert_eq!(ids.len(), 4);
     bench.core.stop_capture().unwrap();
 }
+
+/// M4.1 history filters over M3.2 traffic: inspected exchanges, the inspected
+/// `CONNECT` and an opaque pass-through `CONNECT` are filtered and paged by
+/// summary metadata alone. Paging one row at a time reads no body bytes and
+/// no detail, and selection membership follows the filter.
+#[test]
+fn history_filters_page_inspected_and_opaque_traffic_by_metadata_only() {
+    use workbench_core::browse::{Accepted, BrowseSession, HistoryFilter};
+
+    let mut bench = Bench::new("filters");
+    let (chain, key) = bench.origin_root.leaf(&[HOST], false);
+    let selected = Origin::spawn(chain, key);
+    let other_root = Ca::generate("m41 opaque origin root");
+    let (chain, key) = other_root.leaf(&["127.0.0.1"], false);
+    let other = Origin::spawn(chain, key);
+    let listener = bench.start(vec![bench.target(selected.addr)]);
+
+    let (tcp, head) = send_connect(listener, &format!("{HOST}:{HOST_PORT}"));
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let mut tls = open_tls(tcp, &bench.project_ca, HOST).unwrap();
+    assert_eq!(
+        request(&mut tls, "GET", "/m41/one", &authority(), "").status,
+        200
+    );
+    assert_eq!(
+        request(&mut tls, "POST", "/m41/two", &authority(), REQUEST_BODY).status,
+        200
+    );
+    close_politely(tls);
+    bench.wait_settled(3);
+    let (tcp, head) = send_connect(listener, &other.addr.to_string());
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let mut tls = open_tls(tcp, &other_root.der, "127.0.0.1").unwrap();
+    assert_eq!(
+        request(&mut tls, "GET", "/opaque", "127.0.0.1", "").status,
+        200
+    );
+    drop(tls);
+    let rows = bench.wait_settled(4);
+    bench.core.stop_capture().unwrap();
+
+    let id = |i: usize| rows[i].id;
+    let (inspected_connect, get, post, opaque) = (id(0), id(1), id(2), id(3));
+    assert_eq!(rows[0].method, "CONNECT");
+    assert_eq!(rows[3].method, "CONNECT");
+    assert_eq!(rows[3].authority, other.addr.to_string());
+
+    let project_id = bench.core.project_info().unwrap().id.clone();
+    let reader = bench.core.open_reader().unwrap();
+    let cases = [
+        ("", vec![opaque, post, get, inspected_connect]),
+        ("host = app.m32.test", vec![post, get, inspected_connect]),
+        ("method = CONNECT", vec![opaque, inspected_connect]),
+        ("method = CONNECT and host = 127.0.0.1", vec![opaque]),
+        (
+            "method = GET and host = APP.M32.TEST and status = 200",
+            vec![get],
+        ),
+        ("status = 200", vec![opaque, post, get, inspected_connect]),
+        ("method = PUT", vec![]),
+    ];
+    for (session, (text, expected)) in (1u64..).zip(cases) {
+        let filter = HistoryFilter::parse(text).unwrap();
+        // One row per page exercises the anchored cursor across pages.
+        let mut browse = BrowseSession::with_filter(session, project_id.clone(), 1, filter.clone());
+        let mut got = Vec::new();
+        while let Some(page) = browse.next_page_request() {
+            let result = page.run(&reader).unwrap();
+            got.extend(result.rows.iter().map(|r| r.id));
+            assert_eq!(browse.accept_page(page, Ok(result)), Accepted::Applied);
+        }
+        assert_eq!(got, expected, "{text:?}");
+        for row in &rows {
+            assert_eq!(
+                reader.history_selection_matches(row.id, &filter).unwrap(),
+                expected.contains(&row.id),
+                "selection membership of {:?} under {text:?}",
+                row.method
+            );
+        }
+        // A selected row stays selected while it remains in the result.
+        if let Some(&first) = expected.first() {
+            browse.select(Some(first));
+            assert_eq!(browse.selected(), Some(first));
+            assert_eq!(browse.row_of(first), Some(0));
+        }
+    }
+    // A host with a port is a parse error at the port, not a silent miss.
+    let err = HistoryFilter::parse(&format!("host = {HOST}:{HOST_PORT}")).unwrap_err();
+    assert_eq!(err.offset, "host = ".len() + HOST.len());
+
+    let stats = reader.read_stats();
+    assert!(stats.summary_queries > 0);
+    assert_eq!(
+        (
+            stats.detail_reads,
+            stats.body_range_reads,
+            stats.body_chunk_rows,
+            stats.body_bytes
+        ),
+        (0, 0, 0, 0),
+        "filtered paging read only summaries"
+    );
+    // Positive control: the same reader does count a body read.
+    let body = reader
+        .read_exchange(get)
+        .unwrap()
+        .response
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(
+        reader.read_body_range(body.id, 0, 1024).unwrap().bytes,
+        RESPONSE_BODY.as_bytes()
+    );
+    assert!(reader.read_stats().body_chunk_rows > 0);
+}
