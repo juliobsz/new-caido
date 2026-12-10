@@ -778,6 +778,10 @@ fn slow_client_backpressures_origin() {
     let written = Arc::new(AtomicUsize::new(0));
     let origin_written = Arc::clone(&written);
     let (origin, o) = spawn_origin(move |mut s| {
+        // Backpressure from slow storage blocks the origin's writes as long
+        // as it delays the client, so the origin, like the client, waits
+        // longer than the session's stall watchdog before giving up.
+        s.set_write_timeout(Some(STORAGE_PROGRESS_WAIT)).unwrap();
         s.write_all(response_head(LEN).as_bytes()).unwrap();
         for start in (0..LEN).step_by(16 * 1024) {
             let n = (LEN - start).min(16 * 1024);
