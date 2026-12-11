@@ -968,14 +968,25 @@ async fn export_controls_follow_annotation_controls_in_tab_order(cx: &mut TestAp
         "annotation-revert",
         "annotation-remove",
     ];
+    let search = [
+        "message-search-open",
+        "message-search-input",
+        "message-search-next",
+        "message-search-close",
+    ];
     let current = |cx: &mut TestAppContext| -> Option<&'static str> {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            annotation.iter().chain(stops.iter()).copied().find(|id| {
-                window
-                    .try_find(*id)
-                    .is_some_and(|e| e.focused() == Some(true))
-            })
+            annotation
+                .iter()
+                .chain(search.iter())
+                .chain(stops.iter())
+                .copied()
+                .find(|id| {
+                    window
+                        .try_find(*id)
+                        .is_some_and(|e| e.focused() == Some(true))
+                })
         })
         .unwrap()
     };
@@ -988,20 +999,51 @@ async fn export_controls_follow_annotation_controls_in_tab_order(cx: &mut TestAp
     let expected: Vec<Option<&'static str>> = stops.iter().copied().map(Some).collect();
     assert_eq!(forward, expected, "Tab walks the export controls in order");
 
-    // Back from JSON, Shift+Tab leaves export for the annotation controls.
+    // Back from JSON, Shift+Tab leaves export for the closed message
+    // search's "Find in body" button, which follows the annotation controls.
     press(handle, cx, "ctrl-shift-e");
     press(handle, cx, "ctrl-shift-e");
     assert_eq!(current(cx), Some(ExportControl::FormatJson.id()));
     press(handle, cx, "shift-tab");
+    assert_eq!(current(cx), Some("message-search-open"));
+    press(handle, cx, "shift-tab");
     let before = current(cx);
     assert!(
         before.is_some_and(|id| annotation.contains(&id)),
-        "Shift+Tab from JSON reached {before:?}"
+        "Shift+Tab before the search button reached {before:?}"
     );
     press(handle, cx, "tab");
+    press(handle, cx, "tab");
     assert_eq!(current(cx), Some(ExportControl::FormatJson.id()));
-    // From the annotation colors, Tab walks the annotation controls before
-    // reaching export.
+
+    // Open search: the input, Next and Close sit between the annotation
+    // controls and export in both directions.
+    press(handle, cx, "ctrl-f");
+    assert_eq!(current(cx), Some("message-search-input"));
+    let open_search = [
+        Some("message-search-input"),
+        Some("message-search-next"),
+        Some("message-search-close"),
+        Some(ExportControl::FormatJson.id()),
+        Some(ExportControl::FormatCsv.id()),
+    ];
+    let mut walked_forward = vec![current(cx)];
+    for _ in 1..open_search.len() {
+        press(handle, cx, "tab");
+        walked_forward.push(current(cx));
+    }
+    assert_eq!(walked_forward, open_search);
+    let mut walked_back = vec![current(cx)];
+    for _ in 1..open_search.len() {
+        press(handle, cx, "shift-tab");
+        walked_back.push(current(cx));
+    }
+    let mut reversed = open_search;
+    reversed.reverse();
+    assert_eq!(walked_back, reversed);
+
+    // From the annotation colors, Tab walks the annotation and search
+    // controls before reaching export.
     press(handle, cx, "ctrl-3");
     press(handle, cx, "shift-tab");
     assert_eq!(current(cx), Some("annotation-colors"));
@@ -1013,13 +1055,14 @@ async fn export_controls_follow_annotation_controls_in_tab_order(cx: &mut TestAp
             break;
         }
         assert!(
-            id.is_some_and(|id| annotation.contains(&id)),
+            id.is_some_and(|id| annotation.contains(&id) || search.contains(&id)),
             "Tab from the annotation colors reached {id:?} before export"
         );
         walked.push(id);
-        assert!(walked.len() < 8, "Tab never reached export");
+        assert!(walked.len() < 12, "Tab never reached export");
     }
     assert_eq!(walked.first(), Some(&Some("annotation-note")));
+    assert_eq!(walked.last(), Some(&Some("message-search-close")));
 
     // A saved note is annotation data, not capture evidence: export schema
     // v1 carries no annotation fields, so the note never reaches the output.
