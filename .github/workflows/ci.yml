@@ -469,6 +469,9 @@ jobs:
           fi
 
       - name: Build internal test package
+        env:
+          # Pull requests build GitHub's merge commit; record the PR head too.
+          PACKAGE_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bash packaging/build-package.sh "$RUNNER_TEMP/dist"
 
       - name: Upload internal test package
@@ -520,22 +523,40 @@ jobs:
           name: internal-test-package-${{ matrix.os }}
           path: ${{ runner.temp }}/package
 
-      - name: Verify package checksum
+      - name: Select and checksum the package for this runner
         run: |
           cd "$RUNNER_TEMP/package"
           ls -la
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum -c ./*.sha256
-          else
-            shasum -a 256 -c ./*.sha256
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64) expected=x86_64-unknown-linux-gnu.tar.gz ;;
+            macOS/ARM64) expected=aarch64-apple-darwin.zip ;;
+            Windows/X64) expected=x86_64-pc-windows-msvc.zip ;;
+            *) echo "no package target for $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          # Exactly one checksum file, naming exactly one archive for this
+          # runner's target; that archive is the one installed below.
+          shopt -s nullglob
+          sums=(./*.sha256)
+          if [ "${#sums[@]}" -ne 1 ]; then
+            echo "expected one .sha256 file, found ${#sums[@]}" >&2
+            exit 1
           fi
+          archive=$(awk 'NR == 1 { print $2 }' "${sums[0]}")
+          case "$archive" in
+            workbench-desktop-*-"$expected") ;;
+            *) echo "checksum names $archive, expected *-$expected" >&2; exit 1 ;;
+          esac
+          [ -f "$archive" ]
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c "${sums[0]}"
+          else
+            shasum -a 256 -c "${sums[0]}"
+          fi
+          echo "PACKAGE_ARCHIVE=$RUNNER_TEMP/package/$archive" >> "$GITHUB_ENV"
 
       - name: Install into a fresh profile and run the packaged smokes
         timeout-minutes: 20
-        run: |
-          archive=$(ls "$RUNNER_TEMP"/package/workbench-desktop-*.zip "$RUNNER_TEMP"/package/workbench-desktop-*.tar.gz 2>/dev/null | head -1)
-          test -n "$archive"
-          bash packaging/verify-installed.sh "$archive" "$RUNNER_TEMP/install-results"
+        run: bash packaging/verify-installed.sh "$PACKAGE_ARCHIVE" "$RUNNER_TEMP/install-results"
 
       - name: Upload install verification results
         if: always()

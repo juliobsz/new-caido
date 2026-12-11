@@ -102,6 +102,7 @@ info=$(find "$base/install-1" -name BUILD-INFO.txt -type f | head -1)
 [ -f "$info" ] || fail "BUILD-INFO.txt missing"
 cp "$info" "$results/BUILD-INFO.txt"
 record package_commit "$(sed -n 's/^commit: //p' "$info")"
+record package_source_head "$(sed -n 's/^source_head: //p' "$info")"
 record package_target "$(sed -n 's/^target: //p' "$info")"
 record package_format_version "$(sed -n 's/^project_format_version: //p' "$info")"
 find "$base/install-1" -type f | sed "s|^$base/install-1/||" | sort > "$results/package-contents.txt"

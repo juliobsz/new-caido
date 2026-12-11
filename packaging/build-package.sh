@@ -130,6 +130,7 @@ cat > "$pkg/BUILD-INFO.txt" <<INFO
 package: $name
 version: $version
 commit: $commit
+source_head: ${PACKAGE_SOURCE_HEAD:-$commit}
 source_tree_modified: $([ -n "$dirty" ] && echo yes || echo no)
 commit_time_utc: $(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$epoch" +%Y-%m-%dT%H:%M:%SZ)
 target: $host
