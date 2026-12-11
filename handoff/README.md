@@ -2,6 +2,8 @@
 
 ## Starting point
 
+Julio will continue working with the next agent from a different PC. Use the new PC, GitHub and available runners for the remaining work. Julio can answer questions from the new PC when a maintainer decision is needed. The previous PC can stay offline.
+
 On December 11, 2026 the delivery run stopped after the packaged Windows memory comparison. At checkpoint GitHub had no open PRs and product main was `417f5589e6b6aaa76b7d04f6fe53b62332a7bcce`. Start product work from the current origin/main. The separate branch `handoff/2026-12-11` preserves context and local work for recovery from another computer.
 
 Read [AGENTS.md](../AGENTS.md), [CONTEXT.md](../CONTEXT.md), [the implementation plan](../docs/implementation-plan.md), [desktop budgets](../docs/specs/desktop.md), [internal packaging instructions](../packaging/README.md), [PR automation](../docs/pr-automation.md) and [the run ledger](https://github.com/juliobsz/new-caido/issues/1). Use the main orchestrator prompt for role and routing, resuming at M4.3. Reconcile live GitHub and host state before selecting work.
