@@ -26,7 +26,7 @@
 //!
 //! The source project is only read, through a read-only connection; an export
 //! never writes to it and refuses a destination that names the project file or
-//! one of its sidecars.
+//! one of its sidecars, or any existing workbench project or backup file.
 
 use std::fmt;
 use std::fs;
@@ -40,7 +40,8 @@ use base64::Engine as _;
 
 use crate::project::{
     BodyCaptureLayer, BodyCompleteness, BodyMeta, ExchangeDetail, ExchangeId, LOCK_SUFFIX,
-    MessageDirection, MessageRevision, ProjectError, ProjectId, ProjectReader, create_private_new,
+    MessageDirection, MessageRevision, PROJECT_APPLICATION_ID, ProjectError, ProjectId,
+    ProjectReader, create_private_new,
 };
 
 /// Identifies the JSON export document type. Independent of product branding.
@@ -570,8 +571,34 @@ impl ExportPlan {
                 "this is the project's own file; choose a different name".into(),
             ));
         }
+        if is_project_database(&resolved) {
+            return Err(invalid(
+                "this file is a workbench project or backup; choose a different name".into(),
+            ));
+        }
         Ok(target)
     }
+}
+
+/// Whether `path` is an existing SQLite database stamped with the workbench
+/// project application ID: another project or a backup, which an export must
+/// never overwrite. Unreadable or short files are not projects.
+fn is_project_database(path: &Path) -> bool {
+    const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+    const APPLICATION_ID_OFFSET: usize = 68;
+    let mut header = [0u8; APPLICATION_ID_OFFSET + 4];
+    let read = fs::File::open(path).and_then(|mut file| {
+        use std::io::Read as _;
+        file.read_exact(&mut header)
+    });
+    read.is_ok()
+        && header.starts_with(SQLITE_MAGIC)
+        && u32::from_be_bytes([
+            header[APPLICATION_ID_OFFSET],
+            header[APPLICATION_ID_OFFSET + 1],
+            header[APPLICATION_ID_OFFSET + 2],
+            header[APPLICATION_ID_OFFSET + 3],
+        ]) == PROJECT_APPLICATION_ID
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {

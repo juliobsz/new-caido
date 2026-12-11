@@ -1205,6 +1205,113 @@ async fn scoped_and_unlabelled_rows_export_only_marked_ids(cx: &mut TestAppConte
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Backup and restore run beside export: marks and the preview stay with the
+/// project they were made in, so opening the restored copy starts with none.
+/// A redacted export from the restored project names exactly its marked IDs,
+/// writes the previewed bytes, and refuses to overwrite the restored project
+/// or the backup it came from.
+#[gpui_kit::test]
+async fn export_after_backup_restore_and_project_switch_is_guarded(cx: &mut TestAppContext) {
+    use super::super::backup::{BackupOperation, BackupState};
+
+    let fixture = Fixture::new("backup");
+    let backup = fixture.dir.join("backup.wbproj");
+    let restored = fixture.dir.join("restored.wbproj");
+    let (handle, view) = open_loaded(cx, &fixture).await;
+    let (secret_get, upload_post) = (fixture.ids[0], fixture.ids[1]);
+
+    // Marks and a preview in the source project.
+    ctrl_click_row(handle, cx, fixture.row(3));
+    press(handle, cx, "ctrl-shift-e");
+    preview(handle, &view, cx).await;
+
+    view.update(cx, |this, cx| {
+        this.start_backup_operation(BackupOperation::Backup, backup.clone(), cx)
+    });
+    cx.wait_for(handle, WAIT, |_, cx| !view.read(cx).backup.busy())
+        .await;
+    view.update(cx, |this, cx| {
+        assert!(matches!(this.backup, BackupState::Complete(_)));
+        // Backing up neither changes marks nor stales the preview.
+        assert!(this.export_plan_current());
+        this.start_backup_operation(
+            BackupOperation::Restore(backup.clone()),
+            restored.clone(),
+            cx,
+        )
+    });
+    cx.wait_for(handle, WAIT, |_, cx| !view.read(cx).backup.busy())
+        .await;
+    view.update(cx, |this, cx| {
+        assert!(matches!(this.backup, BackupState::Complete(_)));
+        this.open_project(&restored, cx);
+    });
+    cx.wait_for(handle, WAIT, |_, cx| {
+        let this = view.read(cx);
+        !this.core.project_busy()
+            && this
+                .browse
+                .as_ref()
+                .is_some_and(|b| b.session.complete() && b.session.row_count() == 3)
+    })
+    .await;
+    render(handle, cx);
+    view.read_with(cx, |this, _| {
+        assert!(
+            this.export.marks.is_empty(),
+            "marks stay with their project"
+        );
+        assert!(this.export.plan.is_none());
+        assert!(!this.export.panel_open);
+    });
+
+    // Redacted export from the restored project.
+    ctrl_click_row(handle, cx, fixture.row(1));
+    ctrl_click_row(handle, cx, fixture.row(2));
+    assert_eq!(marks(&view, cx), vec![secret_get, upload_post]);
+    press(handle, cx, "ctrl-shift-e");
+    preview(handle, &view, cx).await;
+    let text = view.read_with(cx, |this, _| {
+        let plan = this.export.plan.as_ref().unwrap();
+        let p = plan.preview();
+        assert_eq!(p.exchange_ids, vec![secret_get, upload_post]);
+        assert!(!p.effective.include_bodies && !p.effective.include_sensitive_headers);
+        assert_eq!(p.omitted_sensitive_headers().count(), 3);
+        plan.text().to_string()
+    });
+    assert!(!text.contains(TOKEN) && !text.contains(COOKIE));
+    assert!(!text.contains("/plain"));
+
+    // Neither the restored project nor the backup can be overwritten.
+    for target in [&restored, &backup] {
+        let before = std::fs::read(target).unwrap();
+        view.update(cx, |this, cx| this.export_traffic_to(target, cx));
+        wait_written(handle, &view, cx).await;
+        view.read_with(cx, |this, _| {
+            let error = this.export.write_error.as_deref().unwrap_or_default();
+            assert!(error.contains("choose a different name"), "{error}");
+            assert!(
+                this.export.plan.is_some(),
+                "the preview is kept for a retry"
+            );
+        });
+        assert_eq!(std::fs::read(target).unwrap(), before);
+    }
+
+    let out = fixture.dir.join("restored-export.json");
+    view.update(cx, |this, cx| this.export_traffic_to(&out, cx));
+    wait_written(handle, &view, cx).await;
+    view.read_with(cx, |this, _| {
+        assert_eq!(this.export.write_error, None);
+        assert_eq!(this.export.receipt.as_ref().unwrap().exchange_count, 2);
+    });
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+
+    view.update(cx, |this, cx| this.close_project(cx));
+    cx.wait_for(handle, WAIT, |_, cx| !view.read(cx).core.project_busy())
+        .await;
+}
+
 /// A failed write shows the error and keeps the plan and panel; a folder as
 /// destination is refused; a retry writes exactly the planned bytes and
 /// reports path, size, digest and count.

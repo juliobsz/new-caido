@@ -761,6 +761,39 @@ fn write_failures_leave_destination_and_source_unchanged() {
     );
 }
 
+/// Another project, such as a backup, is never overwritten by an export,
+/// while an ordinary existing file still can be.
+#[test]
+fn export_refuses_to_overwrite_another_project_or_backup() {
+    let dir = TempDir::new("other-project");
+    let mut project = new_project(&dir);
+    let id = store_complete(&mut project, "/b");
+    let backup = dir.join("backup.wbproj");
+    project.open_reader().unwrap().backup_to(&backup).unwrap();
+    let other = dir.join("other.wbproj");
+    Project::create(&other).unwrap().close().unwrap();
+    let reader = project.open_reader().unwrap();
+    let plan = prepare_export(
+        &reader,
+        &selection(&project, &[id]),
+        ExportOptions::default(),
+    )
+    .unwrap();
+    for target in [&backup, &other] {
+        let before = fs::read(target).unwrap();
+        let err = plan.write_to(target).unwrap_err();
+        assert!(
+            matches!(&err, ExportError::InvalidDestination { reason, .. } if reason.contains("project or backup")),
+            "{err}"
+        );
+        assert_eq!(fs::read(target).unwrap(), before);
+    }
+    let ordinary = dir.join("ordinary.json");
+    fs::write(&ordinary, b"not a project").unwrap();
+    plan.write_to(&ordinary).unwrap();
+    assert_eq!(fs::read(&ordinary).unwrap(), plan.bytes());
+}
+
 #[test]
 fn oversized_body_inclusion_is_refused_before_reading() {
     let dir = TempDir::new("large");
