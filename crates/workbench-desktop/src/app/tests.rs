@@ -2910,6 +2910,69 @@ async fn message_search_follows_saved_filters_in_tab_order(cx: &mut TestAppConte
     assert!(focused(cx, "saved-filter-name"));
 }
 
+/// With a selected exchange, the saved-filter panel and the annotation
+/// controls present, the search input opened by Ctrl+F sits between the
+/// annotation Remove button and Find next in both Tab directions, rather
+/// than jumping to the listener or inspection fields at the top.
+#[gpui_kit::test]
+async fn open_message_search_input_follows_annotation_in_tab_order(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("search-input-tabs", 5);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 5)
+    })
+    .await;
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |_, cx| view.read(cx).ready_window().is_some())
+        .await;
+    let focused = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).and_then(|e| e.focused()) == Some(true)
+        })
+        .unwrap()
+    };
+
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(cx, "saved-filter-name"));
+    press(handle, cx, "ctrl-f");
+    assert!(focused(cx, "message-search-input"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("saved-filter-panel").is_some());
+        assert!(window.try_find("annotation-remove").is_some());
+    })
+    .unwrap();
+
+    // Forward: input, Find next, Close.
+    press(handle, cx, "tab");
+    assert!(focused(cx, "message-search-next"), "tab from the input");
+    press(handle, cx, "tab");
+    assert!(focused(cx, "message-search-close"));
+    // Backward: Find next, input, annotation Remove.
+    press(handle, cx, "shift-tab");
+    assert!(focused(cx, "message-search-next"));
+    press(handle, cx, "shift-tab");
+    assert!(
+        focused(cx, "message-search-input"),
+        "shift-tab from Find next"
+    );
+    press(handle, cx, "shift-tab");
+    assert!(focused(cx, "annotation-remove"), "shift-tab from the input");
+    // And forward again from Remove into the input, then Find next.
+    press(handle, cx, "tab");
+    assert!(
+        focused(cx, "message-search-input"),
+        "tab from annotation Remove"
+    );
+    press(handle, cx, "tab");
+    assert!(focused(cx, "message-search-next"));
+}
+
 // --- Selected-host HTTPS inspection form (M3.2) -------------------------------
 
 /// A loopback port that was free a moment ago.

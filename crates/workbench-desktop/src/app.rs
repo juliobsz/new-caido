@@ -333,7 +333,7 @@ impl WorkbenchView {
             list_scroll: UniformListScrollHandle::new(),
             body_scroll: UniformListScrollHandle::new(),
             body_view: BodyView::Hex,
-            message_search: message_search::MessageSearch::new(cx.focus_handle()),
+            message_search: message_search::MessageSearch::new(cx),
             body_cursor: 0,
             body_anchor: None,
             smoke_launch,

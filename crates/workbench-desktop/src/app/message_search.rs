@@ -28,9 +28,11 @@ pub(super) struct MessageSearch {
 }
 
 impl MessageSearch {
-    pub(super) fn new(focus: FocusHandle) -> Self {
+    /// The input shares the search buttons' Tab index and precedes them in
+    /// render order, so Tab runs annotation Remove, input, Find next, Close.
+    pub(super) fn new(cx: &mut Context<WorkbenchView>) -> Self {
         Self {
-            focus,
+            focus: cx.focus_handle().tab_index(TAB_INDEX).tab_stop(true),
             open: false,
             query: String::new(),
             notice: String::new(),
@@ -385,11 +387,13 @@ impl WorkbenchView {
     }
 }
 
+/// After the annotation controls above the body (9-13), so Tab follows the
+/// detail pane top to bottom.
+const TAB_INDEX: isize = super::saved_filters::TAB_INDEX + 5;
+
 fn search_button(id: &'static str, text: &'static str) -> Button {
     Button::new(id)
-        // After the annotation controls above the body (9-13), so Tab
-        // follows the detail pane top to bottom.
-        .tab_index(14)
+        .tab_index(TAB_INDEX)
         .accessibility_label(text)
         .px_1()
         .border_1()
