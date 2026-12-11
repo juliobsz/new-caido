@@ -62,15 +62,17 @@ pub use exchange::{
     StartedExchange, StartedResponse, TerminalOutcome,
 };
 pub use scope::{SCOPE_WRITE_BUSY_WAIT, ScopeError};
+pub(crate) use snapshot::COMPANIONS;
 pub use snapshot::restore_backup;
-pub(crate) use storage::create_private_new;
 pub use storage::{LOCK_SUFFIX, is_user_private};
+pub(crate) use storage::{create_private_new, publish_new};
 
 pub(crate) use scope::ScopeChange;
 
 use annotation::{REQUIRED_V4_TABLES, SCHEMA_V4_EXTENSIONS};
 use exchange::{HistoryBounds, REQUIRED_V2_TABLES, ReadCounters, SCHEMA_V2_EXTENSIONS};
-use inspect::{Verdict, sidecar};
+use inspect::Verdict;
+pub(crate) use inspect::sidecar;
 use storage::WriterLock;
 
 use crate::history_filter::HistoryFilter;

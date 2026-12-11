@@ -17,7 +17,9 @@ use super::{
     sidecar, storage, validate_schema, validation_connection,
 };
 
-const COMPANIONS: [&str; 4] = ["-wal", "-shm", "-journal", storage::LOCK_SUFFIX];
+/// Companion files a project keeps beside its database. File names are
+/// compared with them case-insensitively.
+pub(crate) const COMPANIONS: [&str; 4] = ["-wal", "-shm", "-journal", storage::LOCK_SUFFIX];
 
 impl ProjectReader {
     /// Copy the current committed view through this independent WAL reader.

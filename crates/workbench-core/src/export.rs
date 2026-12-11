@@ -39,9 +39,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 
 use crate::project::{
-    BodyCaptureLayer, BodyCompleteness, BodyMeta, ExchangeDetail, ExchangeId, LOCK_SUFFIX,
+    BodyCaptureLayer, BodyCompleteness, BodyMeta, COMPANIONS, ExchangeDetail, ExchangeId,
     MessageDirection, MessageRevision, PROJECT_APPLICATION_ID, ProjectError, ProjectId,
-    ProjectReader, create_private_new,
+    ProjectReader, create_private_new, publish_new, sidecar,
 };
 
 /// Identifies the JSON export document type. Independent of product branding.
@@ -426,6 +426,10 @@ impl ExportPreview {
 
 // --- plan -----------------------------------------------------------------------
 
+/// Test hook run with the destination just before publication.
+#[cfg(any(test, feature = "test-faults"))]
+type PublishHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
 /// A fully rendered export ready to write. Immutable once prepared.
 #[derive(Clone)]
 pub struct ExportPlan {
@@ -435,6 +439,8 @@ pub struct ExportPlan {
     protected: Vec<PathBuf>,
     #[cfg(any(test, feature = "test-faults"))]
     fail_write_after: Option<usize>,
+    #[cfg(any(test, feature = "test-faults"))]
+    before_publish: Option<PublishHook>,
 }
 
 impl fmt::Debug for ExportPlan {
@@ -497,12 +503,25 @@ impl ExportPlan {
         self.fail_write_after = Some(bytes);
     }
 
+    /// Runs `hook` with the destination after the temporary file is written
+    /// and before it is published, so a test can order a competing writer
+    /// deterministically.
+    #[cfg(any(test, feature = "test-faults"))]
+    pub fn before_publish_for_test(&mut self, hook: impl Fn(&Path) + Send + Sync + 'static) {
+        self.before_publish = Some(std::sync::Arc::new(hook));
+    }
+
     /// Writes the planned bytes to `path` through a user-private temporary
-    /// file in the same directory, then renames it into place. On failure an
-    /// existing destination file is unchanged and the temporary file removed.
+    /// file in the same directory, then publishes it.
+    ///
+    /// A destination that did not exist when checked is published with a
+    /// no-replace rename, so a file created there in the meantime (a project,
+    /// a backup, anything) keeps the name and the export fails. An existing
+    /// ordinary file the user chose to replace is checked again immediately
+    /// before the replacing rename. On failure the temporary file is removed.
     pub fn write_to(&self, path: impl AsRef<Path>) -> Result<ExportReceipt, ExportError> {
         let path = path.as_ref();
-        let target = self.check_destination(path)?;
+        let (target, existing) = self.check_destination(path)?;
         let parent = target.parent().unwrap_or(Path::new("."));
         let tmp = unique_temp_path(parent, &target);
         let failure = |reason: String| ExportError::Write {
@@ -525,9 +544,29 @@ impl ExportPlan {
             let _ = fs::remove_file(&tmp);
             return Err(failure(format!("could not write the export file: {err}")));
         }
-        if let Err(err) = fs::rename(&tmp, &target) {
+        #[cfg(any(test, feature = "test-faults"))]
+        if let Some(hook) = &self.before_publish {
+            hook(&target);
+        }
+
+        let published = match existing {
+            Destination::Absent => match publish_no_replace(&tmp, &target) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(failure(
+                    "another file was created at this name while the export was being written; \
+                     it was left unchanged. Export again to choose a destination"
+                        .into(),
+                )),
+                Err(err) => Err(failure(format!("could not publish the export file: {err}"))),
+            },
+            Destination::Existing => self.check_not_project(&target, path).and_then(|()| {
+                fs::rename(&tmp, &target)
+                    .map_err(|err| failure(format!("could not publish the export file: {err}")))
+            }),
+        };
+        if let Err(err) = published {
             let _ = fs::remove_file(&tmp);
-            return Err(failure(format!("could not publish the export file: {err}")));
+            return Err(err);
         }
         Ok(ExportReceipt {
             path: path.to_path_buf(),
@@ -538,9 +577,9 @@ impl ExportPlan {
         })
     }
 
-    /// Resolves `path` and refuses directories, missing parents and the
-    /// project's own files.
-    fn check_destination(&self, path: &Path) -> Result<PathBuf, ExportError> {
+    /// Resolves `path` and refuses directories, missing parents, project
+    /// companion names, the open project's files and any other project.
+    fn check_destination(&self, path: &Path) -> Result<(PathBuf, Destination), ExportError> {
         let invalid = |reason: String| ExportError::InvalidDestination {
             path: path.to_path_buf(),
             reason,
@@ -548,6 +587,9 @@ impl ExportPlan {
         let Some(name) = path.file_name() else {
             return Err(invalid("choose a file name".into()));
         };
+        if is_companion_name(name) {
+            return Err(invalid(COMPANION_NAME.into()));
+        }
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
@@ -561,22 +603,87 @@ impl ExportPlan {
         if target.is_dir() {
             return Err(invalid("a folder already has this name".into()));
         }
-        let resolved = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        self.check_not_project(&target, path)?;
+        let existing = match fs::symlink_metadata(&target) {
+            Ok(_) => Destination::Existing,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Destination::Absent,
+            Err(err) => return Err(invalid(format!("could not inspect the file: {err}"))),
+        };
+        Ok((target, existing))
+    }
+
+    /// Refuses `target` when it, or the file a link resolves to, is the open
+    /// project's database or companion, has a companion-file name, carries a
+    /// project header, or has project companion files beside it: a project
+    /// whose committed data may still be only in its WAL, or one being
+    /// created or held open by another writer.
+    fn check_not_project(&self, target: &Path, display: &Path) -> Result<(), ExportError> {
+        let invalid = |reason: &str| ExportError::InvalidDestination {
+            path: display.to_path_buf(),
+            reason: reason.to_string(),
+        };
+        let resolved = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
         if self
             .protected
             .iter()
-            .any(|p| same_path(p, &resolved) || same_path(p, &target))
+            .any(|p| same_path(p, &resolved) || same_path(p, target))
         {
             return Err(invalid(
-                "this is the project's own file; choose a different name".into(),
+                "this is the project's own file; choose a different name",
             ));
+        }
+        if resolved.file_name().is_some_and(is_companion_name) {
+            return Err(invalid(COMPANION_NAME));
         }
         if is_project_database(&resolved) {
             return Err(invalid(
-                "this file is a workbench project or backup; choose a different name".into(),
+                "this file is a workbench project or backup; choose a different name",
             ));
         }
-        Ok(target)
+        for candidate in [target, resolved.as_path()] {
+            if COMPANIONS
+                .iter()
+                .any(|suffix| fs::symlink_metadata(sidecar(candidate, suffix)).is_ok())
+            {
+                return Err(invalid(
+                    "workbench project files are next to this name; choose a different name",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+const COMPANION_NAME: &str = "this name is a project companion file (-wal, -shm, -journal or .lock); choose a different name";
+
+/// Whether the destination existed when it was checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Destination {
+    Absent,
+    Existing,
+}
+
+/// Whether a file name ends with a project companion suffix, ignoring ASCII
+/// case: the rule backup and restore apply to their destinations.
+fn is_companion_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    COMPANIONS.iter().any(|suffix| {
+        name.len() >= suffix.len()
+            && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    })
+}
+
+/// Moves `source` to `destination` only if nothing exists there: the
+/// platform no-replace rename backup and restore publish with, or a hard link
+/// (which also fails on an existing destination) where that is unavailable.
+fn publish_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    match publish_new(source, destination) {
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            fs::hard_link(source, destination)?;
+            let _ = fs::remove_file(source);
+            Ok(())
+        }
+        other => other,
     }
 }
 
@@ -621,10 +728,8 @@ fn unique_temp_path(parent: &Path, target: &Path) -> PathBuf {
 fn protected_paths(db: &Path) -> Vec<PathBuf> {
     let db = fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
     let mut paths = vec![db.clone()];
-    for suffix in ["-wal", "-shm", "-journal", LOCK_SUFFIX] {
-        let mut name = db.as_os_str().to_owned();
-        name.push(suffix);
-        paths.push(PathBuf::from(name));
+    for suffix in COMPANIONS {
+        paths.push(sidecar(&db, suffix));
     }
     paths
 }
@@ -772,6 +877,8 @@ pub fn prepare_export(
         protected: protected_paths(&reader.info().path),
         #[cfg(any(test, feature = "test-faults"))]
         fail_write_after: None,
+        #[cfg(any(test, feature = "test-faults"))]
+        before_publish: None,
     })
 }
 

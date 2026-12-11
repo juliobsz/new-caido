@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use super::*;
 use crate::project::{
-    BodyId, FinishExchange, FinishMessage, HeaderFidelity, HeaderField, NewBody, NewRequest,
-    NewResponse, Project, RevisionId, TerminalOutcome, is_user_private,
+    BodyId, FinishExchange, FinishMessage, HeaderFidelity, HeaderField, LOCK_SUFFIX, NewBody,
+    NewRequest, NewResponse, Project, RevisionId, TerminalOutcome, is_user_private, restore_backup,
 };
 
 const COOKIE_SECRET: &str = "synthetic-cookie-secret-71c2";
@@ -759,6 +759,184 @@ fn write_failures_leave_destination_and_source_unchanged() {
         project.read_body_range(body.id, 0, 64).unwrap().bytes,
         BINARY_BODY.to_vec()
     );
+}
+
+/// A crashed project whose committed exchanges are still only in its WAL:
+/// a disposable byte copy of a live project's database and `-wal`, plus a
+/// foreign writer lock. Exports aimed at any of its files, in any letter
+/// case, or at a name with companions beside it are refused, every file stays
+/// byte-identical, and reopening the copy still recovers all three
+/// exchanges.
+#[test]
+fn crashed_project_companions_and_foreign_locks_are_never_overwritten() {
+    let dir = TempDir::new("crashed");
+    let mut source = new_project(&dir);
+    let first = store_complete(&mut source, "/one");
+    store_complete(&mut source, "/two");
+    store_complete(&mut source, "/three");
+    let source_path = source.info().path.clone();
+    let source_wal = with_suffix(&source_path, "-wal");
+    assert!(
+        fs::metadata(&source_wal).unwrap().len() > 0,
+        "commits are in the WAL"
+    );
+
+    // Crash state: the files as they are while the writer still holds them.
+    let crashed_dir = TempDir::new("crashed-copy");
+    let crashed = crashed_dir.join("crashed.wbproj");
+    fs::copy(&source_path, &crashed).unwrap();
+    fs::copy(&source_wal, with_suffix(&crashed, "-wal")).unwrap();
+    let foreign = crashed_dir.join("held.wbproj");
+    fs::write(with_suffix(&foreign, LOCK_SUFFIX), b"").unwrap();
+    let beside = crashed_dir.join("report.json");
+    fs::write(with_suffix(&beside, "-journal"), b"synthetic journal").unwrap();
+
+    let reader = source.open_reader().unwrap();
+    let plan = prepare_export(
+        &reader,
+        &selection(&source, &[first]),
+        ExportOptions::default(),
+    )
+    .unwrap();
+    let snapshot = |dir: &TempDir| -> Vec<(String, Vec<u8>)> {
+        dir.names()
+            .into_iter()
+            .map(|name| {
+                let bytes = fs::read(dir.join(&name)).unwrap();
+                (name, bytes)
+            })
+            .collect()
+    };
+    let before = snapshot(&crashed_dir);
+
+    let mut targets = vec![
+        crashed.clone(),
+        with_suffix(&crashed, "-wal"),
+        with_suffix(&crashed, "-WAL"),
+        with_suffix(&crashed, "-shm"),
+        with_suffix(&crashed, "-journal"),
+        with_suffix(&crashed, ".LOCK"),
+        with_suffix(&foreign, LOCK_SUFFIX),
+        foreign.clone(),
+        beside.clone(),
+        crashed_dir.join("fresh.wbproj-wal"),
+    ];
+    if cfg!(windows) {
+        targets.push(crashed_dir.join("CRASHED.WBPROJ-wal"));
+    }
+    for target in &targets {
+        let err = plan.write_to(target).unwrap_err();
+        assert!(
+            matches!(err, ExportError::InvalidDestination { .. }),
+            "{}: {err}",
+            target.display()
+        );
+    }
+    assert_eq!(
+        snapshot(&crashed_dir),
+        before,
+        "no file changed or appeared"
+    );
+
+    drop(reader);
+    drop(source);
+    let recovered = Project::open(&crashed).unwrap();
+    assert_eq!(recovered.exchange_count().unwrap(), 3);
+}
+
+/// A destination that is absent when checked is published without replacing:
+/// a project created, a backup restored or any file written at that name
+/// after the check keeps it, the export fails, and no temporary file remains.
+#[test]
+fn files_created_at_an_absent_destination_after_the_check_keep_the_name() {
+    let dir = TempDir::new("race-absent");
+    let mut project = new_project(&dir);
+    let id = store_complete(&mut project, "/race");
+    let backup = dir.join("source-backup.wbproj");
+    project.open_reader().unwrap().backup_to(&backup).unwrap();
+    let reader = project.open_reader().unwrap();
+    let plan = prepare_export(
+        &reader,
+        &selection(&project, &[id]),
+        ExportOptions::default(),
+    )
+    .unwrap();
+
+    type Claim = fn(&Path, &Path);
+    let claims: [(&str, Claim); 3] = [
+        ("created", |target, _| {
+            let mut created = Project::create(target).unwrap();
+            store_complete(&mut created, "/winner");
+            created.close().unwrap();
+        }),
+        ("restored", |target, backup| {
+            restore_backup(backup, target).unwrap()
+        }),
+        ("ordinary", |target, _| {
+            fs::write(target, b"winner").unwrap()
+        }),
+    ];
+    for (label, claim) in claims {
+        let target = dir.join(&format!("claimed-{label}.wbproj"));
+        let mut racing = plan.clone();
+        let backup = backup.clone();
+        racing.before_publish_for_test(move |target| claim(target, &backup));
+        let err = racing.write_to(&target).unwrap_err();
+        assert!(
+            matches!(&err, ExportError::Write { reason, .. } if reason.contains("was left unchanged")),
+            "{label}: {err}"
+        );
+        let winner = fs::read(&target).unwrap();
+        assert_ne!(winner, plan.bytes(), "{label}: export replaced the winner");
+        assert!(
+            !dir.names().iter().any(|n| n.contains(".export-")),
+            "{label}: no temporary file remains"
+        );
+        if label == "ordinary" {
+            assert_eq!(winner, b"winner");
+        } else {
+            let reopened = Project::open(&target).unwrap();
+            assert_eq!(reopened.exchange_count().unwrap(), 1, "{label}");
+        }
+    }
+}
+
+/// An existing ordinary file the user chose to replace is checked again just
+/// before the rename: if it became a project in the meantime it is kept, and
+/// otherwise the intentional replacement still happens.
+#[test]
+fn an_existing_file_is_rechecked_before_replacement() {
+    let dir = TempDir::new("race-existing");
+    let mut project = new_project(&dir);
+    let id = store_complete(&mut project, "/race");
+    let backup = dir.join("source-backup.wbproj");
+    project.open_reader().unwrap().backup_to(&backup).unwrap();
+    let reader = project.open_reader().unwrap();
+    let plan = prepare_export(
+        &reader,
+        &selection(&project, &[id]),
+        ExportOptions::default(),
+    )
+    .unwrap();
+
+    let target = dir.join("report.json");
+    fs::write(&target, b"old report").unwrap();
+    let mut racing = plan.clone();
+    let project_bytes = fs::read(&backup).unwrap();
+    racing.before_publish_for_test(move |target| fs::write(target, &project_bytes).unwrap());
+    let names_before = dir.names();
+    let err = racing.write_to(&target).unwrap_err();
+    assert!(
+        matches!(&err, ExportError::InvalidDestination { reason, .. } if reason.contains("project or backup")),
+        "{err}"
+    );
+    assert_eq!(fs::read(&target).unwrap(), fs::read(&backup).unwrap());
+    assert_eq!(dir.names(), names_before, "no temporary file remains");
+
+    let ordinary = dir.join("ordinary.json");
+    fs::write(&ordinary, b"old report").unwrap();
+    plan.write_to(&ordinary).unwrap();
+    assert_eq!(fs::read(&ordinary).unwrap(), plan.bytes());
 }
 
 /// Another project, such as a backup, is never overwritten by an export,
