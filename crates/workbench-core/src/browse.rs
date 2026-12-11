@@ -19,9 +19,12 @@
 //!   never spliced into, duplicated in or skipped by later pages. At most
 //!   [`DEFAULT_RESIDENT_PAGES`] pages are held; an evicted page is read again
 //!   with its recorded cursor (page 0 below the high-water mark), so its rows
-//!   and their positions are the same. Showing arrivals above the high-water
-//!   mark is left to live capture (M2), which can read them in ascending order
-//!   from the high-water sequence.
+//!   and their positions are the same. Arrivals above the high-water mark are
+//!   read by live refreshes in ascending order and shown on top. Once a full
+//!   page of them is older than the newest partial page, it is folded into
+//!   the paged history above page 0 (raising the high-water mark), so live
+//!   arrivals stay below one page and sustained capture holds a bounded number
+//!   of summaries.
 //! - Selecting an exchange first reads its metadata, ordered headers and body
 //!   metadata ([`ProjectReader::read_exchange`]), with no body bytes. Only
 //!   then is one bounded body window of at most [`BODY_WINDOW_LEN`] bytes read.
@@ -715,6 +718,7 @@ impl BrowseSession {
             self.viewport = row..row + 1;
         }
         self.evict();
+        self.fold_live_pages();
         Accepted::Applied
     }
 
@@ -755,7 +759,10 @@ impl BrowseSession {
                 refresh_ids.push(id);
             }
         }
-        for row in &self.live {
+        // Live rows plus resident pages, which hold folded live rows: both
+        // are bounded, so the scan does not grow with the session.
+        let resident = self.pages.iter().filter_map(|p| p.rows.as_ref()).flatten();
+        for row in self.live.iter().chain(resident) {
             if row.state.is_active() && seen.insert(row.id) {
                 refresh_ids.push(row.id);
             }
@@ -836,6 +843,7 @@ impl BrowseSession {
                 updated_selected = true;
             }
         }
+        self.fold_live_pages();
         (
             Accepted::Applied,
             LiveRefreshOutcome {
@@ -845,6 +853,67 @@ impl BrowseSession {
                 requery: false,
             },
         )
+    }
+
+    /// Bounds the live arrivals: moves every complete page of the oldest live
+    /// rows into the paged history above page 0, where it is evicted and read
+    /// again by cursor like any other page. Rows keep their indices, order and
+    /// IDs, so the selection, viewport and scroll positions are unchanged; only
+    /// page numbers grow by the number of folded pages. Runs only while no page
+    /// read or requery anchor is pending, so no outstanding [`PageRequest`]
+    /// carries a page number from before the fold; a deferred fold runs after
+    /// the next accepted page or live refresh.
+    fn fold_live_pages(&mut self) {
+        let folds = self.live.len() / self.page_size;
+        if folds == 0
+            || self.appending.is_some()
+            || !self.refilling.is_empty()
+            || self.anchor.is_some()
+        {
+            return;
+        }
+        let fold_len = folds * self.page_size;
+        let keep = self.live.len() - fold_len;
+        // `live` is newest first, so the folded rows are its tail, still
+        // newest first, and sit directly above the old page 0.
+        let folded: Vec<ExchangeSummary> = self.live.drain(keep..).collect();
+        let mut slots = Vec::with_capacity(folds);
+        let mut before_seq = Some(folded[0].seq + 1);
+        for chunk in folded.chunks(self.page_size) {
+            for row in chunk {
+                self.live_seq.remove(&row.id);
+            }
+            let last_seq = chunk[chunk.len() - 1].seq;
+            slots.push(PageSlot {
+                before_seq,
+                len: chunk.len(),
+                last_seq,
+                rows: Some(chunk.to_vec()),
+                error: None,
+            });
+            before_seq = Some(last_seq);
+        }
+        // Page 0 is now the newest folded page; refetching it never includes
+        // later arrivals.
+        self.high_water = Some(folded[0].seq);
+        // Live rows matched with the newer response watermark, and any row
+        // behind the live cursor whose membership changed since would have
+        // requested a requery, so pages read with it keep the same rows.
+        if self.filter.status.is_some() {
+            self.response_watermark = self.checked_response;
+        }
+        self.pages.splice(0..0, slots);
+        self.paged_row_count += fold_len;
+        self.paged_index.clear();
+        for (page, slot) in self.pages.iter().enumerate() {
+            if let Some(rows) = &slot.rows {
+                for (offset, row) in rows.iter().enumerate() {
+                    self.paged_index
+                        .insert(row.id, page * self.page_size + offset);
+                }
+            }
+        }
+        self.evict();
     }
 
     fn live_index_of(&self, id: ExchangeId) -> Option<usize> {
@@ -918,9 +987,10 @@ impl BrowseSession {
         }
     }
 
-    /// Highest sequence covered by the paged history, fixed by the first page.
-    /// Exchanges stored later have a larger sequence; they are not part of
-    /// this session's pages, including refetches of page 0.
+    /// Highest sequence covered by the paged history: set by the first page
+    /// and raised only when live arrivals are folded into pages. Exchanges
+    /// stored later have a larger sequence; they are not part of this
+    /// session's pages, including refetches of page 0.
     pub const fn high_water(&self) -> Option<i64> {
         self.high_water
     }
@@ -961,6 +1031,12 @@ impl BrowseSession {
     /// Summary rows currently held (live arrivals plus resident paged rows).
     pub fn resident_rows(&self) -> usize {
         self.live.len() + self.paged_index.len()
+    }
+
+    /// Live arrivals not yet folded into pages: fewer than one page after any
+    /// live refresh or page read accepted while no other page read was pending.
+    pub fn live_rows(&self) -> usize {
+        self.live.len()
     }
 
     /// Why the last append failed: no further page is read below the

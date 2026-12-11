@@ -1487,3 +1487,342 @@ fn message_search_bounds_reads_and_the_committed_prefix() {
     assert_eq!(reader.read_stats().body_range_reads, reads);
     assert_eq!(reader.read_stats().summary_queries, 0);
 }
+
+// --- bounded live history (M4.3) -------------------------------------------
+
+/// Runs live refreshes until no more arrivals are pending, as the desktop
+/// does while `has_more` is set, and returns the combined outcome.
+fn live_refresh(
+    session: &mut BrowseSession,
+    reader: &ProjectReader,
+    updated: &[ExchangeId],
+) -> LiveRefreshOutcome {
+    let mut total = LiveRefreshOutcome::default();
+    let mut updated = updated;
+    loop {
+        let request = session.live_refresh_request(updated).unwrap();
+        updated = &[];
+        let result = request.run(reader);
+        let (accepted, outcome) = session.accept_live_refresh(request, result);
+        assert_eq!(accepted, Accepted::Applied);
+        total.prepended += outcome.prepended;
+        total.updated_selected |= outcome.updated_selected;
+        total.requery |= outcome.requery;
+        if !outcome.has_more || outcome.requery {
+            return total;
+        }
+    }
+}
+
+/// Scrolls the whole history from the top, refilling evicted pages, and
+/// returns every row's sequence in display order.
+fn scroll_all(session: &mut BrowseSession, reader: &ProjectReader, height: usize) -> Vec<i64> {
+    let mut seqs = Vec::new();
+    let mut top = 0;
+    loop {
+        for request in session.show_rows(top..top + height) {
+            let result = request.run(reader);
+            assert_eq!(session.accept_page(request, result), Accepted::Applied);
+        }
+        assert!(session.page_error().is_none(), "{:?}", session.page_error());
+        let end = (top + height).min(session.row_count());
+        for row in top..end {
+            let summary = session
+                .row(row)
+                .unwrap_or_else(|| panic!("row {row} not resident after show_rows"));
+            seqs.push(summary.seq);
+        }
+        top = end;
+        if end == session.row_count() && session.exhausted() && !session.page_loading() {
+            break;
+        }
+    }
+    seqs
+}
+
+/// Sustained capture: hundreds of arrivals across many page boundaries keep
+/// the live arrivals below one page and the held summaries bounded, while
+/// every stored row stays reachable by paging, in order and exactly once,
+/// the selection keeps its exchange and row, and no body chunk is read.
+#[test]
+fn sustained_live_arrivals_fold_into_pages_and_stay_bounded() {
+    let dir = TempDir::new("live-bound");
+    let mut project = Project::create(dir.0.join("live.wbproj")).unwrap();
+    let options = StoreOptions {
+        seed: DEFAULT_SEED,
+        rows: 25,
+        large_bodies: false,
+        leave_last_active: false,
+    };
+    fixture::store_history(&mut project, &options).unwrap();
+    let mut reader = project.open_reader().unwrap();
+    let probe = ReadProbe::attach(&mut reader);
+    probe.deny_body_chunks(true);
+    const PAGE: usize = 10;
+    const RESIDENT: usize = 3;
+    let mut session = BrowseSession::with_residency(31, project.info().id.clone(), PAGE, RESIDENT);
+    page_all(&mut session, &reader, |_| {});
+    for request in session.show_rows(0..12) {
+        let result = request.run(&reader);
+        session.accept_page(request, result);
+    }
+    let selected_req = session.select_row(4).unwrap();
+    let selected = selected_req.exchange_id;
+    let result = selected_req.run(&reader);
+    assert_eq!(
+        session.accept_detail(selected_req, result).0,
+        Accepted::Applied
+    );
+    let selected_seq = session.row(4).unwrap().seq;
+
+    let mut stored = 25usize;
+    let mut max_live = 0;
+    let mut max_resident_rows = 0;
+    let mut max_resident_pages = 0;
+    for batch in 0..71 {
+        // 7 arrivals per refresh, so page boundaries fall inside batches.
+        for i in 0..7 {
+            store_exchange(
+                &mut project,
+                &format!("/live/{batch}/{i}"),
+                Some(b"r"),
+                None,
+            );
+            stored += 1;
+        }
+        let outcome = live_refresh(&mut session, &reader, &[]);
+        assert_eq!(outcome.prepended, 7);
+        // The table shows the top rows while traffic arrives.
+        for request in session.show_rows(0..12) {
+            let result = request.run(&reader);
+            session.accept_page(request, result);
+        }
+        max_live = max_live.max(session.live_rows());
+        max_resident_rows = max_resident_rows.max(session.resident_rows());
+        max_resident_pages = max_resident_pages.max(session.resident_pages());
+        assert_eq!(session.row_count(), stored);
+        // The selected exchange keeps its identity and moves down by the arrivals.
+        assert_eq!(session.selected(), Some(selected));
+        let row = session.selected_row().unwrap();
+        assert_eq!(row, 4 + stored - 25);
+        if let Some(summary) = session.row(row) {
+            assert_eq!(summary.id, selected);
+        }
+        assert_eq!(session.row(0).unwrap().seq, stored as i64);
+    }
+    assert_eq!(stored, 522);
+    assert!(max_live < PAGE, "live arrivals peaked at {max_live}");
+    assert!(
+        max_resident_pages <= RESIDENT,
+        "resident pages peaked at {max_resident_pages}"
+    );
+    assert!(
+        max_resident_rows < PAGE + RESIDENT * PAGE,
+        "held summaries peaked at {max_resident_rows}"
+    );
+    assert!(
+        session.pages_loaded() >= 50,
+        "{} pages",
+        session.pages_loaded()
+    );
+    assert_eq!(
+        session.high_water(),
+        Some((stored - session.live_rows()) as i64)
+    );
+
+    // Every stored row is reachable, newest first, exactly once.
+    let seqs = scroll_all(&mut session, &reader, 9);
+    let expected: Vec<i64> = (1..=stored as i64).rev().collect();
+    assert_eq!(seqs, expected);
+    let selected_row = session.selected_row().unwrap();
+    for request in session.show_rows(selected_row..selected_row + 1) {
+        let result = request.run(&reader);
+        session.accept_page(request, result);
+    }
+    assert_eq!(session.row(selected_row).unwrap().id, selected);
+    assert_eq!(session.row(selected_row).unwrap().seq, selected_seq);
+    assert_eq!(session.row_of(selected), Some(selected_row));
+    assert!(session.resident_pages() <= RESIDENT);
+    assert_eq!(probe.counts().2, 0, "no body_chunks statement");
+    assert_eq!(reader.read_stats().body_chunk_rows, 0);
+}
+
+/// An unfinished exchange folded into a page is still refreshed when it
+/// completes, even if its update notification was collapsed, while its page
+/// is resident; once evicted, a refill reads its current state.
+#[test]
+fn folded_unfinished_rows_keep_live_updates() {
+    let dir = TempDir::new("live-fold-active");
+    let mut project = Project::create(dir.0.join("live.wbproj")).unwrap();
+    store_exchange(&mut project, "/seed", Some(b"s"), None);
+    let mut reader = project.open_reader().unwrap();
+    let probe = ReadProbe::attach(&mut reader);
+    probe.deny_body_chunks(true);
+    let mut session = BrowseSession::with_residency(32, project.info().id.clone(), 4, 2);
+    let first = session.next_page_request().unwrap();
+    let result = first.run(&reader);
+    session.accept_page(first, result);
+    session.show_rows(0..3);
+
+    let active = begin_connect(&mut project, "active.test:443");
+    for i in 0..6 {
+        store_exchange(&mut project, &format!("/after/{i}"), Some(b"a"), None);
+    }
+    live_refresh(&mut session, &reader, &[]);
+    // 7 arrivals with 4-row pages: one page folded, holding the active row.
+    assert_eq!(session.live_rows(), 3);
+    assert_eq!(session.high_water(), Some(5));
+    let row = session.row_of(active.exchange_id).unwrap();
+    assert_eq!(row, 6);
+    assert_eq!(session.row(row).unwrap().state, ExchangeState::Active);
+
+    project
+        .finish_exchange(
+            active.exchange_id,
+            &FinishExchange::complete(Some(9), Some(8)),
+        )
+        .unwrap();
+    // No update notification: the resident-row scan still asks for it.
+    let request = session.live_refresh_request(&[]).unwrap();
+    assert!(request.refresh_ids.contains(&active.exchange_id));
+    let result = request.run(&reader);
+    session.accept_live_refresh(request, result);
+    assert_eq!(session.row(row).unwrap().state, ExchangeState::Complete);
+
+    // An unfinished row whose page is evicted reads its current state on refill.
+    let late = begin_connect(&mut project, "late.test:443");
+    for i in 0..12 {
+        store_exchange(&mut project, &format!("/more/{i}"), Some(b"m"), None);
+    }
+    live_refresh(&mut session, &reader, &[]);
+    project
+        .finish_exchange(
+            late.exchange_id,
+            &FinishExchange::complete(Some(9), Some(8)),
+        )
+        .unwrap();
+    let seqs = scroll_all(&mut session, &reader, 3);
+    assert_eq!(seqs.len(), session.row_count());
+    assert_eq!(seqs, (1..=21).rev().collect::<Vec<i64>>());
+    let late_row = 21 - 9; // sequence 9 counted from the newest row
+    for request in session.show_rows(late_row..late_row + 1) {
+        let result = request.run(&reader);
+        session.accept_page(request, result);
+    }
+    let late_summary = session.row(late_row).unwrap();
+    assert_eq!(late_summary.id, late.exchange_id);
+    assert_eq!(late_summary.state, ExchangeState::Complete);
+    assert_eq!(probe.counts().2, 0);
+}
+
+/// A fold waits while a page read is in flight, so the read's page number
+/// stays valid; the fold then runs when that page is accepted.
+#[test]
+fn folding_waits_for_pending_page_reads() {
+    let dir = TempDir::new("live-fold-defer");
+    let mut project = Project::create(dir.0.join("live.wbproj")).unwrap();
+    for i in 0..12 {
+        store_exchange(&mut project, &format!("/base/{i}"), Some(b"b"), None);
+    }
+    let reader = project.open_reader().unwrap();
+    let mut session = BrowseSession::with_residency(33, project.info().id.clone(), 4, 2);
+    let seqs = scroll_all(&mut session, &reader, 4);
+    assert_eq!(seqs.len(), 12);
+    // The top page was evicted while scrolling; show it again and keep the read pending.
+    let pending = session.show_rows(0..4);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].page, 0);
+
+    for i in 0..9 {
+        store_exchange(&mut project, &format!("/new/{i}"), Some(b"n"), None);
+    }
+    live_refresh(&mut session, &reader, &[]);
+    assert_eq!(
+        session.live_rows(),
+        9,
+        "fold deferred while page 0 is being read"
+    );
+    assert_eq!(session.high_water(), Some(12));
+
+    let request = pending.into_iter().next().unwrap();
+    let result = request.run(&reader);
+    assert_eq!(session.accept_page(request, result), Accepted::Applied);
+    assert!(session.page_error().is_none(), "{:?}", session.page_error());
+    assert_eq!(session.live_rows(), 1);
+    assert_eq!(session.high_water(), Some(20));
+    let seqs = scroll_all(&mut session, &reader, 5);
+    assert_eq!(seqs, (1..=21).rev().collect::<Vec<i64>>());
+}
+
+/// Folding keeps a filtered session's membership: only matching arrivals
+/// are held and paged, folded pages refill with the same rows, and a late
+/// status match behind the live cursor still requests a requery.
+#[test]
+fn filtered_folds_keep_membership_and_requery() {
+    let dir = TempDir::new("live-fold-filter");
+    let mut project = Project::create(dir.0.join("live.wbproj")).unwrap();
+    store_exchange(&mut project, "/seed", Some(b"s"), None);
+    let mut reader = project.open_reader().unwrap();
+    let probe = ReadProbe::attach(&mut reader);
+    probe.deny_body_chunks(true);
+    let filter = HistoryFilter::parse("host=probe.test and status=200").unwrap();
+    let mut session = BrowseSession::with_filter(34, project.info().id.clone(), 3, filter);
+    let first = session.next_page_request().unwrap();
+    let result = first.run(&reader);
+    session.accept_page(first, result);
+
+    let mut matching = vec![1i64];
+    let mut seq = 1i64;
+    for i in 0..20 {
+        // A non-matching exchange between matching ones.
+        begin_connect(&mut project, "other.test:443");
+        seq += 1;
+        store_exchange(&mut project, &format!("/m/{i}"), Some(b"m"), None);
+        seq += 1;
+        matching.push(seq);
+        live_refresh(&mut session, &reader, &[]);
+        assert!(session.live_rows() < 3);
+    }
+    matching.reverse();
+    let seqs = scroll_all(&mut session, &reader, 2);
+    assert_eq!(seqs, matching);
+
+    // A pending exchange behind the live cursor that later gets a 200
+    // response joins the query: the session asks for a requery.
+    let pending = project
+        .begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "GET".into(),
+            authority: "probe.test".into(),
+            path: "/pending".into(),
+            protocol_version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            fidelity: HeaderFidelity::ParsedFields,
+            started_at_ms: 1,
+            body: None,
+        })
+        .unwrap();
+    for i in 0..4 {
+        store_exchange(&mut project, &format!("/after/{i}"), Some(b"a"), None);
+    }
+    let outcome = live_refresh(&mut session, &reader, &[]);
+    assert!(!outcome.requery);
+    project
+        .begin_response(
+            pending.exchange_id,
+            &NewResponse {
+                status_code: 200,
+                reason_phrase: None,
+                protocol_version: "HTTP/1.1".into(),
+                headers: Vec::new(),
+                fidelity: HeaderFidelity::ParsedFields,
+                recorded_at_ms: 2,
+                body: None,
+            },
+        )
+        .unwrap();
+    let outcome = live_refresh(&mut session, &reader, &[]);
+    assert!(outcome.requery);
+    assert_eq!(probe.counts().2, 0);
+}
