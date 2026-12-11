@@ -6,7 +6,7 @@
 //! [`BrowseSession`] tags every request; results that arrive after the
 //! project, selection, direction or window changed are discarded.
 
-use super::{MONO, WorkbenchView};
+use super::{MONO, WorkbenchView, scope};
 use gpui_kit::{prelude::*, *};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -916,8 +916,10 @@ impl WorkbenchView {
         };
         let state = state_text(summary);
         let marked = self.is_export_marked(summary.id);
+        // From the loaded summary only: labelling reads no detail or body.
+        let scope_label = self.scope_label(summary);
         let label = format!(
-            "Exchange {}, {} {}{}, status {}, {}{}",
+            "Exchange {}, {} {}{}, status {}, {}, {}{}",
             summary.seq,
             summary.method,
             summary.authority,
@@ -926,6 +928,7 @@ impl WorkbenchView {
                 .status_code
                 .map_or_else(|| "none".to_string(), |s| s.to_string()),
             state,
+            scope::scope_row_label(scope_label),
             if marked { ", marked for export" } else { "" }
         );
         let cell = |w: f32| {
@@ -957,6 +960,11 @@ impl WorkbenchView {
             }))
             .child(self.render_export_mark(row, summary.id, summary.seq, cx))
             .child(cell(56.).child(summary.seq.to_string()))
+            .child(
+                cell(40.)
+                    .text_color(scope::scope_cell_color(scope_label))
+                    .child(scope::scope_cell_text(scope_label)),
+            )
             .child(cell(64.).child(summary.method.clone()))
             .child(cell(150.).child(summary.authority.clone()))
             .child(
@@ -1078,6 +1086,7 @@ impl WorkbenchView {
                     .text_color(rgb(0xf5e0dc))
                     .child(title),
             )
+            .child(self.render_detail_scope(summary))
             .child(self.render_annotation(summary.id, window, cx))
             .child(
                 div()
