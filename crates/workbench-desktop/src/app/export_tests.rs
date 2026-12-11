@@ -1096,6 +1096,115 @@ async fn export_controls_follow_annotation_controls_in_tab_order(cx: &mut TestAp
     });
 }
 
+/// Scope labels classify the history but do not select export rows: with an
+/// in rule, an out rule and an unlabelled exchange, only the marked IDs are
+/// exported, with default redaction, and schema v1 carries no scope data.
+/// Opening the scope panel, which sits before the history in Tab order,
+/// neither moves focus into export nor makes the preview stale.
+#[gpui_kit::test]
+async fn scoped_and_unlabelled_rows_export_only_marked_ids(cx: &mut TestAppContext) {
+    use workbench_core::ScopeLabel;
+
+    let fixture = Fixture::new("scope");
+    let (handle, view) = open_loaded(cx, &fixture).await;
+    let (secret_get, upload_post, plain_get) = (fixture.ids[0], fixture.ids[1], fixture.ids[2]);
+    let input = |cx: &mut TestAppContext, text: &str| {
+        cx.update_window(handle, |_, window, cx| window.input(text, cx))
+            .unwrap();
+        cx.run_until_parked();
+    };
+
+    // Add an in rule and an out rule from the keyboard.
+    press(handle, cx, "ctrl-shift-s");
+    input(cx, "export.test/secret");
+    press(handle, cx, "enter");
+    input(cx, "export.test/upload");
+    press(handle, cx, "tab");
+    press(handle, cx, "space");
+    press(handle, cx, "shift-tab");
+    press(handle, cx, "enter");
+    render(handle, cx);
+    let labels = view.read_with(cx, |this, _| {
+        let session = &this.browse.as_ref().unwrap().session;
+        [secret_get, upload_post, plain_get].map(|id| {
+            let row = session.row_of(id).unwrap();
+            this.scope_label(session.row(row).unwrap())
+        })
+    });
+    assert_eq!(
+        labels,
+        [
+            Some(ScopeLabel::In),
+            Some(ScopeLabel::Out),
+            Some(ScopeLabel::Unlabelled)
+        ]
+    );
+    press(handle, cx, "escape");
+
+    // Mark the in-scope and the unlabelled exchange, not the out-of-scope one.
+    ctrl_click_row(handle, cx, fixture.row(1));
+    ctrl_click_row(handle, cx, fixture.row(3));
+    assert_eq!(marks(&view, cx), vec![secret_get, plain_get]);
+
+    press(handle, cx, "ctrl-shift-e");
+    preview(handle, &view, cx).await;
+    let text = view.read_with(cx, |this, _| {
+        let plan = this.export.plan.as_ref().unwrap();
+        let p = plan.preview();
+        assert_eq!(p.exchange_ids, vec![secret_get, plain_get]);
+        assert!(!p.effective.include_bodies && !p.effective.include_sensitive_headers);
+        assert_eq!(p.omitted_sensitive_headers().count(), 3);
+        plan.text().to_string()
+    });
+    assert!(!text.contains(TOKEN) && !text.contains(COOKIE));
+    assert!(!text.contains("/upload"));
+    assert!(!text.contains("scope"), "schema v1 has no scope fields");
+
+    // The scope panel precedes the history in Tab order: opening it takes
+    // focus from export without staling the plan, Tab from its pattern input
+    // stays out of the export panel, and the shortcut returns to export.
+    press(handle, cx, "ctrl-shift-s");
+    let export_focused = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            ExportControl::ALL
+                .iter()
+                .any(|c| window.find(c.id()).focused() == Some(true))
+        })
+        .unwrap()
+    };
+    assert!(!export_focused(cx));
+    for _ in 0..4 {
+        press(handle, cx, "tab");
+        assert!(
+            !export_focused(cx),
+            "Tab from the scope panel reached export"
+        );
+    }
+    press(handle, cx, "ctrl-shift-s");
+    press(handle, cx, "ctrl-shift-e");
+    press(handle, cx, "ctrl-shift-e");
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(
+            window.find(ExportControl::FormatJson.id()).focused(),
+            Some(true)
+        );
+    })
+    .unwrap();
+    view.read_with(cx, |this, _| assert!(this.export_plan_current()));
+
+    let dir = temp_dir("scope");
+    let out = dir.join("scoped.json");
+    view.update(cx, |this, cx| this.export_traffic_to(&out, cx));
+    wait_written(handle, &view, cx).await;
+    view.read_with(cx, |this, _| {
+        assert_eq!(this.export.write_error, None);
+        assert_eq!(this.export.receipt.as_ref().unwrap().exchange_count, 2);
+    });
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A failed write shows the error and keeps the plan and panel; a folder as
 /// destination is refused; a retry writes exactly the planned bytes and
 /// reports path, size, digest and count.
