@@ -59,23 +59,27 @@ pub const MAX_EXPORT_BODY_BYTES: u64 = 64 * 1024 * 1024;
 /// Bytes read per body range request while preparing a plan.
 const BODY_READ_LEN: usize = 1024 * 1024;
 
-/// Header names that always count as sensitive, compared case-insensitively.
+/// Header names that always count as sensitive. Compared after
+/// [normalization](normalize_header_name): ASCII lowercase with `-`, `_`, `.`
+/// and whitespace removed, so `X-Api-Key`, `x_api_key` and `X-API_KEY` match
+/// the same entry.
 pub const SENSITIVE_HEADER_NAMES: [&str; 12] = [
     "authorization",
-    "proxy-authorization",
+    "proxyauthorization",
     "cookie",
-    "set-cookie",
-    "set-cookie2",
-    "x-api-key",
-    "api-key",
-    "x-auth-token",
-    "x-csrf-token",
-    "x-xsrf-token",
-    "x-amz-security-token",
-    "www-authenticate",
+    "setcookie",
+    "setcookie2",
+    "xapikey",
+    "apikey",
+    "xauthtoken",
+    "xcsrftoken",
+    "xxsrftoken",
+    "xamzsecuritytoken",
+    "wwwauthenticate",
 ];
 
-/// Name fragments that make any header sensitive, compared case-insensitively.
+/// Name fragments that make any header sensitive, compared after
+/// [normalization](normalize_header_name).
 pub const SENSITIVE_HEADER_FRAGMENTS: [&str; 8] = [
     "auth",
     "token",
@@ -84,19 +88,28 @@ pub const SENSITIVE_HEADER_FRAGMENTS: [&str; 8] = [
     "cookie",
     "password",
     "credential",
-    "api-key",
+    "apikey",
 ];
 
+/// ASCII-lowercases `name` and drops `-`, `_`, `.` and whitespace, the
+/// separators that vary between spellings of the same header.
+fn normalize_header_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '-' | '_' | '.') && !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 /// Whether `name` is a header an export omits unless sensitive headers are
-/// explicitly included. Matches [`SENSITIVE_HEADER_NAMES`] exactly and any
-/// name containing one of [`SENSITIVE_HEADER_FRAGMENTS`], ignoring ASCII case
-/// and surrounding whitespace.
+/// explicitly included. After [normalization](normalize_header_name), matches
+/// [`SENSITIVE_HEADER_NAMES`] exactly and any name containing one of
+/// [`SENSITIVE_HEADER_FRAGMENTS`].
 pub fn is_sensitive_header(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    SENSITIVE_HEADER_NAMES.contains(&lower.as_str())
+    let normalized = normalize_header_name(name);
+    SENSITIVE_HEADER_NAMES.contains(&normalized.as_str())
         || SENSITIVE_HEADER_FRAGMENTS
             .iter()
-            .any(|fragment| lower.contains(fragment))
+            .any(|fragment| normalized.contains(fragment))
 }
 
 // --- options and selection ------------------------------------------------------

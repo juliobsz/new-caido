@@ -204,6 +204,13 @@ fn sensitive_header_detection_ignores_case() {
         "X-Session-Id",
         "X-CSRF-Token",
         " cookie ",
+        "apikey",
+        "X-ApiKey",
+        "api_key",
+        "X-API_KEY",
+        "x.api.key",
+        "X-Auth_Token",
+        "set_cookie",
     ] {
         assert!(is_sensitive_header(name), "{name}");
     }
@@ -213,6 +220,10 @@ fn sensitive_header_detection_ignores_case() {
         "Accept",
         "User-Agent",
         "Content-Length",
+        "Accept_Encoding",
+        "X-Api-Version",
+        "X_Request_Id",
+        "Cache-Control",
     ] {
         assert!(!is_sensitive_header(name), "{name}");
     }
@@ -376,6 +387,83 @@ fn defaults_omit_bodies_and_sensitive_header_values() {
     );
     assert_eq!(preview.byte_len, plan.bytes().len());
     assert_eq!(preview.sha256, sha256_hex(plan.bytes()));
+}
+
+/// API-key headers spelled without the canonical hyphens are still omitted by
+/// default and still exported on explicit opt-in; ordinary headers with the
+/// same separators keep their values either way.
+#[test]
+fn api_key_spellings_are_redacted_by_default() {
+    let dir = TempDir::new("api-key-spellings");
+    let mut project = new_project(&dir);
+    let secrets = [
+        ("apikey", "synthetic-apikey-secret-1"),
+        ("X-ApiKey", "synthetic-x-apikey-secret-2"),
+        ("api_key", "synthetic-api_key-secret-3"),
+        ("X-API_KEY", "synthetic-x-api_key-secret-4"),
+    ];
+    let ordinary = [
+        ("X-Api-Version", "2"),
+        ("Accept_Encoding", "identity"),
+        ("X_Request_Id", "synthetic-request-id"),
+    ];
+    let mut headers: Vec<HeaderField> = secrets
+        .iter()
+        .map(|(n, v)| header(n, v.as_bytes()))
+        .collect();
+    headers.extend(ordinary.iter().map(|(n, v)| header(n, v.as_bytes())));
+    let started = project
+        .begin_exchange(&request("/keys", headers, None))
+        .unwrap();
+    project
+        .finish_message(started.request_revision_id, &FinishMessage::complete())
+        .unwrap();
+    let id = started.exchange_id;
+    let reader = project.open_reader().unwrap();
+    let sel = selection(&project, &[id]);
+
+    let plan = prepare_export(&reader, &sel, ExportOptions::default()).unwrap();
+    for (_, secret) in secrets {
+        assert!(!plan.text().contains(secret), "{secret} leaked by default");
+    }
+    let omitted: Vec<&str> = plan
+        .preview()
+        .omitted_sensitive_headers()
+        .map(|h| h.name.as_str())
+        .collect();
+    assert_eq!(omitted, secrets.map(|(n, _)| n));
+    let doc = parse(&plan);
+    let req = &doc["exchanges"][0]["request"];
+    for (name, _) in secrets {
+        let h = find_header(req, name);
+        assert_eq!(h["sensitive"], true, "{name}");
+        assert!(h["value"].is_null(), "{name}");
+        assert_eq!(h["omitted"], "sensitive_header");
+    }
+    for (name, value) in ordinary {
+        let h = find_header(req, name);
+        assert_eq!(h["sensitive"], false, "{name}");
+        assert_eq!(h["value"]["text"], value, "{name}");
+    }
+
+    let included = prepare_export(
+        &reader,
+        &sel,
+        ExportOptions {
+            include_sensitive_headers: true,
+            ..ExportOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(included.preview().included_sensitive_headers().count(), 4);
+    let doc = parse(&included);
+    let req = &doc["exchanges"][0]["request"];
+    for (name, secret) in secrets {
+        assert_eq!(find_header(req, name)["value"]["text"], secret, "{name}");
+    }
+    for (name, value) in ordinary {
+        assert_eq!(find_header(req, name)["value"]["text"], value, "{name}");
+    }
 }
 
 #[test]
