@@ -430,3 +430,139 @@ jobs:
               --product-fingerprint "$fp2" \
               --json "$dir/firefox-trust.json"
           fi
+
+  # M4.3 internal test packages. Each OS builds a stripped release package
+  # with packaging/build-package.sh and uploads it as a short-lived CI
+  # artifact (internal testing only: unsigned, no license selected, never
+  # published).
+  package:
+    name: Package (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
+            libxcb1-dev libfontconfig-dev libfreetype-dev
+
+      - name: Check the Metal shader compiler (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          xcodebuild -version
+          if xcrun -f metal && xcrun metal --version; then
+            echo "metal toolchain present"
+          else
+            echo "metal toolchain missing; downloading"
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Build internal test package
+        env:
+          # Pull requests build GitHub's merge commit; record the PR head too.
+          PACKAGE_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash packaging/build-package.sh "$RUNNER_TEMP/dist"
+
+      - name: Upload internal test package
+        uses: actions/upload-artifact@v4
+        with:
+          name: internal-test-package-${{ matrix.os }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Installs each package on a fresh runner with no source checkout beyond
+  # packaging/, no Rust build and no target directory, then runs the shipped
+  # smoke entry points against the installed binary.
+  install:
+    name: Install and verify package (${{ matrix.os }})
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out only the packaging scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: packaging
+          sparse-checkout-cone-mode: false
+
+      - name: Confirm no source tree or build output is present
+        run: |
+          test ! -e crates && test ! -e target && test ! -e Cargo.toml
+          ls -la
+
+      - name: Install Linux runtime libraries (no development packages)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libxcb1 libfontconfig1 \
+            libfreetype6 libvulkan1 mesa-vulkan-drivers xvfb xauth fonts-dejavu-core
+
+      - name: Download internal test package
+        uses: actions/download-artifact@v4
+        with:
+          name: internal-test-package-${{ matrix.os }}
+          path: ${{ runner.temp }}/package
+
+      - name: Select and checksum the package for this runner
+        run: |
+          cd "$RUNNER_TEMP/package"
+          ls -la
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64) expected=x86_64-unknown-linux-gnu.tar.gz ;;
+            macOS/ARM64) expected=aarch64-apple-darwin.zip ;;
+            Windows/X64) expected=x86_64-pc-windows-msvc.zip ;;
+            *) echo "no package target for $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          # Exactly one checksum file, naming exactly one archive for this
+          # runner's target; that archive is the one installed below.
+          shopt -s nullglob
+          sums=(./*.sha256)
+          if [ "${#sums[@]}" -ne 1 ]; then
+            echo "expected one .sha256 file, found ${#sums[@]}" >&2
+            exit 1
+          fi
+          archive=$(awk 'NR == 1 { print $2 }' "${sums[0]}")
+          case "$archive" in
+            workbench-desktop-*-"$expected") ;;
+            *) echo "checksum names $archive, expected *-$expected" >&2; exit 1 ;;
+          esac
+          [ -f "$archive" ]
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c "${sums[0]}"
+          else
+            shasum -a 256 -c "${sums[0]}"
+          fi
+          echo "PACKAGE_ARCHIVE=$RUNNER_TEMP/package/$archive" >> "$GITHUB_ENV"
+
+      - name: Install into a fresh profile and run the packaged smokes
+        timeout-minutes: 20
+        run: bash packaging/verify-installed.sh "$PACKAGE_ARCHIVE" "$RUNNER_TEMP/install-results"
+
+      - name: Upload install verification results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: install-verification-${{ matrix.os }}
+          path: ${{ runner.temp }}/install-results
+          if-no-files-found: warn
+          retention-days: 7
