@@ -33,6 +33,7 @@ mod exchange;
 mod inspect;
 mod saved_filters;
 mod scope;
+mod snapshot;
 mod storage;
 pub use saved_filters::{SavedFilterError, SavedHistoryFilter};
 
@@ -40,10 +41,8 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::backup::Backup;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -63,6 +62,7 @@ pub use exchange::{
     StartedExchange, StartedResponse, TerminalOutcome,
 };
 pub use scope::{SCOPE_WRITE_BUSY_WAIT, ScopeError};
+pub use snapshot::restore_backup;
 pub(crate) use storage::create_private_new;
 pub use storage::{LOCK_SUFFIX, is_user_private};
 
@@ -1171,6 +1171,15 @@ fn check_format(target: &Path, display: &Path) -> Result<u32, ProjectError> {
 /// with the WAL persistent it neither truncates nor deletes the `-wal`.
 /// The caller opens the project's real connection only after this succeeds.
 fn validate(target: &Path, display: &Path) -> Result<ProjectInfo, ProjectError> {
+    let conn = validation_connection(target, display)?;
+    let info = validate_schema(&conn, target, display)?;
+    if info.format_version <= 2 {
+        verify_integrity(&conn, display)?;
+    }
+    Ok(info)
+}
+
+fn validation_connection(target: &Path, display: &Path) -> Result<Connection, ProjectError> {
     let conn = connect(target, display)?;
     set_checkpoint_on_close(&conn, false, display)?;
     let mode: String = conn
@@ -1182,22 +1191,23 @@ fn validate(target: &Path, display: &Path) -> Result<ProjectInfo, ProjectError> 
             reason: "SQLite refused exclusive access for validation",
         });
     }
-    let info = read_info(&conn, target, display)?;
-    match info.format_version {
-        1 => verify_integrity(&conn, display)?,
-        2 => {
-            verify_v2_schema(&conn, display)?;
-            verify_integrity(&conn, display)?;
-        }
-        3 => {
-            verify_v2_schema(&conn, display)?;
-            verify_v3_schema(&conn, display)?;
-        }
-        _ => {
-            verify_v2_schema(&conn, display)?;
-            verify_v3_schema(&conn, display)?;
-            verify_v4_schema(&conn, display)?;
-        }
+    Ok(conn)
+}
+
+fn validate_schema(
+    conn: &Connection,
+    target: &Path,
+    display: &Path,
+) -> Result<ProjectInfo, ProjectError> {
+    let info = read_info(conn, target, display)?;
+    if info.format_version >= 2 {
+        verify_v2_schema(conn, display)?;
+    }
+    if info.format_version >= 3 {
+        verify_v3_schema(conn, display)?;
+    }
+    if info.format_version >= 4 {
+        verify_v4_schema(conn, display)?;
     }
     Ok(info)
 }
@@ -1430,141 +1440,34 @@ fn create_pre_upgrade_backup(
     expected: &ProjectInfo,
 ) -> Result<PathBuf, ProjectError> {
     let from_version = expected.format_version;
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    let tmp_path = loop {
-        let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let candidate = sidecar(
-            target,
-            &format!(".v{from_version}.backup.tmp.{}.{n}", std::process::id()),
-        );
-        match storage::create_private_file(&candidate, display) {
-            Ok(file) => {
-                drop(file);
-                break candidate;
-            }
-            Err(ProjectError::AlreadyExists { .. }) => continue,
-            Err(err) => {
-                return Err(ProjectError::MigrationFailed {
-                    path: display.to_path_buf(),
-                    from: from_version,
-                    to: PROJECT_FORMAT_VERSION,
-                    backup_path: None,
-                    reason: format!("could not create pre-upgrade snapshot file: {err}"),
-                });
-            }
-        }
-    };
-
-    let result = (|| -> Result<PathBuf, String> {
-        {
-            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_EXRESCODE;
-            let mut dst = Connection::open_with_flags(&tmp_path, flags)
-                .map_err(|err| format!("could not open snapshot target: {err}"))?;
-            dst.execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY;")
-                .map_err(|err| format!("could not configure snapshot target: {err}"))?;
-            let backup = Backup::new(src_conn, &mut dst)
-                .map_err(|err| format!("could not start SQLite online backup: {err}"))?;
-            backup
-                .run_to_completion(64, Duration::ZERO, None)
-                .map_err(|err| format!("SQLite online backup failed: {err}"))?;
-            drop(backup);
-            dst.close()
-                .map_err(|(_, err)| format!("could not close snapshot target: {err}"))?;
-        }
-
-        // Sync snapshot bytes to disk before verifying and publishing.
-        // Windows `FlushFileBuffers` requires write access on the handle.
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&tmp_path)
-            .and_then(|file| file.sync_all())
-            .map_err(|err| format!("could not sync snapshot to disk: {err}"))?;
-
-        // Verify the standalone snapshot without leaving any SQLite sidecars.
-        match inspect::inspect(&tmp_path) {
-            Ok(Verdict::Supported { version }) if version == from_version => {}
-            Ok(other) => {
-                return Err(format!(
-                    "pre-upgrade snapshot header verification failed: {other:?}"
-                ));
-            }
-            Err(err) => {
-                return Err(format!("could not inspect pre-upgrade snapshot: {err}"));
-            }
-        }
-
-        let probe_sidecars = storage::create_private_sidecars(&tmp_path, display)
-            .map_err(|err| format!("could not prepare private verification sidecars: {err}"))?;
-        let validated = validate(&tmp_path, display);
-        storage::remove_files(&probe_sidecars);
-        let validated =
-            validated.map_err(|err| format!("pre-upgrade snapshot failed validation: {err}"))?;
-        if validated.id != expected.id
-            || validated.created_at_ms != expected.created_at_ms
-            || validated.format_version != from_version
-        {
-            return Err("pre-upgrade snapshot identity does not match source project".to_string());
-        }
-
-        // Publish without clobbering any existing backup file.
-        let mut suffix_index = 0u32;
-        loop {
-            let suffix = if suffix_index == 0 {
+    let backup = || {
+        let stage = snapshot::Stage::new(target)?;
+        stage.copy_database(src_conn, expected)?;
+        stage.verify(display, Some(expected))?;
+        for index in 0u32.. {
+            let suffix = if index == 0 {
                 format!(".v{from_version}.backup")
             } else {
-                format!(".v{from_version}.backup.{suffix_index}")
+                format!(".v{from_version}.backup.{index}")
             };
-            let final_path = sidecar(target, &suffix);
-            match fs::hard_link(&tmp_path, &final_path) {
-                Ok(()) => {
-                    fs::remove_file(&tmp_path).map_err(|err| {
-                        let _ = fs::remove_file(&final_path);
-                        format!("could not clean up temporary snapshot file: {err}")
-                    })?;
-                    return Ok(final_path);
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    suffix_index = suffix_index
-                        .checked_add(1)
-                        .ok_or_else(|| "too many existing pre-upgrade backups".to_string())?;
-                }
-                Err(err) => {
-                    // Fallback if the local filesystem does not support hard links.
-                    if fs::symlink_metadata(&final_path).is_ok() {
-                        suffix_index = suffix_index
-                            .checked_add(1)
-                            .ok_or_else(|| "too many existing pre-upgrade backups".to_string())?;
-                        continue;
-                    }
-                    fs::rename(&tmp_path, &final_path).map_err(|rename_err| {
-                        format!(
-                            "could not publish pre-upgrade snapshot ({err}; rename: {rename_err})"
-                        )
-                    })?;
-                    return Ok(final_path);
-                }
+            let path = sidecar(target, &suffix);
+            match stage.publish(&path) {
+                Ok(()) => return Ok(path),
+                Err(ProjectError::AlreadyExists { .. }) => continue,
+                Err(err) => return Err(err),
             }
         }
-    })();
-
-    match result {
-        Ok(final_path) => Ok(final_path),
-        Err(reason) => {
-            for suffix in ["", "-wal", "-shm", "-journal"] {
-                let _ = fs::remove_file(sidecar(&tmp_path, suffix));
-            }
-            Err(ProjectError::MigrationFailed {
-                path: display.to_path_buf(),
-                from: from_version,
-                to: PROJECT_FORMAT_VERSION,
-                backup_path: None,
-                reason,
-            })
-        }
-    }
+        Err(ProjectError::InvalidState {
+            reason: "too many pre-upgrade backups",
+        })
+    };
+    backup().map_err(|err| ProjectError::MigrationFailed {
+        path: display.to_path_buf(),
+        from: from_version,
+        to: PROJECT_FORMAT_VERSION,
+        backup_path: None,
+        reason: err.to_string(),
+    })
 }
 
 /// Applies the transactional schema migration from `from_version` to

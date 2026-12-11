@@ -49,6 +49,18 @@ A project is one SQLite database (schema v1, see [ADR 0002](docs/adr/0002-local-
 - **Permissions.** The project, its `-wal` and `-shm` files and the lock file are created owner-only: mode `0600` on Linux and macOS, and on Windows a protected ACL that grants only your account access, whatever the folder's own ACL. SQLite keeps temporary tables and indices in memory, so it writes no temporary files elsewhere.
 - **Responsiveness.** The desktop runs New, Open and Close in the background; opening or closing a project with a large WAL can take seconds, and the window stays responsive while the status bar reports progress. Closing the window while a project is open or an action is running waits for the action to finish and closes the project in the background before the app exits.
 
+### Back up and restore
+
+Use **Back up…** (Ctrl+Shift+B) on the open project and choose a new filename on a local disk. Capture can continue while the backup runs. The standalone file contains the project's committed bytes at one point in time, including evidence still in the WAL. It contains plaintext capture data. CA private keys and other OS-held credentials stay in the operating system's credential store.
+
+Use **Restore…** (Ctrl+Shift+R), choose the backup, then choose a fresh project filename. The status shows when the restored file is ready. Open it with **Open…** (Ctrl+O). The first open marks any active exchanges interrupted and preserves their committed body prefixes. Restoring on another machine may require rebinding credentials or setting up trust again.
+
+If the app exits during a copy, check the chosen destination. A file published there has already passed validation. If the destination is absent, you can retry immediately using the same name.
+
+A hard exit can leave a private `.wb-snapshot-<pid>-<number>.tmp` folder beside the chosen destination. It can contain a partial or complete plaintext capture. Retry uses a new folder. The app leaves earlier folders alone because it cannot establish which process owns them after a restart.
+
+For manual cleanup, first close every workbench instance using that destination folder and let any backup or restore jobs finish. Inspect the particular staging folder from the interrupted operation. Its expected files are `snapshot` and, optionally, `snapshot-wal`, `snapshot-shm`, or `snapshot-journal`. Remove only that folder after confirming its origin and contents. If its origin is uncertain, leave it in place. An empty folder or a matching name alone cannot identify an abandoned copy.
+
 ### Browsing stored history
 
 Opening a project pages its exchanges newest first into a virtualized history table (200 summaries per page, at most 8 pages held; pages scrolled far away are read again by their cursor). Up/Down, Page Up/Down, Home and End move the selection; selecting an exchange reads its request and response headers first, then one body window of at most 64 KiB. In the detail pane (Ctrl+2) Ctrl+R switches between request and response body, Ctrl+T between hex and decoded UTF-8 text, Ctrl+PgUp/PgDn moves to the previous or next window, Shift+Up/Down selects hex rows and Ctrl+C copies their exact bytes as hex pairs. Missing responses, empty bodies and truncated, interrupted or still-streaming bodies are labelled with their committed length. If a history page cannot be read, a banner above the table says why; F5, or its Retry button (reachable with Shift+Tab from the history), reads the failed pages again. Field filters arrive in M4.1; the filter field does not filter yet.

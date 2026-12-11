@@ -42,7 +42,7 @@ pub use project::{
     MessageState, NewBody, NewConnection, NewRequest, NewResponse, PROJECT_FORMAT_VERSION, Project,
     ProjectError, ProjectId, ProjectInfo, ProjectReader, RECOVERY_INTERRUPTED_REASON, ReadStats,
     RecoveryReport, RevisionId, SCOPE_WRITE_BUSY_WAIT, ScopeError, StartedExchange,
-    StartedResponse, TerminalOutcome,
+    StartedResponse, TerminalOutcome, restore_backup,
 };
 pub use project::{
     Annotation, AnnotationColor, AnnotationSaved, MAX_ANNOTATION_NOTE_BYTES, StoredAnnotation,

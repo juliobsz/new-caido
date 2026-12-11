@@ -1725,6 +1725,80 @@ fn hollow_v3_database_missing_project_ca_is_refused_before_write() {
     assert_eq!(after, before);
 }
 
+#[test]
+fn restore_is_no_clobber_for_competing_publishers_sidecars_and_invalid_input() {
+    let dir = TempDir::new("restore-race");
+    share_directory(&dir.0);
+    let project = Project::create(dir.join("source")).unwrap();
+    let backup = dir.join("backup");
+    project.open_reader().unwrap().backup_to(&backup).unwrap();
+    let id = project.info().id.clone();
+    project.close().unwrap();
+    let target = dir.join("restored");
+    let bad = dir.join("incomplete");
+    fs::write(&bad, b"partial backup").unwrap();
+    let before = snapshot(&dir.0);
+    assert!(workbench_core::restore_backup(&bad, &target).is_err());
+    assert_eq!(snapshot(&dir.0), before);
+
+    for suffix in ["-wal", "-shm", "-journal", LOCK_SUFFIX] {
+        let sentinel = with_suffix(&target, suffix);
+        fs::write(&sentinel, b"keep").unwrap();
+        let before = snapshot(&dir.0);
+        assert!(matches!(
+            workbench_core::restore_backup(&backup, &target),
+            Err(ProjectError::AlreadyExists { .. })
+        ));
+        assert_eq!(snapshot(&dir.0), before);
+        fs::remove_file(sentinel).unwrap();
+    }
+
+    let barrier = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let run = || {
+            barrier.wait();
+            workbench_core::restore_backup(&backup, &target)
+        };
+        let other = scope.spawn(run);
+        let a = run();
+        let b = other.join().unwrap();
+        assert!(matches!(
+            (a, b),
+            (Ok(()), Err(ProjectError::AlreadyExists { .. }))
+                | (Err(ProjectError::AlreadyExists { .. }), Ok(()))
+        ));
+    });
+    assert_eq!(fs::read(&backup).unwrap(), fs::read(&target).unwrap());
+    assert!(is_user_private(&backup).unwrap());
+    assert!(is_user_private(&target).unwrap());
+    assert_eq!(Project::open(&target).unwrap().info().id, id);
+}
+
+#[test]
+fn restore_rejects_a_sqlite_valid_file_with_an_unusable_project_schema() {
+    let dir = TempDir::new("snapshot-schema");
+    let project = Project::create(dir.join("source")).unwrap();
+    let backup = dir.join("backup");
+    project.open_reader().unwrap().backup_to(&backup).unwrap();
+    let raw = Connection::open(&backup).unwrap();
+    raw.execute_batch("ALTER TABLE connections RENAME COLUMN peer TO removed_peer")
+        .unwrap();
+    assert_eq!(
+        raw.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    drop(raw);
+    let before = fs::read(&backup).unwrap();
+    let target = dir.join("restored");
+    assert!(matches!(
+        workbench_core::restore_backup(&backup, &target),
+        Err(ProjectError::NotAProject { .. })
+    ));
+    assert_eq!(fs::read(&backup).unwrap(), before);
+    assert!(!target.exists());
+}
+
 // --- M3.1–M3.2 schema v3 upgrade fixtures (M4.1 adds annotations) ------------
 
 /// Builds a genuine schema v3 project (from M3.1–M3.2, before
@@ -1994,4 +2068,59 @@ fn saved_filters_persist_original_text_and_version_after_reopen() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn v4_backup_and_restore_refuse_missing_or_malformed_annotation_tables() {
+    for (case, damage) in [
+        ("missing", "DROP TABLE exchange_annotations"),
+        (
+            "renamed-note",
+            "ALTER TABLE exchange_annotations RENAME COLUMN note TO lost_note",
+        ),
+        (
+            "missing-key",
+            "ALTER TABLE exchange_annotations RENAME TO old_annotations;
+                         CREATE TABLE exchange_annotations (exchange_id INTEGER, color TEXT,
+                             note TEXT NOT NULL, updated_at_ms INTEGER NOT NULL) STRICT;
+                         DROP TABLE old_annotations",
+        ),
+    ] {
+        let dir = TempDir::new(case);
+        let source = dir.join("source");
+        let project = Project::create(&source).unwrap();
+        let standalone = dir.join("standalone");
+        let reader = project.open_reader().unwrap();
+        reader.backup_to(&standalone).unwrap();
+
+        // Both files remain physically valid SQLite databases. One source
+        // stays open in WAL mode; the other is a standalone restore input.
+        for path in [&source, &standalone] {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch(damage).unwrap();
+            assert_eq!(
+                db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "ok"
+            );
+        }
+        let new_backup = dir.join("new-backup");
+        let restored = dir.join("restored");
+        let before = fs::read(&standalone).unwrap();
+        let backup_result = reader.backup_to(&new_backup);
+        let restore_result = workbench_core::restore_backup(&standalone, &restored);
+        assert!(
+            matches!(backup_result, Err(ProjectError::NotAProject { .. })),
+            "{case}: {backup_result:?}"
+        );
+        assert!(
+            matches!(restore_result, Err(ProjectError::NotAProject { .. })),
+            "{case}: {restore_result:?}"
+        );
+        assert!(
+            !new_backup.exists() && !restored.exists(),
+            "{case} was published"
+        );
+        assert_eq!(fs::read(&standalone).unwrap(), before);
+    }
 }
