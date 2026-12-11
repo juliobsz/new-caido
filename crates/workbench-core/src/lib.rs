@@ -6,6 +6,7 @@
 //! release fixture ([`fixture`]), and must stay runnable in test and future
 //! CLI processes with no windowing or display server.
 
+pub mod body_search;
 pub mod browse;
 pub mod capture;
 pub mod fixture;
