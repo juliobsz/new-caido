@@ -1107,6 +1107,13 @@ impl WorkbenchCore {
         }
         self.notifications.push_back(notification);
     }
+
+    /// Mutable access to the open project's writer SQLite connection when no
+    /// capture session or project job owns it (test probes only).
+    #[cfg(test)]
+    pub(crate) fn project_connection_mut(&mut self) -> Option<&mut rusqlite::Connection> {
+        self.project.as_mut().map(Project::connection_mut)
+    }
 }
 
 #[cfg(test)]

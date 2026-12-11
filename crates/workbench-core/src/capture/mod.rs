@@ -11,6 +11,8 @@
 //! [`Project`] handle before acknowledging.
 
 mod http1;
+#[cfg(test)]
+mod storage_failure_probe;
 mod writer;
 
 use std::fmt;

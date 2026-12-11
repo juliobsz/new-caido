@@ -458,6 +458,13 @@ impl fmt::Debug for Project {
 }
 
 impl Project {
+    /// The project's writer SQLite connection, for test probes such as bounded
+    /// `PRAGMA max_page_count` fault injection.
+    #[cfg(test)]
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     /// Creates a current-format project at a path that must not exist yet.
     pub fn create(path: impl AsRef<Path>) -> Result<Self, ProjectError> {
         let display = path.as_ref();
