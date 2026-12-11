@@ -1,0 +1,3 @@
+using System; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices;
+public static class Shot { [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint f); [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r); [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L,T,R,B; }
+ public static string Save(IntPtr h, string path){ RECT r; GetWindowRect(h,out r); int w=r.R-r.L, ht=r.B-r.T; using(var bmp=new Bitmap(w,ht)){ using(var g=Graphics.FromImage(bmp)){ IntPtr dc=g.GetHdc(); bool ok=PrintWindow(h,dc,2); g.ReleaseHdc(dc); bmp.Save(path,ImageFormat.Png); return ok+" "+w+"x"+ht; } } } }

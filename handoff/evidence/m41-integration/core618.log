@@ -1,0 +1,299 @@
+   Compiling memchr v2.8.4
+   Compiling num-traits v0.2.19
+   Compiling windows-sys v0.61.2
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+   Compiling smallvec v1.16.6
+   Compiling base64 v0.23.1
+   Compiling once_cell v1.21.4
+   Compiling bitflags v2.13.2
+   Compiling rustls v0.23.48
+   Compiling pem v4.0.0
+   Compiling nom v7.1.3
+   Compiling rusqlite v0.43.0
+   Compiling thiserror-impl v2.0.21
+   Compiling displaydoc v0.2.7
+   Compiling tokio-macros v2.7.2
+   Compiling rusticata-macros v4.1.0
+   Compiling synstructure v0.13.2
+   Compiling asn1-rs-impl v0.2.0
+   Compiling asn1-rs-derive v0.6.0
+   Compiling num-integer v0.1.47
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling num-bigint v0.4.8
+   Compiling tokio v1.54.1
+   Compiling thiserror v2.0.21
+   Compiling asn1-rs v0.7.2
+   Compiling hyper v1.13.1
+   Compiling tokio-rustls v0.26.6
+   Compiling oid-registry v0.8.1
+   Compiling der-parser v10.0.0
+   Compiling x509-parser v0.18.1
+   Compiling hyper-util v0.1.21
+   Compiling rcgen v0.14.12
+   Compiling workbench-core v0.0.0 ($USERPROFILE\.t3\worktrees\new-caido\t3-c75165f7-9359de20f3b068db\crates\workbench-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 19.02s
+     Running unittests src\lib.rs (target\debug\build\workbench-core/311a700a989a37f2\out\workbench_core-311a700a989a37f2.exe)
+
+running 80 tests
+test browse::store_tests::filtered_history_queries_seek_field_indexes ... ok
+test browse::store_tests::deep_history_pages_seek_the_sequence_index ... ok
+test browse::store_tests::message_search_bounds_reads_and_the_committed_prefix ... ok
+test browse::store_tests::opening_existing_project_installs_host_index_without_format_change ... ok
+test browse::store_tests::requery_keeps_selection_detail_and_body_window ... ok
+test browse::tests::decode_reports_errors_nul_and_offsets ... ok
+test browse::tests::header_escape_is_unambiguous ... ok
+test browse::tests::hex_copy_round_trips_every_byte ... ok
+test browse::tests::hex_row_layout_uses_absolute_offsets ... ok
+test browse::tests::long_line_is_split_into_bounded_rows ... ok
+test browse::tests::split_character_at_window_edges_is_not_an_error ... ok
+test capture::inspect::tests::accepts_only_local_development_hosts_with_explicit_ports ... ok
+test capture::inspect::tests::connect_targets_match_case_insensitively_and_by_exact_port ... ok
+test capture::inspect::tests::upstream_must_be_an_explicit_loopback_socket ... ok
+test browse::store_tests::live_refresh_prepends_arrivals_preserves_selection_and_reads_no_body_chunks ... ok
+test browse::store_tests::stale_results_are_discarded_and_empty_bodies_stay_distinct ... ok
+test browse::store_tests::filtered_history_pages_and_live_arrivals_do_not_read_bodies ... ok
+test browse::store_tests::status_membership_stays_pinned_until_live_requery ... ok
+test browse::store_tests::tunnel_notes_distinguish_unopened_and_refresh_when_a_selected_tunnel_settles ... ok
+test capture::tests::client_leaving_idle_fixed_length_body_is_cancelled_promptly ... ok
+test capture::tests::client_disconnect_mid_body_records_client_cancelled ... ok
+test capture::tests::failed_final_append_is_never_finalized_complete ... ok
+test capture::tests::origin_disappearing_mid_body_records_upstream_disconnected ... ok
+test capture::tests::real_sqlite_full_fails_session_and_project_recovers ... ok
+test browse::store_tests::requery_finds_an_anchor_beyond_the_resident_page_limit ... ok
+test capture::tests::fully_delivered_fixed_length_response_is_complete_not_cancelled ... ok
+test capture::tests::project_close_mid_stream_finalizes_with_close_cause ... ok
+test capture::tests::sibling_storage_failure_records_open_tunnel_as_storage_failure ... ok
+test capture::tests::empty_fixed_length_responses_are_complete_not_cancelled ... ok
+test capture::tests::shutdown_mid_stream_finalizes_with_shutdown_cause ... ok
+test browse::store_tests::failed_append_stays_visible_and_is_not_reissued_on_repaint ... ok
+test capture::tests::truncated_body_is_reported_as_short_end_and_not_complete ... ok
+test capture::tests::stop_mid_stream_finalizes_reports_rebinds_and_starts_fresh_session ... ok
+test fixture::tests::headers_cover_present_and_missing_responses ... ok
+test fixture::tests::key_matches_summary ... ok
+test fixture::tests::large_bodies_have_expected_shape ... ok
+test fixture::tests::small_body_matches_length ... ok
+test capture::tests::storage_stall_fails_session_and_releases_port ... ok
+test fixture::tests::summaries_are_deterministic ... ok
+test history_filter::tests::host_filters_accept_hostnames_and_ip_addresses_without_ports ... ok
+test history_filter::tests::host_filters_report_the_port_separator ... ok
+test capture::tests::unrecordable_terminal_state_stays_visible_and_reopen_recovers_honestly ... ok
+test project::busy_timeout_tests::writer_reader_and_annotation_connections_wait_5000_ms ... ok
+test project::inspect::tests::checksum_matches_sqlite_definition ... ok
+test project::inspect::tests::classifies_headers ... ok
+test project::inspect::tests::damaged_headers_are_unusable ... ok
+test project::inspect::tests::trusted_header_page_count_needs_a_matching_change_counter ... ok
+test fixture::tests::stored_ranges_match_generator ... ok
+test project::scope::tests::reading_rules_touches_only_the_scope_table ... ok
+test project::storage::tests::darwin_mounts_are_classified_by_type_and_local_flag ... ok
+test project::storage::tests::longest_mount_point_decides_filesystem_type ... ok
+test project::storage::tests::network_filesystem_types_are_recognized ... ok
+test project::storage::tests::unc_paths_are_network_shares ... ok
+test scope::tests::canonical_form_round_trips ... ok
+test scope::tests::exact_host_matches_any_port_case_insensitively ... ok
+test scope::tests::ipv6_literals ... ok
+test scope::tests::out_wins_and_unlabelled_is_distinct ... ok
+test scope::tests::port_must_be_explicit_and_equal ... ok
+test scope::tests::rejects_bad_patterns_with_offsets ... ok
+test scope::tests::url_prefix_is_case_sensitive_string_prefix ... ok
+test scope::tests::userinfo_in_stored_authority_is_ignored ... ok
+test scope::tests::wildcard_matches_subdomains_only ... ok
+test tests::duplicate_filter_update_emits_no_extra_notification ... ok
+test tests::filter_transitions_distinguish_no_capture_from_no_matches ... ok
+test tests::initial_snapshot_reports_idle_headless_baseline ... ok
+test tests::notification_queue_is_bounded_and_tracks_dropped_events ... ok
+test tests::zero_notification_capacity_clamps_to_at_least_one ... ok
+test trust::leaf::tests::a_mismatched_private_key_is_refused ... ok
+test trust::leaf::tests::leaves_chain_to_the_project_ca_for_dns_and_ip_hosts ... ok
+test project::scope::tests::contended_scope_writes_return_busy_promptly_and_retry_cleanly ... ok
+test project::busy_timeout_tests::annotation_write_waits_for_the_writer_transaction ... ok
+test capture::tests::slow_storage_bounds_queued_bytes_and_completes ... ok
+test browse::store_tests::reopened_history_keeps_order_bytes_and_partial_states ... ok
+test capture::tests::reset_during_backpressured_begin_is_recorded_once_storage_resumes ... ok
+test capture::tests::stalled_storage_fails_the_progress_wait_and_times_out_the_client ... ok
+test capture::tests::slow_client_backpressures_origin ... ok
+test capture::tests::progress_wait_tolerates_slow_progress_and_reports_stalls ... ok
+test browse::store_tests::failed_refill_stays_visible_at_its_rows_and_is_not_reissued_on_repaint ... ok
+test browse::store_tests::paging_reads_no_body_chunks_and_selection_reads_one_bounded_window ... ok
+test browse::store_tests::scrolling_keeps_pages_bounded_and_refetches_them_below_the_high_water ... ok
+
+test result: ok. 80 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.86s
+
+     Running tests\client_cancellation.rs (target\debug\build\workbench-core/22b33fe3b27b9f9a\out\client_cancellation-22b33fe3b27b9f9a.exe)
+
+running 8 tests
+test plain_http_reset_while_waiting_on_a_silent_origin_is_recorded_promptly ... ok
+test request_body_cut_off_by_the_client_is_recorded_before_stop ... ok
+test inspected_https_reset_while_awaiting_the_upstream_handshake_is_recorded_promptly ... ok
+test inspected_https_reset_after_close_notify_is_recorded_promptly ... ok
+test inspected_https_close_notify_then_reading_gets_the_delayed_response ... ok
+test half_closed_plain_request_gets_its_delayed_response ... ok
+test a_waiting_client_and_a_bare_fin_stay_pending_until_stop ... ok
+test reset_after_a_half_close_is_still_recorded_promptly ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.90s
+
+     Running tests\exchange_annotations.rs (target\debug\build\workbench-core/65c183120986fa80\out\exchange_annotations-65c183120986fa80.exe)
+
+running 6 tests
+test one_save_runs_at_a_time ... ok
+test notes_save_while_capture_is_listening ... ok
+test removing_an_annotation_persists_after_reopen ... ok
+test saves_are_bound_to_the_open_project ... ok
+test notes_and_colors_survive_close_and_reopen_without_touching_evidence ... ok
+test invalid_targets_are_refused_before_writing ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running tests\exchange_storage.rs (target\debug\build\workbench-core/c52c601437d670bb\out\exchange_storage-c52c601437d670bb.exe)
+
+running 13 tests
+test crash_helper_process ... ok
+test lifecycle_guards_and_chunk_immutability_are_enforced ... ok
+test interrupting_active_exchange_preserves_complete_sibling_direction_and_committed_prefix ... ok
+test separate_read_connection_reads_live_commits_while_second_writer_is_refused ... ok
+test body_range_read_detects_corrupted_chunk_gap ... ok
+test core_stores_binary_and_partial_exchanges_and_preserves_order_and_ids_across_reopen ... ok
+test live_backup_restores_only_committed_ranges_and_recovers_on_first_open ... ok
+test crash_after_c_commit_while_active_recovers_19_bytes_and_interrupted_state ... ok
+test crash_before_c_commit_recovers_11_bytes_and_interrupted_state ... ok
+test crash_with_uncommitted_c_transaction_discards_c_and_recovers_11_bytes ... ok
+test crash_after_terminal_commit_preserves_19_bytes_and_complete_state ... ok
+test hard_kill_before_c_commit_recovers_11_bytes_and_interrupted_state ... ok
+test backup_validates_chunk_boundaries_and_blob_lengths_across_bodies ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+     Running tests\http1_capture.rs (target\debug\build\workbench-core/3829ee48bf2aa585\out\http1_capture-3829ee48bf2aa585.exe)
+
+running 4 tests
+test bind_errors_loopback_validation_and_project_close_releases_port ... ok
+test m2_1_binary_post_origin_form_stop_rebind_and_reopen ... ok
+test http1_compatibility_keepalive_duplicates_redirect_empty_chunked_compressed_and_large_body ... ok
+test upstream_connect_failure_leaves_diagnosable_request_and_https_absolute_form_returns_501 ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.06s
+
+     Running tests\opaque_tunnel.rs (target\debug\build\workbench-core/8df9275fb326a274\out\opaque_tunnel-8df9275fb326a274.exe)
+
+running 4 tests
+test connect_target_with_userinfo_is_refused_before_network_or_storage ... ok
+test opaque_tunnel_passes_tls_end_to_end_and_keeps_metadata_only_after_reopen ... ok
+test stop_during_tunnel_closes_it_promptly_and_the_same_port_serves_a_new_tunnel ... ok
+test failed_tunnels_return_errors_and_leave_diagnosable_metadata ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.09s
+
+     Running tests\project_lifecycle.rs (target\debug\build\workbench-core/ce72e523806309b0\out\project_lifecycle-ce72e523806309b0.exe)
+
+running 38 tests
+test helper_process ... ok
+test create_refuses_existing_paths_and_leftover_sidecars ... ok
+test hollow_v2_database_missing_exchange_tables_is_refused_before_write ... ok
+test hard_linked_database_is_refused_unchanged ... ok
+test damaged_and_rollback_journal_files_are_refused_before_the_lock ... ok
+test create_close_and_reopen_keep_identity ... ok
+test failed_v1_migration_rolls_back_and_preserves_recoverable_snapshot ... ok
+test late_refusal_removes_the_sidecars_it_created ... ok
+test hollow_v3_database_missing_project_ca_is_refused_before_write ... ok
+test late_refusal_leaves_existing_wal_and_shm_unchanged ... ok
+test hollow_v4_database_missing_annotations_is_refused_before_write ... ok
+test independent_process_holding_project_gets_actionable_busy_error ... ok
+test failed_v2_migration_rolls_back_and_preserves_recoverable_snapshot ... ok
+test invalid_schema_format_or_text_encoding_is_refused_before_the_lock ... ok
+test newer_format_in_main_file_is_refused_unchanged ... ok
+test newer_rollback_journal_project_is_not_switched_to_wal ... ok
+test failed_v3_migration_rolls_back_and_preserves_recoverable_snapshot ... ok
+test aliases_of_a_held_lock_file_are_refused_and_keep_the_claim ... ok
+test project_files_are_user_private_even_in_a_shared_folder ... ok
+test m11_schema_v1_with_uncheckpointed_wal_upgrades_cleanly ... ok
+test newer_format_committed_only_in_wal_is_refused_with_sidecars_preserved ... ok
+test newer_main_file_with_a_mismatched_wal_is_refused_unchanged ... ok
+test restore_rejects_a_sqlite_valid_file_with_an_unusable_project_schema ... ok
+test second_writer_in_same_process_gets_busy ... ok
+test restore_is_no_clobber_for_competing_publishers_sidecars_and_invalid_input ... ok
+test m11_schema_v1_fixture_upgrades_with_recoverable_private_snapshot ... ok
+test unrecognized_files_are_refused_unchanged ... ok
+test saved_filters_persist_original_text_and_version_after_reopen ... ok
+test truncated_main_file_is_refused_before_the_lock ... ok
+test schema_v2_fixture_upgrades_to_v3_with_recoverable_snapshot_and_preserves_exchanges ... ok
+test workbench_core_creates_closes_and_reopens ... ok
+test v3_saved_filter_and_binary_request_survive_v4_upgrade ... ok
+test wal_frames_after_a_zero_page_number_are_ignored_like_sqlite ... ok
+test schema_v3_fixture_upgrades_to_v4_with_recoverable_snapshot_and_takes_annotations ... ok
+test concurrent_opens_in_one_process_admit_one_writer ... ok
+test v4_backup_and_restore_refuse_missing_or_malformed_annotation_tables ... ok
+test project_jobs_run_on_another_thread_while_the_core_stays_usable ... ok
+test reopen_is_not_blocked_by_concurrent_process_spawns ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.51s
+
+     Running tests\project_scope.rs (target\debug\build\workbench-core/2e26729cc4ceb9da\out\project_scope-2e26729cc4ceb9da.exe)
+
+running 8 tests
+test rules_can_be_edited_while_capture_holds_the_project ... ok
+test an_existing_project_gains_the_scope_table_without_a_format_change ... ok
+test removed_rule_ids_are_never_reissued_and_stale_edits_report_missing ... ok
+test rules_stay_bound_to_their_project_when_switching ... ok
+test pre_fix_scope_table_keeps_live_rules_and_stops_reusing_ids ... ok
+test saved_filters_and_scope_rules_coexist_across_reopen ... ok
+test rules_persist_reopen_and_label_summaries_without_touching_evidence ... ok
+test labels_follow_filtered_history_without_reading_bodies ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running tests\scope_v4_upgrade.rs (target\debug\build\workbench-core/8af454f85a0c674f\out\scope_v4_upgrade-8af454f85a0c674f.exe)
+
+running 4 tests
+test v3_project_without_scope_table_gains_it_through_the_v4_upgrade ... ok
+test v3_project_without_scope_table_carries_new_rules_through_snapshots ... ok
+test v3_scope_rules_survive_v4_upgrade_and_reopen_with_notes_and_saved_filters ... ok
+test v3_scope_rules_survive_live_backup_restore_and_reopen_with_notes_and_saved_filters ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+     Running tests\selected_host_inspection.rs (target\debug\build\workbench-core/5738d4d02d51687e\out\selected_host_inspection-5738d4d02d51687e.exe)
+
+running 7 tests
+test inspection_needs_a_ready_project_ca_and_a_strict_selection ... ok
+test a_client_that_does_not_trust_the_project_ca_gets_a_clear_trust_failure ... ok
+test other_hosts_pass_through_opaquely_while_a_host_is_selected ... ok
+test selected_host_is_inspected_with_a_project_ca_leaf_and_a_validated_upstream ... ok
+test stop_during_an_inspected_session_is_prompt_and_the_port_serves_again ... ok
+test history_filters_page_inspected_and_opaque_traffic_by_metadata_only ... ok
+test invalid_upstream_certificates_end_the_inspected_connection_with_a_category ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running tests\trust_management.rs (target\debug\build\workbench-core/cb596c849bdf552b\out\trust_management-cb596c849bdf552b.exe)
+
+running 8 tests
+test partial_failures_rollback_cleanly_and_keep_prior_ca_intact ... ok
+test key_mismatch_and_store_unavailable_report_actionable_states_and_recover ... ok
+test copied_project_reopened_with_empty_store_reports_actionable_rebind_and_preserves_fingerprint ... ok
+test stale_refresh_after_regeneration_or_newer_refresh_is_discarded_and_matches_export ... ok
+test explicit_regeneration_changes_fingerprint_and_preserves_prior_reference_for_copies ... ok
+test per_project_ca_lifecycle_export_fingerprint_and_reopen ... ok
+test real_os_credential_store_end_to_end_with_isolated_test_namespace ... ok
+test privacy_boundary_keeps_private_material_out_of_db_sidecars_exports_and_diagnostics_with_positive_control ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests\upstream_tls_matrix.rs (target\debug\build\workbench-core/959f2b879735567f\out\upstream_tls_matrix-959f2b879735567f.exe)
+
+running 5 tests
+test upstream_roots_rejects_unusable_input_without_echoing_it ... ok
+test upstream_tls_classifies_transport_failures_as_handshake_failed ... ok
+test upstream_tls_trusts_any_configured_root_and_only_those ... ok
+test upstream_tls_matrix_tls12 ... ok
+test upstream_tls_matrix_tls13 ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+   Doc-tests workbench_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

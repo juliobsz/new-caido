@@ -1,0 +1,14 @@
+workbench-desktop: window ready (os=windows, arch=x86_64, scale=1.00, viewport=1200x800, gpu=AMD Radeon RX 6750 XT (software=false), first_frame_painted=true)
+workbench-desktop: project=open id=fa579129fe7d20a8a57e177e35376d8b format=v4 path=$TEMP\m43-rc2-perf-a6d2546\runs\smoke\smoke.wbproj
+workbench-desktop: status: Opened project smoke.wbproj · ID fa579129 · format v4
+workbench-desktop: foreground ticks during startup project job: 0
+workbench-desktop: history paged: pages=500 rows=100000 resident_pages=8 resident_rows=1600 high_water=100000 elapsed_ms=716.6
+workbench-desktop: history connection after paging: summary_queries=884 summary_rows=176600 detail_reads=0 body_range_reads=0 body_chunk_rows=0 body_bytes=0
+workbench-desktop: detail connection before selection: summary_queries=0 summary_rows=0 detail_reads=0 body_range_reads=0 body_chunk_rows=0 body_bytes=0
+workbench-desktop: selected row=0 seq=100000 exchange=100000 method=PUT authority_bytes=22 path_bytes=38 status=400 state=complete
+workbench-desktop: detail: request_headers=9 response_headers=2 headers_ms=1.1
+workbench-desktop: body: direction=response body_id=125263 completeness=complete committed_len=3962 expected_len=3962 layer="synthetic, not observed on a wire"
+workbench-desktop: body window: offset=0x0 len=3962 (bound 65536) hex_rows=248 window_ms=1.4
+workbench-desktop: history connection after selection: summary_queries=884 summary_rows=176600 detail_reads=0 body_range_reads=0 body_chunk_rows=0 body_bytes=0
+workbench-desktop: detail connection after selection: summary_queries=0 summary_rows=0 detail_reads=1 body_range_reads=1 body_chunk_rows=1 body_bytes=3962
+workbench-desktop: check: paging read 0 body chunks; selection read headers, then 1 bounded body window(s)

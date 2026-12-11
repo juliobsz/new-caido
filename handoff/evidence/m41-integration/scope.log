@@ -1,0 +1,11 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.77s
+     Running tests\scope_v4_upgrade.rs (target\debug\build\workbench-core/74dc2f7583c48f27\out\scope_v4_upgrade-74dc2f7583c48f27.exe)
+
+running 4 tests
+test v3_project_without_scope_table_gains_it_through_the_v4_upgrade ... ok
+test v3_project_without_scope_table_carries_new_rules_through_snapshots ... ok
+test v3_scope_rules_survive_v4_upgrade_and_reopen_with_notes_and_saved_filters ... ok
+test v3_scope_rules_survive_live_backup_restore_and_reopen_with_notes_and_saved_filters ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+

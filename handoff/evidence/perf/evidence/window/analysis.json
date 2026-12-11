@@ -1,0 +1,235 @@
+{
+ "phases_ms": {
+  "idle-baseline-start": 15.5,
+  "load-start": 62478.6,
+  "load-end": 671943.8,
+  "idle-after-start": 672013.2,
+  "idle-after-end": 802516.9
+ },
+ "filter_under_load": {
+  "n": 28,
+  "ok": 26,
+  "failed": 2,
+  "p50": 343.58,
+  "p95": 859.47,
+  "max": 1262.66
+ },
+ "filter_idle_after": {
+  "n": 2,
+  "ok": 2,
+  "failed": 0,
+  "p50": 11.64,
+  "p95": 286.08,
+  "max": 286.08
+ },
+ "select_under_load": {
+  "n": 57,
+  "ok": 43,
+  "failed": 14,
+  "p50": 11.73,
+  "p95": 30.91,
+  "max": 50.94
+ },
+ "select_idle_after": {
+  "n": 3,
+  "ok": 3,
+  "failed": 0,
+  "p50": 9.44,
+  "p95": 11.8,
+  "max": 11.8
+ },
+ "scroll_under_load": {
+  "n": 67,
+  "ok": 32,
+  "failed": 35,
+  "p50": 9.79,
+  "p95": 24.78,
+  "max": 128.54
+ },
+ "scroll_idle_after": {
+  "n": 0,
+  "ok": 0,
+  "failed": 0,
+  "p50": null,
+  "p95": null,
+  "max": null
+ },
+ "view_under_load": {
+  "n": 36,
+  "ok": 18,
+  "failed": 18,
+  "p50": 0.0,
+  "p95": 0.0,
+  "max": 0.0
+ },
+ "view_idle_after": {
+  "n": 0,
+  "ok": 0,
+  "failed": 0,
+  "p50": null,
+  "p95": null,
+  "max": null
+ },
+ "seek_under_load": {
+  "n": 1,
+  "ok": 0,
+  "failed": 1,
+  "p50": null,
+  "p95": null,
+  "max": null
+ },
+ "seek_idle_after": {
+  "n": 0,
+  "ok": 0,
+  "failed": 0,
+  "p50": null,
+  "p95": null,
+  "max": null
+ },
+ "filter_by_expr": {
+  "status = 404": {
+   "n": 9,
+   "ok": 8,
+   "failed": 1,
+   "p50": 315.38,
+   "p95": 1262.66,
+   "max": 1262.66
+  },
+  "host = api.fixture.test": {
+   "n": 9,
+   "ok": 8,
+   "failed": 1,
+   "p50": 386.32,
+   "p95": 523.66,
+   "max": 523.66
+  },
+  "host = cdn.fixture.test and status = 200": {
+   "n": 3,
+   "ok": 3,
+   "failed": 0,
+   "p50": 352.78,
+   "p95": 372.85,
+   "max": 372.85
+  },
+  "host = docs.fixture.test and status = 200": {
+   "n": 1,
+   "ok": 1,
+   "failed": 0,
+   "p50": 363.38,
+   "p95": 363.38,
+   "max": 363.38
+  },
+  "": {
+   "n": 6,
+   "ok": 6,
+   "failed": 0,
+   "p50": 310.42,
+   "p95": 859.47,
+   "max": 859.47
+  }
+ },
+ "large_body_view_switch": {
+  "binary-16MiB": {
+   "n": 0,
+   "ok": 0,
+   "failed": 0,
+   "p50": null,
+   "p95": null,
+   "max": null
+  },
+  "text-4MiB": {
+   "n": 0,
+   "ok": 0,
+   "failed": 0,
+   "p50": null,
+   "p95": null,
+   "max": null
+  }
+ },
+ "large_body_status_samples": {
+  "binary-16MiB": [],
+  "text-4MiB": []
+ },
+ "errors": [
+  {
+   "t_ms": 106279.4,
+   "kind": "error",
+   "detail": "cycle 1",
+   "ms": -1.0,
+   "ok": false,
+   "extra": "Exce\u00e7\u00e3o ao chamar \"SeekRow\" com \"3\" argumento(s): \"\""
+  },
+  {
+   "t_ms": 276262.9,
+   "kind": "error",
+   "detail": "cycle 4",
+   "ms": -1.0,
+   "ok": false,
+   "extra": "Exce\u00e7\u00e3o ao chamar \"SeekRow\" com \"3\" argumento(s): \"\""
+  },
+  {
+   "t_ms": 529061.3,
+   "kind": "error",
+   "detail": "cycle 7",
+   "ms": -1.0,
+   "ok": false,
+   "extra": "Exce\u00e7\u00e3o ao chamar \"SeekRow\" com \"3\" argumento(s): \"\""
+  }
+ ],
+ "resources": {
+  "idle_baseline": {
+   "samples": 31,
+   "ws_mb_min": 57.4,
+   "ws_mb_max": 59.4,
+   "ws_mb_last": 59.4,
+   "private_mb_max": 56.5,
+   "private_mb_last": 52.0,
+   "handles_max": 1174,
+   "threads_max": 24,
+   "cpu_s_used": 1.53,
+   "span_s": 60.162
+  },
+  "under_load": {
+   "samples": 302,
+   "ws_mb_min": 64.3,
+   "ws_mb_max": 259.7,
+   "ws_mb_last": 256.9,
+   "private_mb_max": 254.7,
+   "private_mb_last": 251.9,
+   "handles_max": 1254,
+   "threads_max": 27,
+   "cpu_s_used": 616.01,
+   "span_s": 606.236
+  },
+  "idle_after": {
+   "samples": 65,
+   "ws_mb_min": 256.9,
+   "ws_mb_max": 261.9,
+   "ws_mb_last": 257.9,
+   "private_mb_max": 256.7,
+   "private_mb_last": 252.6,
+   "handles_max": 1175,
+   "threads_max": 23,
+   "cpu_s_used": 1.9800000000000182,
+   "span_s": 128.282
+  }
+ },
+ "load": {
+  "target_rate": 100.0,
+  "duration_s": 600.0,
+  "requests": 60000,
+  "ok": 60000,
+  "errors": 0,
+  "first_send_s": 0.00034640000012586825,
+  "last_done_s": 599.9968324000001,
+  "span_s": 599.9982333000003,
+  "achieved_rate_ok_per_s": 100.00029445086696,
+  "proxy_roundtrip_ms_p50": 126.43840000009732,
+  "p95": 405.9485000002496,
+  "max": 10104.028199999902,
+  "schedule_lag_ms_p95": 6834.52699999998,
+  "schedule_lag_ms_max": 11515.917100000024,
+  "per_second_min": 1,
+  "per_second_max": 187
+ }
+}

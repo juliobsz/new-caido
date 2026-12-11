@@ -1,0 +1,106 @@
+{
+ "$USERPROFILE\\AppData\\Local\\Temp\\m43-rc2-perf-a6d2546\\fixture\\pristine\\history-100k.wbproj": {
+  "sqlite": "3.53.4",
+  "indexes": [
+   "sqlite_autoindex_exchanges_1",
+   "idx_exchanges_method_seq",
+   "idx_exchanges_authority_seq",
+   "idx_exchanges_status_seq",
+   "idx_exchanges_active",
+   "idx_exchanges_host_seq"
+  ],
+  "rows": 100000,
+  "none": {
+   "plan": [
+    "SCAN e USING INDEX sqlite_autoindex_exchanges_1",
+    "CORRELATED SCALAR SUBQUERY 1",
+    "SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)"
+   ],
+   "rows": 200,
+   "ms_median": 0.494,
+   "ms_max": 2.824
+  },
+  "status = 404": {
+   "plan": [
+    "SEARCH e USING INDEX idx_exchanges_status_seq (status_code=?)",
+    "CORRELATED SCALAR SUBQUERY 1",
+    "SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)"
+   ],
+   "rows": 200,
+   "ms_median": 0.431,
+   "ms_max": 13.13
+  },
+  "host = api.fixture.test": {
+   "plan": [
+    "SEARCH e USING INDEX idx_exchanges_host_seq (<expr>=?)",
+    "CORRELATED SCALAR SUBQUERY 1",
+    "SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)"
+   ],
+   "rows": 200,
+   "ms_median": 0.449,
+   "ms_max": 7.401
+  },
+  "host = cdn.fixture.test and status = 200": {
+   "plan": [
+    "SEARCH e USING INDEX idx_exchanges_host_seq (<expr>=?)",
+    "CORRELATED SCALAR SUBQUERY 1",
+    "SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)"
+   ],
+   "rows": 200,
+   "ms_median": 0.597,
+   "ms_max": 59.372
+  }
+ },
+ "$USERPROFILE\\AppData\\Local\\Temp\\m43-rc2-perf-a6d2546\\runs\\window\\window.wbproj": {
+  "sqlite": "3.53.4",
+  "indexes": [
+   "sqlite_autoindex_exchanges_1",
+   "idx_exchanges_method_seq",
+   "idx_exchanges_authority_seq",
+   "idx_exchanges_status_seq",
+   "idx_exchanges_active",
+   "idx_exchanges_host_seq"
+  ],
+  "rows": 160000,
+  "none": {
+   "plan": [
+    "SCAN e USING INDEX sqlite_autoindex_exchanges_1",
+    "CORRELATED SCALAR SUBQUERY 1",
+    "SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)"
+   ],
+   "rows": 200,
+   "ms_median": 0.387,
+   "ms_max": 0.487
+  },
+  "status = 404": {
+   "plan": [
+    "SEARCH e USING INDEX idx_exchanges_status_seq (status_code=?)",
+    "CORRELATED SCALAR SUBQUERY 1",
+    "SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)"
+   ],
+   "rows": 200,
+   "ms_median": 0.428,
+   "ms_max": 0.803
+  },
+  "host = api.fixture.test": {
+   "plan": [
+    "SEARCH e USING INDEX idx_exchanges_host_seq (<expr>=?)",
+    "CORRELATED SCALAR SUBQUERY 1",
+    "SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)"
+   ],
+   "rows": 200,
+   "ms_median": 0.456,
+   "ms_max": 0.688
+  },
+  "host = cdn.fixture.test and status = 200": {
+   "plan": [
+    "SEARCH e USING INDEX idx_exchanges_host_seq (<expr>=?)",
+    "CORRELATED SCALAR SUBQUERY 1",
+    "SEARCH r USING INDEX idx_message_revisions_original_dir (exchange_id=? AND direction=?)"
+   ],
+   "rows": 200,
+   "ms_median": 0.591,
+   "ms_max": 2.052
+  }
+ }
+}

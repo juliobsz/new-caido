@@ -1,0 +1,16 @@
+package: workbench-desktop-0.0.0-7caf170-x86_64-pc-windows-msvc
+version: 0.0.0
+commit: 7caf170dfefafd40d901025f941f7ba0ac0109fb
+source_head: edef44b9c8378a95269b346da42a7a728fddd04c
+source_tree_modified: no
+commit_time_utc: 2026-12-11T16:38:04Z
+target: x86_64-pc-windows-msvc
+platform: windows
+archive_format: zip
+toolchain: rustc 1.100.1 (20ddd0171 2026-11-25)
+profile: release, symbols stripped, source paths remapped
+archiver: python 3.12.10, zlib 1.3.1
+project_format_version: 4
+binary: workbench-desktop.exe
+binary_bytes: 21254144
+signed: no
