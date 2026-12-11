@@ -87,6 +87,88 @@ pub(crate) fn resolve_new(display: &Path) -> Result<PathBuf, ProjectError> {
     Ok(parent.join(name))
 }
 
+/// Create a private directory from its first instant of existence.
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(windows)]
+    {
+        win::create_private_dir(path)
+    }
+}
+
+/// Move a finished file on the same volume in a single no-replace operation.
+/// A crash cannot leave two hard links to a project (which open would refuse).
+pub(crate) fn publish_new(source: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let wide = |p: &Path| {
+            let mut units: Vec<_> = p.as_os_str().encode_wide().collect();
+            if units.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "NUL in snapshot path",
+                ));
+            }
+            units.push(0);
+            Ok(units)
+        };
+        let source = wide(source)?;
+        let destination = wide(destination)?;
+        // SAFETY: both buffers are NUL terminated and live through the call.
+        let rc = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if rc == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let source = CString::new(source.as_os_str().as_bytes())?;
+        let destination = CString::new(destination.as_os_str().as_bytes())?;
+        // SAFETY: both strings are NUL terminated and live through the call.
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let rc =
+            unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+        if rc == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (source, destination);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic no-replace publication is unavailable",
+        ))
+    }
+}
+
 /// Creates the empty database file exclusively with user-private access.
 pub(crate) fn create_private_file(target: &Path, display: &Path) -> Result<File, ProjectError> {
     private_file(target, Disposition::CreateNew).map_err(|err| match err.kind() {
@@ -627,6 +709,18 @@ mod win {
         }
         // SAFETY: a fresh, owned file handle.
         Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+        let descriptor = owner_only()?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        // SAFETY: both the path and security descriptor live through the call.
+        check(unsafe { CreateDirectoryW(wide(path.as_os_str()).as_ptr(), &attributes) })
     }
 
     /// Number of hard links to the file at `path`.
