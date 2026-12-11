@@ -29,6 +29,8 @@
 
 mod exchange;
 mod inspect;
+#[cfg(test)]
+mod m13_body_read_probe;
 mod storage;
 
 use std::fmt;

@@ -616,6 +616,11 @@ impl WorkbenchCore {
         self.project.as_mut().ok_or(ProjectError::NoOpenProject)
     }
 
+    #[cfg(test)]
+    pub(crate) fn project_mut_for_test(&mut self) -> Option<&mut Project> {
+        self.project.as_mut()
+    }
+
     /// Updates the history filter text and returns the resulting snapshot.
     pub fn set_filter(&mut self, query: impl Into<String>) -> WorkbenchSnapshot {
         let query = query.into();
