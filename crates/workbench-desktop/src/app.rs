@@ -6,6 +6,7 @@ mod annotate;
 mod backup;
 mod browse;
 mod capture;
+mod export;
 mod inspect;
 mod inspect_smoke;
 mod message_search;
@@ -150,8 +151,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-t", ToggleTrustPanel, None),
     ]);
     annotate::bind_keys(cx);
+    export::bind_keys(cx);
     scope::bind_keys(cx);
 }
+
+/// Tab index of the detail pane, the last main-window stop. The saved-filter
+/// panel, the annotation controls, message search and the export panel
+/// follow it, in that order.
+pub(super) const DETAIL_TAB_INDEX: isize = 8;
 
 pub struct WorkbenchView {
     core: WorkbenchCore,
@@ -214,6 +221,8 @@ pub struct WorkbenchView {
     trust_panel_open: bool,
     /// Whether explicit two-step CA regeneration confirmation is active.
     trust_confirm_regen: bool,
+    /// Export marks, options and prepared plan (M4.2).
+    export: export::ExportUi,
     /// Per-project scope rules, labels and the scope panel.
     scope: scope::ScopeState,
     /// The running project job is the startup `--create`/`--open`.
@@ -307,7 +316,7 @@ impl WorkbenchView {
         let filter_focus = cx.focus_handle().tab_index(5).tab_stop(true);
         let retry_focus = cx.focus_handle().tab_index(6).tab_stop(true);
         let history_focus = cx.focus_handle().tab_index(7).tab_stop(true);
-        let detail_focus = cx.focus_handle().tab_index(8).tab_stop(true);
+        let detail_focus = cx.focus_handle().tab_index(DETAIL_TAB_INDEX).tab_stop(true);
         window.focus(&history_focus, cx);
         let scope = scope::ScopeState::new(cx);
 
@@ -357,6 +366,7 @@ impl WorkbenchView {
             annotate: annotate::Annotate::new(cx),
             trust_panel_open: false,
             trust_confirm_regen: false,
+            export: export::ExportUi::new(cx),
             scope,
             startup_pending: false,
             startup_failed: false,
@@ -549,6 +559,7 @@ impl WorkbenchView {
         self.pending_updated_ids.clear();
         self.trust_panel_open = false;
         self.trust_confirm_regen = false;
+        self.reset_export();
         self.message_search.close();
         self.annotate.forget_stored();
         self.filter_task = None;
@@ -706,7 +717,7 @@ impl Render for WorkbenchView {
             ""
         };
         let status_text = format!(
-            "{}{retry_hint} · Ctrl+Shift+T trust · Ctrl+Shift+S scope · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Ctrl+3 note · Ctrl+S save note · Tab cycle · Up/Down select",
+            "{}{retry_hint} · Ctrl+Shift+E export · Ctrl+Shift+T trust · Ctrl+Shift+S scope · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Ctrl+3 note · Ctrl+S save note · Tab cycle · Up/Down select",
             self.snapshot.status_line
         );
         let listener_controls = self.render_listener_controls(window, cx);
@@ -715,6 +726,8 @@ impl Render for WorkbenchView {
         let trust_button = self.render_trust_toolbar_button(cx);
         let trust_alert = self.render_trust_alert(cx);
         let trust_panel = self.render_trust_panel(cx);
+        let export_bar = self.render_export_bar(cx);
+        let export_panel = self.render_export_panel(window, cx);
         let backup_controls = self.render_backup_controls(cx);
         let project_file_actions_available = self.can_pick_project_file();
         let scope_button = self.render_scope_toolbar_button(cx);
@@ -770,6 +783,7 @@ impl Render for WorkbenchView {
             .on_action(
                 cx.listener(|this, _: &ToggleTrustPanel, _w, cx| this.toggle_trust_panel(cx)),
             )
+            .map(|el| self.on_export_actions(el, cx))
             .on_action(cx.listener(|this, _: &scope::ToggleScopePanel, w, cx| {
                 this.toggle_scope_panel(w, cx)
             }))
@@ -922,6 +936,8 @@ impl Render for WorkbenchView {
             // Outside the history listbox, so its Retry button is not read
             // as part of the list.
             .children(history_failure)
+            .children(export_bar)
+            .children(export_panel)
             .child(
                 div()
                     .flex()
@@ -955,6 +971,7 @@ impl Render for WorkbenchView {
                             .on_action(
                                 cx.listener(|this, _: &SelectLast, _, cx| this.select_last(cx)),
                             )
+                            .map(|el| self.on_history_export_actions(el, cx))
                             .on_click(
                                 cx.listener(|this, _, w, cx| w.focus(&this.history_focus, cx)),
                             )
@@ -977,6 +994,7 @@ impl Render for WorkbenchView {
                                     .font_family(MONO)
                                     .text_xs()
                                     .text_color(rgb(0x9399b2))
+                                    .child(div().w(px(16.)).child("✓"))
                                     .child(div().w(px(56.)).child("#"))
                                     .child(div().w(px(40.)).child("Scope"))
                                     .child(div().w(px(64.)).child("Method"))

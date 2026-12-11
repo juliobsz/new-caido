@@ -915,10 +915,11 @@ impl WorkbenchView {
             Some(_) => rgb(0xf38ba8),
         };
         let state = state_text(summary);
+        let marked = self.is_export_marked(summary.id);
         // From the loaded summary only: labelling reads no detail or body.
         let scope_label = self.scope_label(summary);
         let label = format!(
-            "Exchange {}, {} {}{}, status {}, {}, {}",
+            "Exchange {}, {} {}{}, status {}, {}, {}{}",
             summary.seq,
             summary.method,
             summary.authority,
@@ -927,7 +928,8 @@ impl WorkbenchView {
                 .status_code
                 .map_or_else(|| "none".to_string(), |s| s.to_string()),
             state,
-            scope::scope_row_label(scope_label)
+            scope::scope_row_label(scope_label),
+            if marked { ", marked for export" } else { "" }
         );
         let cell = |w: f32| {
             div()
@@ -948,10 +950,15 @@ impl WorkbenchView {
             .cursor_pointer()
             .when(selected, |d| d.bg(rgb(0x45475a)))
             .when(!selected && row % 2 == 1, |d| d.bg(rgb(0x1f1f2e)))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.history_focus, cx);
-                this.select_row(row, cx);
+                if super::export::is_mark_click(event) {
+                    this.toggle_export_mark_at_row(row, cx);
+                } else {
+                    this.select_row(row, cx);
+                }
             }))
+            .child(self.render_export_mark(row, summary.id, summary.seq, cx))
             .child(cell(56.).child(summary.seq.to_string()))
             .child(
                 cell(40.)

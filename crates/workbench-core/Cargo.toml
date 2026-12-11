@@ -67,3 +67,5 @@ windows-sys = { version = "0.61.2", features = [
 # level which tables a read touches. Production builds keep their features.
 [dev-dependencies]
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup", "hooks"] }
+# Independent JSON parser that checks the hand-written export encoder (M4.2).
+serde_json = "1.0.157"

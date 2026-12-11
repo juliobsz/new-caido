@@ -248,7 +248,7 @@ pub enum ConnectionState {
 }
 
 impl ConnectionState {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
             Self::Closed => "closed",
@@ -286,7 +286,7 @@ pub enum ExchangeState {
 }
 
 impl ExchangeState {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
             Self::Complete => "complete",
@@ -327,7 +327,7 @@ pub enum MessageDirection {
 }
 
 impl MessageDirection {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Request => "request",
             Self::Response => "response",
@@ -358,7 +358,7 @@ pub enum MessageState {
 }
 
 impl MessageState {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::HeadersReceived => "headers_received",
             Self::Streaming => "streaming",
@@ -404,7 +404,7 @@ pub enum BodyCompleteness {
 }
 
 impl BodyCompleteness {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::InProgress => "in_progress",
             Self::Complete => "complete",
@@ -496,7 +496,7 @@ pub enum HeaderFidelity {
 }
 
 impl HeaderFidelity {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::ParsedFields => "parsed_fields",
             Self::Reconstructed => "reconstructed",
@@ -535,7 +535,7 @@ pub enum BodyCaptureLayer {
 }
 
 impl BodyCaptureLayer {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::PostTransferPreContentDecode => "post_transfer_pre_content_decode",
             Self::SyntheticUnframed => "synthetic_unframed",
@@ -578,7 +578,7 @@ pub enum ErrorCategory {
 }
 
 impl ErrorCategory {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::ClientCancelled => "client_cancelled",
             Self::UpstreamDisconnected => "upstream_disconnected",

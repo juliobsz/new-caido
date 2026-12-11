@@ -179,6 +179,11 @@ pub(crate) fn create_private_file(target: &Path, display: &Path) -> Result<File,
     })
 }
 
+/// Creates a new user-private file for writing, failing if `path` exists.
+pub(crate) fn create_private_new(path: &Path) -> io::Result<File> {
+    private_file(path, Disposition::CreateNew)
+}
+
 /// Suffixes of the SQLite WAL sidecars a project keeps next to its database.
 pub(crate) const WAL_SIDECARS: [&str; 2] = ["-wal", "-shm"];
 

@@ -73,6 +73,30 @@ cargo run --locked -p workbench-core --example generate_history -- /tmp/history.
 cargo run --locked -p workbench-desktop -- --smoke-launch --open /tmp/history.wbproj --smoke-row 0
 ```
 
+### Exporting selected traffic
+
+Mark exchanges for export with Space in the history or Ctrl+click. Marks are kept by exchange ID, separately from the cursor, and they survive live updates; closing or switching the project clears them. Ctrl+Shift+E opens the export panel. Choose versioned JSON (`workbench.traffic-export` v1) or CSV metadata, then select **Preview**. The preview reads the marked exchanges from one consistent snapshot and shows:
+
+- the exchange IDs and fields that will be emitted;
+- every sensitive header that will be omitted or included;
+- each body's committed byte range, expected length and completeness;
+- the exact output text, its size and its SHA-256.
+
+**Export…** writes exactly those bytes. Traffic captured after the preview is not added. If you change the marks or options, preview again before exporting.
+
+- **Redaction defaults.** Bodies and sensitive header values are omitted unless you turn on **Include bodies** or **Include sensitive headers**. Sensitive names are matched without regard to case or to `-`, `_`, `.` and spaces, so `X-Api-Key`, `apikey`, `api_key` and `X-API_KEY` are all treated alike. They include `Cookie`, `Set-Cookie`, `Authorization`, `Proxy-Authorization` and API-key headers, plus any name containing `auth`, `token`, `secret`, `session`, `cookie`, `password`, `credential` or `apikey`. URL paths and query strings are exported as captured, so check them in the preview.
+- **JSON.** Each header value is labelled `utf8` or `base64`. An included body is base64 of its committed range `[0, committed_len)`. Every body records its capture layer, expected length and completeness, so a partial or interrupted body is labelled as such.
+- **CSV.** One row of metadata per exchange, never headers or bodies. Captured text fields are always quoted. A value starting with `=`, `+`, `-`, `@`, a tab or a line break gets a leading `'`, so a spreadsheet does not evaluate it as a formula.
+- **Files.** The output is written to a private temporary file next to the destination, then published. The project itself is only read. If the write fails, an existing file is left unchanged.
+- **Refused destinations.** An export never overwrites any of these:
+  - a workbench project or backup;
+  - a file named like a project companion (`-wal`, `-shm`, `-journal` or `.lock`, in any letter case);
+  - a name that already has such companion files next to it, such as a crashed project whose data is still only in its WAL, or a project held open elsewhere.
+- **Publishing.**
+  - If nothing existed at the destination when it was checked, the file is published with the same no-replace rename that backup and restore use. Anything created there in the meantime keeps the name, and the export reports the conflict.
+  - An existing ordinary file you choose to replace is checked again just before it is replaced. A small window remains between that check and the rename.
+- **Limits.** One export holds at most 10,000 exchanges and 64 MiB of included body bytes.
+
 Platform limitations recorded in [ADR 0001](docs/adr/0001-desktop-first.md) remain in effect (Linux enables X11 only with Wayland unverified; Windows intermittent screen-reader focus and macOS VoiceOver focus/HiDPI remain open items). The M0.1 trial report and raw evidence remain under [`trial/m0-desktop/REPORT.md`](trial/m0-desktop/REPORT.md) and [`trial/m0-desktop/evidence/`](trial/m0-desktop/evidence) for [ADR 0001](docs/adr/0001-desktop-first.md); the throwaway M0.1 trial crate, scripts and workflows were retired in M0.2, while the deterministic synthetic release fixture (100,000 summaries, 16 MiB binary body and 4 MiB single-line text body) was carried forward into [`crates/workbench-core/src/fixture.rs`](crates/workbench-core/src/fixture.rs).
 
 Created in [T3 Code](https://t3.codes).

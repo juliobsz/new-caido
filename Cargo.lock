@@ -8939,6 +8939,7 @@ dependencies = [
  "rustls",
  "secret-service",
  "security-framework",
+ "serde_json",
  "socket2",
  "tokio",
  "tokio-rustls",

@@ -62,14 +62,17 @@ pub use exchange::{
     StartedExchange, StartedResponse, TerminalOutcome,
 };
 pub use scope::{SCOPE_WRITE_BUSY_WAIT, ScopeError};
+pub(crate) use snapshot::COMPANIONS;
 pub use snapshot::restore_backup;
 pub use storage::{LOCK_SUFFIX, is_user_private};
+pub(crate) use storage::{create_private_new, publish_new};
 
 pub(crate) use scope::ScopeChange;
 
 use annotation::{REQUIRED_V4_TABLES, SCHEMA_V4_EXTENSIONS};
 use exchange::{HistoryBounds, REQUIRED_V2_TABLES, ReadCounters, SCHEMA_V2_EXTENSIONS};
-use inspect::{Verdict, sidecar};
+use inspect::Verdict;
+pub(crate) use inspect::sidecar;
 use storage::WriterLock;
 
 use crate::history_filter::HistoryFilter;
@@ -540,6 +543,33 @@ impl ProjectReader {
     /// Cumulative read activity on this connection since it was opened.
     pub fn read_stats(&self) -> ReadStats {
         self.counters.snapshot()
+    }
+
+    /// Runs `read` inside one SQLite read transaction, so every read it makes
+    /// on this reader observes the same committed state even while the
+    /// project's writer keeps committing. The individual read operations nest
+    /// their own savepoints inside it.
+    pub fn read_consistent<T, E>(&self, read: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<ProjectError>,
+    {
+        let path = &self.info.path;
+        self.conn
+            .execute_batch("SAVEPOINT wb_consistent;")
+            .map_err(|err| E::from(ProjectError::sqlite(path, err)))?;
+        let result = read(self);
+        let end = if result.is_ok() {
+            "RELEASE SAVEPOINT wb_consistent;"
+        } else {
+            "ROLLBACK TO SAVEPOINT wb_consistent; RELEASE SAVEPOINT wb_consistent;"
+        };
+        let ended = self
+            .conn
+            .execute_batch(end)
+            .map_err(|err| E::from(ProjectError::sqlite(path, err)));
+        let value = result?;
+        ended?;
+        Ok(value)
     }
 
     pub fn close(self) -> Result<(), ProjectError> {
