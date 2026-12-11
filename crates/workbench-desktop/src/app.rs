@@ -8,6 +8,7 @@ mod capture;
 mod export;
 mod inspect;
 mod inspect_smoke;
+mod message_search;
 mod saved_filters;
 #[cfg(test)]
 mod tests;
@@ -41,6 +42,11 @@ actions!(
         ClearFilter,
         FilterBackspace,
         PasteFilter,
+        FocusMessageSearch,
+        FindInMessage,
+        CloseMessageSearch,
+        SearchBackspace,
+        PasteMessageSearch,
         ToggleSavedFilters,
         SaveNamedFilter,
         SavedFilterNameBackspace,
@@ -83,6 +89,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-l", FocusFilter, None),
         KeyBinding::new("ctrl-1", FocusHistory, None),
         KeyBinding::new("ctrl-2", FocusDetail, None),
+        KeyBinding::new("ctrl-f", FocusMessageSearch, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", FocusMessageSearch, None),
+        KeyBinding::new("enter", FindInMessage, Some("MessageSearch")),
+        KeyBinding::new("escape", CloseMessageSearch, Some("MessageSearch")),
+        KeyBinding::new("backspace", SearchBackspace, Some("MessageSearch")),
+        KeyBinding::new("ctrl-v", PasteMessageSearch, Some("MessageSearch")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", PasteMessageSearch, Some("MessageSearch")),
         KeyBinding::new("tab", CycleFocus, None),
         KeyBinding::new("shift-tab", CycleFocusBack, None),
         KeyBinding::new("escape", ClearFilter, Some("Filter")),
@@ -182,6 +197,7 @@ pub struct WorkbenchView {
     list_scroll: UniformListScrollHandle,
     body_scroll: UniformListScrollHandle,
     body_view: BodyView,
+    message_search: message_search::MessageSearch,
     /// Focused body row and, while extending a hex selection, its anchor.
     body_cursor: usize,
     body_anchor: Option<usize>,
@@ -326,6 +342,7 @@ impl WorkbenchView {
             list_scroll: UniformListScrollHandle::new(),
             body_scroll: UniformListScrollHandle::new(),
             body_view: BodyView::Hex,
+            message_search: message_search::MessageSearch::new(cx),
             body_cursor: 0,
             body_anchor: None,
             smoke_launch,
@@ -498,6 +515,7 @@ impl WorkbenchView {
         self.trust_panel_open = false;
         self.trust_confirm_regen = false;
         self.reset_export();
+        self.message_search.close();
         self.annotate.forget_stored();
         self.filter_task = None;
         self.saved_filters.reset();
@@ -671,6 +689,9 @@ impl Render for WorkbenchView {
                 cx.listener(|this, _: &FocusHistory, w, cx| w.focus(&this.history_focus, cx)),
             )
             .on_action(cx.listener(|this, _: &FocusDetail, w, cx| w.focus(&this.detail_focus, cx)))
+            .on_action(
+                cx.listener(|this, _: &FocusMessageSearch, w, cx| this.focus_message_search(w, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &annotate::FocusAnnotationNote, w, cx| {
                     this.focus_annotation_note(w, cx)
