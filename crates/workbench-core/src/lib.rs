@@ -6,11 +6,13 @@
 //! release fixture ([`fixture`]), and must stay runnable in test and future
 //! CLI processes with no windowing or display server.
 
+pub mod body_search;
 pub mod browse;
 pub mod capture;
 pub mod fixture;
 pub mod https_fixture;
 pub mod project;
+pub mod scope;
 pub mod trust;
 
 use std::collections::VecDeque;
@@ -38,10 +40,15 @@ pub use project::{
     MAX_BODY_CHUNK_SIZE, MIN_SUPPORTED_FORMAT_VERSION, MessageDirection, MessageRevision,
     MessageState, NewBody, NewConnection, NewRequest, NewResponse, PROJECT_FORMAT_VERSION, Project,
     ProjectError, ProjectId, ProjectInfo, ProjectReader, RECOVERY_INTERRUPTED_REASON, ReadStats,
-    RecoveryReport, RevisionId, StartedExchange, StartedResponse, TerminalOutcome, restore_backup,
+    RecoveryReport, RevisionId, SCOPE_WRITE_BUSY_WAIT, ScopeError, StartedExchange,
+    StartedResponse, TerminalOutcome, restore_backup,
 };
 pub use project::{
     Annotation, AnnotationColor, AnnotationSaved, MAX_ANNOTATION_NOTE_BYTES, StoredAnnotation,
+};
+pub use scope::{
+    MAX_SCOPE_PATTERN_BYTES, ScopeKind, ScopeLabel, ScopeMatch, ScopePattern, ScopePatternError,
+    ScopeRule, ScopeRuleId, ScopeRules,
 };
 pub use trust::{
     CaIdentity, CaSummary, CredentialStore, CredentialStoreError, CredentialStoreErrorKind,
@@ -51,6 +58,7 @@ pub use trust::{
 };
 
 use capture::ActiveCapture;
+use project::ScopeChange;
 
 /// A project lifecycle step that blocks on disk I/O.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -403,6 +411,11 @@ pub enum CoreNotification {
     TrustUpdated {
         project_id: ProjectId,
         status: TrustStatus,
+    },
+    /// A scope rule of the project was added, changed or removed. Re-read
+    /// the rules and relabel visible summaries.
+    ScopeUpdated {
+        project_id: ProjectId,
     },
 }
 
@@ -1789,6 +1802,119 @@ impl WorkbenchCore {
     /// Clears the history filter and returns the resulting snapshot.
     pub fn clear_filter(&mut self) -> WorkbenchSnapshot {
         self.set_filter("")
+    }
+
+    /// Reads the open project's scope rules, compiled for labelling
+    /// summaries. Works while capture holds the project writer. Reads no
+    /// exchange rows or bodies.
+    pub fn scope_rules(&self) -> Result<ScopeRules, ProjectError> {
+        let rules = match &self.project {
+            Some(project) if self.project_job.is_none() => project.scope_rules()?,
+            _ => self.open_reader()?.scope_rules()?,
+        };
+        Ok(ScopeRules::new(rules))
+    }
+
+    /// Adds a scope rule to `project_id`, which must be the open project.
+    /// Refused with [`ScopeError::Duplicate`] when a rule already has the
+    /// same canonical pattern. Works while capture holds the project writer.
+    ///
+    /// Scope edits are synchronous and meant for the UI thread: when another
+    /// writer holds the project for longer than [`SCOPE_WRITE_BUSY_WAIT`],
+    /// they return [`ScopeError::Busy`] instead of blocking, write nothing,
+    /// and can be retried unchanged. The same applies to
+    /// [`update_scope_rule`](Self::update_scope_rule) and
+    /// [`remove_scope_rule`](Self::remove_scope_rule).
+    pub fn add_scope_rule(
+        &mut self,
+        project_id: &ProjectId,
+        kind: ScopeKind,
+        pattern: &str,
+    ) -> Result<ScopeRule, ScopeError> {
+        let change = ScopeChange::Add {
+            kind,
+            pattern: pattern.to_string(),
+        };
+        let rule = self
+            .apply_scope_change(project_id, &change)?
+            .expect("an added rule is stored");
+        self.status_line = format!(
+            "Added {} rule {}.",
+            kind.label().to_lowercase(),
+            rule.pattern
+        );
+        Ok(rule)
+    }
+
+    /// Changes the kind and pattern of an existing scope rule.
+    pub fn update_scope_rule(
+        &mut self,
+        project_id: &ProjectId,
+        id: ScopeRuleId,
+        kind: ScopeKind,
+        pattern: &str,
+    ) -> Result<ScopeRule, ScopeError> {
+        let change = ScopeChange::Update {
+            id,
+            kind,
+            pattern: pattern.to_string(),
+        };
+        let rule = self
+            .apply_scope_change(project_id, &change)?
+            .expect("an updated rule is stored");
+        self.status_line = format!(
+            "Changed scope rule to {} {}.",
+            kind.label().to_lowercase(),
+            rule.pattern
+        );
+        Ok(rule)
+    }
+
+    /// Removes a scope rule. Exchanges it labelled become unlabelled unless
+    /// another rule matches them.
+    pub fn remove_scope_rule(
+        &mut self,
+        project_id: &ProjectId,
+        id: ScopeRuleId,
+    ) -> Result<(), ScopeError> {
+        self.apply_scope_change(project_id, &ScopeChange::Remove { id })?;
+        self.status_line = "Removed scope rule.".to_string();
+        Ok(())
+    }
+
+    fn apply_scope_change(
+        &mut self,
+        project_id: &ProjectId,
+        change: &ScopeChange,
+    ) -> Result<Option<ScopeRule>, ScopeError> {
+        let changed = || ScopeError::ProjectChanged {
+            expected: project_id.clone(),
+        };
+        if self.project_job.is_some() {
+            return Err(changed());
+        }
+        let info = match &self.open_project_info {
+            Some(info) if &info.id == project_id => info.clone(),
+            _ => return Err(changed()),
+        };
+        // The open project's writer claim is held either here or by the job
+        // that borrowed the project (capture, trust, listener transition).
+        let result = match self.project.as_mut() {
+            Some(project) => project.apply_scope_change(change),
+            None => Project::apply_scope_change_for_info(&info, change),
+        };
+        match result {
+            Ok(stored) => {
+                self.push_notification(CoreNotification::ScopeUpdated {
+                    project_id: info.id,
+                });
+                Ok(stored)
+            }
+            Err(err) => {
+                self.status_line = format!("Scope not saved: {err}");
+                Err(err)
+            }
+        }
     }
 
     /// Drains pending notifications and returns the count of any older events

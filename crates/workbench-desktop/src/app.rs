@@ -8,7 +8,9 @@ mod browse;
 mod capture;
 mod inspect;
 mod inspect_smoke;
+mod message_search;
 mod saved_filters;
+mod scope;
 #[cfg(test)]
 mod tests;
 pub(crate) mod trust;
@@ -42,6 +44,11 @@ actions!(
         ClearFilter,
         FilterBackspace,
         PasteFilter,
+        FocusMessageSearch,
+        FindInMessage,
+        CloseMessageSearch,
+        SearchBackspace,
+        PasteMessageSearch,
         ToggleSavedFilters,
         SaveNamedFilter,
         SavedFilterNameBackspace,
@@ -86,6 +93,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-l", FocusFilter, None),
         KeyBinding::new("ctrl-1", FocusHistory, None),
         KeyBinding::new("ctrl-2", FocusDetail, None),
+        KeyBinding::new("ctrl-f", FocusMessageSearch, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", FocusMessageSearch, None),
+        KeyBinding::new("enter", FindInMessage, Some("MessageSearch")),
+        KeyBinding::new("escape", CloseMessageSearch, Some("MessageSearch")),
+        KeyBinding::new("backspace", SearchBackspace, Some("MessageSearch")),
+        KeyBinding::new("ctrl-v", PasteMessageSearch, Some("MessageSearch")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", PasteMessageSearch, Some("MessageSearch")),
         KeyBinding::new("tab", CycleFocus, None),
         KeyBinding::new("shift-tab", CycleFocusBack, None),
         KeyBinding::new("escape", ClearFilter, Some("Filter")),
@@ -134,6 +150,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-t", ToggleTrustPanel, None),
     ]);
     annotate::bind_keys(cx);
+    scope::bind_keys(cx);
 }
 
 pub struct WorkbenchView {
@@ -181,6 +198,7 @@ pub struct WorkbenchView {
     list_scroll: UniformListScrollHandle,
     body_scroll: UniformListScrollHandle,
     body_view: BodyView,
+    message_search: message_search::MessageSearch,
     /// Focused body row and, while extending a hex selection, its anchor.
     body_cursor: usize,
     body_anchor: Option<usize>,
@@ -196,6 +214,8 @@ pub struct WorkbenchView {
     trust_panel_open: bool,
     /// Whether explicit two-step CA regeneration confirmation is active.
     trust_confirm_regen: bool,
+    /// Per-project scope rules, labels and the scope panel.
+    scope: scope::ScopeState,
     /// The running project job is the startup `--create`/`--open`.
     startup_pending: bool,
     /// Startup `--create`/`--open` failed; a smoke launch then exits 1.
@@ -289,6 +309,7 @@ impl WorkbenchView {
         let history_focus = cx.focus_handle().tab_index(7).tab_stop(true);
         let detail_focus = cx.focus_handle().tab_index(8).tab_stop(true);
         window.focus(&history_focus, cx);
+        let scope = scope::ScopeState::new(cx);
 
         let mut this = Self {
             core,
@@ -325,6 +346,7 @@ impl WorkbenchView {
             list_scroll: UniformListScrollHandle::new(),
             body_scroll: UniformListScrollHandle::new(),
             body_view: BodyView::Hex,
+            message_search: message_search::MessageSearch::new(cx),
             body_cursor: 0,
             body_anchor: None,
             smoke_launch,
@@ -335,6 +357,7 @@ impl WorkbenchView {
             annotate: annotate::Annotate::new(cx),
             trust_panel_open: false,
             trust_confirm_regen: false,
+            scope,
             startup_pending: false,
             startup_failed: false,
             quit_requested: false,
@@ -526,9 +549,11 @@ impl WorkbenchView {
         self.pending_updated_ids.clear();
         self.trust_panel_open = false;
         self.trust_confirm_regen = false;
+        self.message_search.close();
         self.annotate.forget_stored();
         self.filter_task = None;
         self.saved_filters.reset();
+        self.scope.reset();
         let readers = self.browse.take().map(|b| b.readers()).unwrap_or_default();
         self.browse_error = None;
         let work = cx.background_executor().spawn(async move {
@@ -545,6 +570,7 @@ impl WorkbenchView {
                     this.filter_error = None;
                     this.history_filter = HistoryFilter::default();
                 }
+                this.load_scope_rules();
                 if this.core.project_info().is_some() && !this.quit_requested {
                     this.load_saved_filters();
                     this.start_browse(cx);
@@ -612,6 +638,7 @@ impl WorkbenchView {
     fn consume_notifications(&mut self) {
         let batch = self.core.drain_notifications();
         let active_project = self.core.project_info().map(|info| info.id.clone());
+        let mut scope_changed = false;
         for notification in &batch.notifications {
             match notification {
                 CoreNotification::ExchangeRecorded { project_id, .. }
@@ -626,6 +653,11 @@ impl WorkbenchView {
                     self.live_refresh_needed = true;
                     self.pending_updated_ids.insert(*exchange_id);
                 }
+                CoreNotification::ScopeUpdated { project_id }
+                    if active_project.as_ref() == Some(project_id) =>
+                {
+                    scope_changed = true;
+                }
                 CoreNotification::FilterUpdated { .. }
                 | CoreNotification::FilterCleared
                 | CoreNotification::ProjectOpened { .. }
@@ -636,8 +668,12 @@ impl WorkbenchView {
                 | CoreNotification::ListenerStarted { .. }
                 | CoreNotification::ListenerStopped { .. }
                 | CoreNotification::ListenerFailed { .. }
-                | CoreNotification::TrustUpdated { .. } => {}
+                | CoreNotification::TrustUpdated { .. }
+                | CoreNotification::ScopeUpdated { .. } => {}
             }
+        }
+        if scope_changed {
+            self.load_scope_rules();
         }
         if batch.dropped > 0 {
             self.live_refresh_needed = true;
@@ -670,7 +706,7 @@ impl Render for WorkbenchView {
             ""
         };
         let status_text = format!(
-            "{}{retry_hint} · Ctrl+Shift+T trust · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Ctrl+3 note · Ctrl+S save note · Tab cycle · Up/Down select",
+            "{}{retry_hint} · Ctrl+Shift+T trust · Ctrl+Shift+S scope · Ctrl+Shift+C capture · Ctrl+N new · Ctrl+O open · Ctrl+Shift+W close · Ctrl+L filter · Ctrl+1 history · Ctrl+2 detail · Ctrl+3 note · Ctrl+S save note · Tab cycle · Up/Down select",
             self.snapshot.status_line
         );
         let listener_controls = self.render_listener_controls(window, cx);
@@ -681,6 +717,8 @@ impl Render for WorkbenchView {
         let trust_panel = self.render_trust_panel(cx);
         let backup_controls = self.render_backup_controls(cx);
         let project_file_actions_available = self.can_pick_project_file();
+        let scope_button = self.render_scope_toolbar_button(cx);
+        let scope_panel = self.render_scope_panel(window, cx);
         let history_failure = self.render_history_failure(window, cx);
         let project_open = matches!(self.snapshot.project, ProjectState::Open(_));
         let project_label = self.snapshot.project.label();
@@ -699,6 +737,9 @@ impl Render for WorkbenchView {
                 cx.listener(|this, _: &FocusHistory, w, cx| w.focus(&this.history_focus, cx)),
             )
             .on_action(cx.listener(|this, _: &FocusDetail, w, cx| w.focus(&this.detail_focus, cx)))
+            .on_action(
+                cx.listener(|this, _: &FocusMessageSearch, w, cx| this.focus_message_search(w, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &annotate::FocusAnnotationNote, w, cx| {
                     this.focus_annotation_note(w, cx)
@@ -729,6 +770,9 @@ impl Render for WorkbenchView {
             .on_action(
                 cx.listener(|this, _: &ToggleTrustPanel, _w, cx| this.toggle_trust_panel(cx)),
             )
+            .on_action(cx.listener(|this, _: &scope::ToggleScopePanel, w, cx| {
+                this.toggle_scope_panel(w, cx)
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -777,6 +821,7 @@ impl Render for WorkbenchView {
                         ))
                     })
                     .children(trust_button)
+                    .children(scope_button)
                     .child(listener_controls)
                     .child(div().text_color(rgb(0x9399b2)).child(match &self.browse {
                         Some(b) if !b.session.exhausted() => format!(
@@ -791,6 +836,7 @@ impl Render for WorkbenchView {
             .children(listener_error)
             .children(trust_alert)
             .children(trust_panel)
+            .children(scope_panel)
             .child(
                 div()
                     .flex()
@@ -932,6 +978,7 @@ impl Render for WorkbenchView {
                                     .text_xs()
                                     .text_color(rgb(0x9399b2))
                                     .child(div().w(px(56.)).child("#"))
+                                    .child(div().w(px(40.)).child("Scope"))
                                     .child(div().w(px(64.)).child("Method"))
                                     .child(div().w(px(150.)).child("Host"))
                                     .child(div().flex_1().child("Path"))

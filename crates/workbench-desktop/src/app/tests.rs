@@ -2386,6 +2386,340 @@ async fn desktop_opaque_tunnel_shows_connection_metadata_only(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+async fn message_search_navigates_raw_and_decoded_body_matches(cx: &mut TestAppContext) {
+    use gpui_kit::ClipboardItem;
+    use workbench_core::browse::BODY_WINDOW_LEN;
+    use workbench_core::{
+        BodyCaptureLayer, FinishExchange, FinishMessage, HeaderFidelity, NewBody, NewRequest,
+    };
+
+    let fixture = Fixture::new("message-search", 0);
+    let mut project = Project::open(&fixture.path).unwrap();
+    let exchange = project
+        .begin_exchange(&NewRequest {
+            connection_id: None,
+            stream_id: None,
+            method: "POST".into(),
+            authority: "search.fixture.test".into(),
+            path: "/".into(),
+            protocol_version: "HTTP/1.1".into(),
+            headers: Vec::new(),
+            fidelity: HeaderFidelity::ParsedFields,
+            started_at_ms: 1,
+            body: Some(NewBody::new(BodyCaptureLayer::SyntheticUnframed)),
+        })
+        .unwrap();
+    let boundary = BODY_WINDOW_LEN * 2;
+    let mut body = vec![b'_'; boundary + 400];
+    body[boundary - 2..boundary + 2].copy_from_slice(b"edge");
+    body[boundary + 158..boundary + 163].copy_from_slice("café".as_bytes());
+    project
+        .append_body_bytes(exchange.request_body_id.unwrap(), &body)
+        .unwrap();
+    project
+        .finish_message(exchange.request_revision_id, &FinishMessage::complete())
+        .unwrap();
+    project
+        .finish_exchange(
+            exchange.exchange_id,
+            &FinishExchange::complete(Some(2), Some(1)),
+        )
+        .unwrap();
+    project.close().unwrap();
+
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 1)
+    })
+    .await;
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |_, cx| view.read(cx).ready_window().is_some())
+        .await;
+    press(handle, cx, "ctrl-f");
+    cx.update_window(handle, |_, window, cx| window.input("65 64 67 65", cx))
+        .unwrap();
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, cx| {
+        let this = view.read(cx);
+        this.ready_window()
+            .is_some_and(|w| w.offset == BODY_WINDOW_LEN as u64)
+            && window
+                .try_find("message-search-result")
+                .is_some_and(|result| {
+                    result
+                        .label()
+                        .is_some_and(|label| label.contains("Match at bytes 0x1fffe..0x20002"))
+                })
+    })
+    .await;
+
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window
+            .try_find("message-search-result")
+            .is_some_and(|result| {
+                result
+                    .label()
+                    .is_some_and(|label| label.contains("No further matches"))
+            })
+    })
+    .await;
+    press(handle, cx, "escape");
+    press(handle, cx, "ctrl-t");
+    press(handle, cx, "ctrl-f");
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("café".into())));
+    press(handle, cx, "ctrl-v");
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, cx| {
+        view.read(cx)
+            .ready_window()
+            .is_some_and(|w| w.offset == boundary as u64)
+            && window.try_find(("body-row", 0usize)).is_some_and(|row| {
+                row.label()
+                    .is_some_and(|label| label.starts_with("Search match."))
+            })
+            && window
+                .try_find("message-search-result")
+                .is_some_and(|result| {
+                    result.label().is_some_and(|label| {
+                        label.contains("decoded UTF-8") && label.contains("Match on decoded row 1")
+                    })
+                })
+    })
+    .await;
+    press(handle, cx, "ctrl-r");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find("message-search-result").is_none()
+    })
+    .await;
+    view.read_with(cx, |this, _| {
+        assert_eq!(
+            this.browse.as_ref().unwrap().history_stats.body_range_reads,
+            0
+        );
+    });
+
+    let other = Fixture::new("message-search-switch", 0);
+    press(handle, cx, "ctrl-r");
+    cx.update_window(handle, |_, window, cx| {
+        window.press("enter", cx);
+        view.update(cx, |this, cx| this.open_project(&other.path, cx));
+    })
+    .unwrap();
+    cx.wait_for(handle, WAIT, |window, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.exhausted() && b.session.row_count() == 0)
+            && window.try_find("message-search-result").is_none()
+    })
+    .await;
+}
+
+/// A history filter that hides the selected exchange drops its finished or
+/// still-running message search: the cleared detail shows no result, and
+/// neither a different later selection nor the reselected exchange shows a
+/// stale match. A new search afterwards runs normally.
+#[gpui_kit::test]
+async fn hidden_selection_drops_finished_and_pending_message_search(cx: &mut TestAppContext) {
+    use gpui_kit::ClipboardItem;
+    use workbench_core::{
+        BodyCaptureLayer, ExchangeId, FinishExchange, FinishMessage, HeaderFidelity, NewBody,
+        NewRequest,
+    };
+
+    const NEEDLE_AT: usize = 0x40;
+    const HIDE_SEARCHED: &str = "method = GET";
+    const HIDDEN_NOTE: &str = "The selected exchange is hidden by the history filter.";
+    let fixture = Fixture::new("message-search-hidden", 0);
+    let mut project = Project::open(&fixture.path).unwrap();
+    // Same-length request bodies, so a stale match range would land inside
+    // the other exchange's window; only the POST body holds the needle.
+    let mut store = |method: &str, needle: bool| {
+        let started = project
+            .begin_exchange(&NewRequest {
+                connection_id: None,
+                stream_id: None,
+                method: method.into(),
+                authority: "search.fixture.test".into(),
+                path: "/".into(),
+                protocol_version: "HTTP/1.1".into(),
+                headers: Vec::new(),
+                fidelity: HeaderFidelity::ParsedFields,
+                started_at_ms: 1,
+                body: Some(NewBody::new(BodyCaptureLayer::SyntheticUnframed)),
+            })
+            .unwrap();
+        let mut body = vec![b'_'; 0x100];
+        if needle {
+            body[NEEDLE_AT..NEEDLE_AT + 6].copy_from_slice(b"needle");
+        }
+        project
+            .append_body_bytes(started.request_body_id.unwrap(), &body)
+            .unwrap();
+        project
+            .finish_message(started.request_revision_id, &FinishMessage::complete())
+            .unwrap();
+        project
+            .finish_exchange(
+                started.exchange_id,
+                &FinishExchange::complete(Some(2), Some(1)),
+            )
+            .unwrap();
+        started.exchange_id
+    };
+    let searched = store("POST", true);
+    let other = store("GET", false);
+    project.close().unwrap();
+
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.exhausted() && b.session.row_count() == 2)
+    })
+    .await;
+
+    let select = |cx: &mut TestAppContext, id: ExchangeId| {
+        view.update(cx, |this, cx| {
+            let row = this.browse.as_ref().unwrap().session.row_of(id).unwrap();
+            this.select_row(row, cx);
+        });
+    };
+    let ready = async |cx: &mut TestAppContext, id: ExchangeId| {
+        cx.wait_for(handle, WAIT, |_, cx| {
+            let this = view.read(cx);
+            this.browse
+                .as_ref()
+                .is_some_and(|b| b.session.selected() == Some(id))
+                && this.ready_window().is_some()
+        })
+        .await;
+    };
+    let assert_no_stale_search = |cx: &mut TestAppContext, stage: &str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("message-search-result").is_none(),
+                "{stage}: a search result is shown"
+            );
+            let mut row = 0usize;
+            while let Some(found) = window.try_find(("body-row", row)) {
+                assert!(
+                    !found
+                        .label()
+                        .is_some_and(|label| label.starts_with("Search match.")),
+                    "{stage}: body row {row} is marked as a match"
+                );
+                row += 1;
+            }
+        })
+        .unwrap();
+    };
+    let hide_searched = |cx: &mut TestAppContext| {
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(HIDE_SEARCHED.into())));
+    };
+    let wait_hidden = async |cx: &mut TestAppContext| {
+        cx.wait_for(handle, WAIT, |window, cx| {
+            view.read(cx)
+                .browse
+                .as_ref()
+                .is_some_and(|b| b.session.row_count() == 1 && b.session.selected().is_none())
+                && window.try_find_by_label(HIDDEN_NOTE).is_some()
+        })
+        .await;
+    };
+    let clear_filter = async |cx: &mut TestAppContext| {
+        press(handle, cx, "ctrl-l");
+        press(handle, cx, "escape");
+        cx.wait_for(handle, WAIT, |_, cx| {
+            view.read(cx)
+                .browse
+                .as_ref()
+                .is_some_and(|b| b.session.exhausted() && b.session.row_count() == 2)
+        })
+        .await;
+    };
+
+    // A finished search, then a filter that hides its exchange.
+    select(cx, searched);
+    ready(cx, searched).await;
+    press(handle, cx, "ctrl-f");
+    cx.update_window(handle, |_, window, cx| {
+        window.input("6e 65 65 64 6c 65", cx);
+    })
+    .unwrap();
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find("message-search-result").is_some_and(|r| {
+            r.label()
+                .is_some_and(|l| l.contains("Match at bytes 0x40..0x46"))
+        }) && window.try_find(("body-row", 4usize)).is_some_and(|row| {
+            row.label()
+                .is_some_and(|label| label.starts_with("Search match."))
+        })
+    })
+    .await;
+    hide_searched(cx);
+    press(handle, cx, "ctrl-l");
+    press(handle, cx, "ctrl-v");
+    wait_hidden(cx).await;
+    assert_no_stale_search(cx, "finished search, cleared detail");
+    select(cx, other);
+    ready(cx, other).await;
+    assert_no_stale_search(cx, "finished search, later selection");
+
+    // A search still running when the filter hides its exchange: Enter starts
+    // it and the filter is applied before any task runs.
+    clear_filter(cx).await;
+    select(cx, searched);
+    ready(cx, searched).await;
+    assert_no_stale_search(cx, "reselected exchange");
+    hide_searched(cx);
+    press(handle, cx, "ctrl-f");
+    cx.update_window(handle, |_, window, cx| {
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("message-search-result")
+                .label()
+                .is_some_and(|label| label.starts_with("Searching request hex")),
+            "the search must still be running when the filter is applied"
+        );
+        window.press("ctrl-l", cx);
+        window.press("ctrl-v", cx);
+    })
+    .unwrap();
+    wait_hidden(cx).await;
+    cx.run_until_parked();
+    assert_no_stale_search(cx, "pending search, cleared detail");
+    select(cx, other);
+    ready(cx, other).await;
+    assert_no_stale_search(cx, "pending search, later selection");
+
+    // Nothing stale blocks a new search on the reselected exchange.
+    clear_filter(cx).await;
+    select(cx, searched);
+    ready(cx, searched).await;
+    assert_no_stale_search(cx, "pending search, reselected exchange");
+    press(handle, cx, "ctrl-f");
+    press(handle, cx, "enter");
+    cx.wait_for(handle, WAIT, |window, _| {
+        window.try_find("message-search-result").is_some_and(|r| {
+            r.label()
+                .is_some_and(|l| l.contains("Match at bytes 0x40..0x46"))
+        })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn saved_filters_follow_project_and_keep_original_text(cx: &mut TestAppContext) {
     let first = Fixture::new("saved-filter-first", 20);
     let second = Fixture::new("saved-filter-second", 12);
@@ -2579,6 +2913,165 @@ async fn saved_filter_panel_follows_detail_in_tab_order(cx: &mut TestAppContext)
         assert!(window.try_find("saved-filter-panel").is_none());
     })
     .unwrap();
+}
+
+/// With a selected exchange and the saved-filter panel open, Tab runs from
+/// the detail pane to the saved-filter name field and then to the message
+/// search button, in both directions. Ctrl+F and Ctrl+Shift+F each reach
+/// their own panel from the other.
+#[gpui_kit::test]
+async fn message_search_follows_saved_filters_in_tab_order(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("search-saved-filter-tabs", 5);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 5)
+    })
+    .await;
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |_, cx| view.read(cx).ready_window().is_some())
+        .await;
+    let focused = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).and_then(|e| e.focused()) == Some(true)
+        })
+        .unwrap()
+    };
+    let detail_focused = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            view.read(cx).detail_focus.is_focused(window)
+        })
+        .unwrap()
+    };
+
+    // With annotations (#17) present, the annotation controls above the
+    // body come between the detail pane and the search button below it.
+    const ANNOTATION: [&str; 5] = [
+        "annotation-colors",
+        "annotation-note",
+        "annotation-save",
+        "annotation-revert",
+        "annotation-remove",
+    ];
+    let through_annotation = |cx: &mut TestAppContext, key: &str, order: &[&'static str]| {
+        for id in order {
+            press(handle, cx, key);
+            assert!(focused(cx, id), "{key} should reach {id}");
+        }
+    };
+    let mut reversed = ANNOTATION;
+    reversed.reverse();
+
+    // Panel closed: detail, the annotation controls, then the search button.
+    press(handle, cx, "ctrl-2");
+    assert!(detail_focused(cx));
+    through_annotation(cx, "tab", &ANNOTATION);
+    press(handle, cx, "tab");
+    assert!(focused(cx, "message-search-open"));
+    through_annotation(cx, "shift-tab", &reversed);
+    press(handle, cx, "shift-tab");
+    assert!(detail_focused(cx));
+
+    // Panel open: detail, saved-filter name and Save, then the search button.
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(cx, "saved-filter-name"));
+    press(handle, cx, "shift-tab");
+    assert!(detail_focused(cx));
+    press(handle, cx, "tab");
+    assert!(focused(cx, "saved-filter-name"));
+    press(handle, cx, "tab");
+    assert!(focused(cx, "saved-filter-save"));
+    through_annotation(cx, "tab", &ANNOTATION);
+    press(handle, cx, "tab");
+    assert!(focused(cx, "message-search-open"));
+    through_annotation(cx, "shift-tab", &reversed);
+    press(handle, cx, "shift-tab");
+    assert!(focused(cx, "saved-filter-save"));
+    press(handle, cx, "shift-tab");
+    assert!(focused(cx, "saved-filter-name"));
+
+    // Ctrl+F leaves the name field for the search input; Escape closes the
+    // search and Ctrl+Shift+F then reaches the saved-filter name again.
+    press(handle, cx, "ctrl-f");
+    assert!(focused(cx, "message-search-input"));
+    press(handle, cx, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("message-search-input").is_none());
+        assert!(window.try_find("saved-filter-panel").is_some());
+    })
+    .unwrap();
+    press(handle, cx, "ctrl-shift-f");
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(cx, "saved-filter-name"));
+}
+
+/// With a selected exchange, the saved-filter panel and the annotation
+/// controls present, the search input opened by Ctrl+F sits between the
+/// annotation Remove button and Find next in both Tab directions, rather
+/// than jumping to the listener or inspection fields at the top.
+#[gpui_kit::test]
+async fn open_message_search_input_follows_annotation_in_tab_order(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("search-input-tabs", 5);
+    let (handle, view) = open(cx, &fixture.path);
+    cx.wait_for(handle, WAIT, |_, cx| {
+        view.read(cx)
+            .browse
+            .as_ref()
+            .is_some_and(|b| b.session.row_count() == 5)
+    })
+    .await;
+    press(handle, cx, "ctrl-1");
+    press(handle, cx, "home");
+    cx.wait_for(handle, WAIT, |_, cx| view.read(cx).ready_window().is_some())
+        .await;
+    let focused = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).and_then(|e| e.focused()) == Some(true)
+        })
+        .unwrap()
+    };
+
+    press(handle, cx, "ctrl-shift-f");
+    assert!(focused(cx, "saved-filter-name"));
+    press(handle, cx, "ctrl-f");
+    assert!(focused(cx, "message-search-input"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("saved-filter-panel").is_some());
+        assert!(window.try_find("annotation-remove").is_some());
+    })
+    .unwrap();
+
+    // Forward: input, Find next, Close.
+    press(handle, cx, "tab");
+    assert!(focused(cx, "message-search-next"), "tab from the input");
+    press(handle, cx, "tab");
+    assert!(focused(cx, "message-search-close"));
+    // Backward: Find next, input, annotation Remove.
+    press(handle, cx, "shift-tab");
+    assert!(focused(cx, "message-search-next"));
+    press(handle, cx, "shift-tab");
+    assert!(
+        focused(cx, "message-search-input"),
+        "shift-tab from Find next"
+    );
+    press(handle, cx, "shift-tab");
+    assert!(focused(cx, "annotation-remove"), "shift-tab from the input");
+    // And forward again from Remove into the input, then Find next.
+    press(handle, cx, "tab");
+    assert!(
+        focused(cx, "message-search-input"),
+        "tab from annotation Remove"
+    );
+    press(handle, cx, "tab");
+    assert!(focused(cx, "message-search-next"));
 }
 
 // --- Selected-host HTTPS inspection form (M3.2) -------------------------------
