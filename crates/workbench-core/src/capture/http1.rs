@@ -28,10 +28,10 @@ use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
-use hyper::client::conn::http1 as client_http1;
+use hyper::client::conn::{http1 as client_http1, http2 as client_http2};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -364,10 +364,21 @@ pub(crate) async fn run_accept_loop(
 
 /// Per client connection state shared by its requests.
 pub(super) struct ConnInfo {
+    pub(super) ordinal: AtomicU64,
+    pub(super) relay: Mutex<Option<JoinHandle<()>>>,
     pub(super) conn_id: ConnectionId,
     pub(super) peer: SocketAddr,
     pub(super) client: Arc<ClientConn>,
     pub(super) pool: Arc<UpstreamPool>,
+}
+
+impl ConnInfo {
+    pub(super) async fn wait_for_relay(&self) {
+        let handle = self.relay.lock().unwrap().take();
+        if let Some(task) = handle {
+            let _ = task.await;
+        }
+    }
 }
 
 /// Dispatches an accepted socket: invisible TLS by SNI, else HTTP/1.1.
@@ -413,11 +424,14 @@ async fn handle_client_connection(
     let tunneled = Arc::new(AtomicBool::new(false));
     let conn = Arc::new(ConnInfo {
         conn_id,
+        ordinal: Default::default(),
+        relay: Default::default(),
         peer: peer_addr,
         client: Arc::clone(&client),
         pool: Arc::new(UpstreamPool::default()),
     });
     let svc_ctx = Arc::clone(&ctx);
+    let session_conn = conn.clone();
     let svc_tunneled = Arc::clone(&tunneled);
     let service = service_fn(move |req: Request<Incoming>| {
         let req_ctx = Arc::clone(&svc_ctx);
@@ -460,6 +474,7 @@ async fn handle_client_connection(
         }
     };
 
+    session_conn.wait_for_relay().await;
     if tunneled.load(Ordering::Acquire) {
         return;
     }
@@ -590,9 +605,45 @@ impl tokio::io::AsyncWrite for UpstreamIo {
     }
 }
 
-/// One idle upstream connection kept per client connection.
+enum Sender {
+    H1(client_http1::SendRequest<CaptureBody>),
+    H2(client_http2::SendRequest<CaptureBody>),
+}
+
+impl Sender {
+    async fn send_request(
+        &mut self,
+        mut req: Request<CaptureBody>,
+        authority: &str,
+    ) -> Result<Response<Incoming>, hyper::Error> {
+        match self {
+            Self::H1(sender) => sender.send_request(req).await,
+            Self::H2(sender) => {
+                *req.version_mut() = Version::HTTP_2;
+                let host = req.headers_mut().remove(HOST);
+                let authority = host
+                    .as_ref()
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| v.parse::<http::uri::Authority>().is_ok())
+                    .unwrap_or(authority);
+                if let Ok(uri) = Uri::builder()
+                    .scheme("https")
+                    .authority(authority)
+                    .path_and_query(req.uri().path_and_query().map_or("/", |p| p.as_str()))
+                    .build()
+                {
+                    *req.uri_mut() = uri;
+                }
+                sender.send_request(req).await
+            }
+        }
+    }
+}
+
+/// One idle HTTP/1 and one multiplexed HTTP/2 connection per client.
 #[derive(Default)]
 pub(crate) struct UpstreamPool {
+    h2: tokio::sync::Mutex<Option<(String, client_http2::SendRequest<CaptureBody>)>>,
     slot: tokio::sync::Mutex<Option<(String, client_http1::SendRequest<CaptureBody>)>>,
 }
 
@@ -626,7 +677,9 @@ fn resolve_target(
     listener_addr: SocketAddr,
 ) -> Result<Target, TargetError> {
     if let Some(scheme) = uri.scheme_str() {
-        if !scheme.eq_ignore_ascii_case("http") {
+        if !scheme.eq_ignore_ascii_case("http")
+            && !(scheme.eq_ignore_ascii_case("ws") && websocket_upgrade(headers))
+        {
             return Err(TargetError::NotImplemented(
                 "Only http:// requests are supported in absolute form; use CONNECT for https.\n",
             ));
@@ -763,7 +816,8 @@ pub(super) async fn forward_exchange(
 
     let request = NewRequest {
         connection_id: Some(conn.conn_id),
-        stream_id: None,
+        stream_id: (req_version == Version::HTTP_2)
+            .then(|| conn.ordinal.fetch_add(1, Ordering::Relaxed) + 1),
         method: method.as_str().to_string(),
         authority: target.authority_display.clone(),
         path: target.origin_path_and_query.clone(),
@@ -966,7 +1020,10 @@ async fn forward_started(
     req_content_length: Option<u64>,
     conn: &Arc<ConnInfo>,
 ) -> Response<CaptureBody> {
-    let (req_parts, req_incoming) = req.into_parts();
+    let (mut req_parts, req_incoming) = req.into_parts();
+    let websocket = req_parts.version == Version::HTTP_11
+        && method == Method::GET
+        && websocket_upgrade(&req_parts.headers);
     let hooks: HookList = ctx.engine.hooks();
     let want_request_hooks = hooks.iter().any(|(_, h)| h.wants_requests());
     let want_response_hooks = hooks.iter().any(|(_, h)| h.wants_responses());
@@ -1142,6 +1199,9 @@ async fn forward_started(
     {
         sent_headers.insert(HOST, val);
     }
+    if websocket {
+        set_upgrade(&mut sent_headers);
+    }
     // Bodiless requests may reuse the idle upstream connection; a request
     // with a body never does, so a stale connection cannot eat it.
     let replayable = upstream_body.is_end_stream();
@@ -1164,50 +1224,56 @@ async fn forward_started(
         upstream_req
     };
 
-    let pooled = if replayable {
-        conn.pool.checkout(&pool_key).await
+    let pooled = if replayable && !websocket {
+        conn.pool.checkout(&pool_key).await.map(Sender::H1)
     } else {
         None
     };
     let reused = pooled.is_some();
     let mut sender = match pooled {
         Some(sender) => sender,
-        None => match open_upstream(&ctx, &target, &route).await {
-            Ok(sender) => sender,
-            Err(failure) => {
-                let _ = finish_req_pump(
-                    req_pump_handle.take(),
-                    &ctx.writer,
-                    started.request_revision_id,
-                )
-                .await;
-                fail_before_response(
-                    &ctx.writer,
-                    started.exchange_id,
-                    started.request_revision_id,
-                    true,
-                    failure.category,
-                    failure.reason,
-                    started_instant,
-                )
-                .await;
-                return *failure.response;
+        None => {
+            match open_upstream(&ctx, &target, &route, &conn.pool, &pool_key, websocket).await {
+                Ok(sender) => sender,
+                Err(failure) => {
+                    let _ = finish_req_pump(
+                        req_pump_handle.take(),
+                        &ctx.writer,
+                        started.request_revision_id,
+                    )
+                    .await;
+                    fail_before_response(
+                        &ctx.writer,
+                        started.exchange_id,
+                        started.request_revision_id,
+                        true,
+                        failure.category,
+                        failure.reason,
+                        started_instant,
+                    )
+                    .await;
+                    return *failure.response;
+                }
             }
-        },
+        }
     };
 
     // Send request and await upstream response headers.
-    let mut sent = sender.send_request(build_request(upstream_body)).await;
+    let mut sent = sender
+        .send_request(build_request(upstream_body), &target.authority_display)
+        .await;
     if sent.is_err() && reused && replayable {
         // The idle connection closed under us; retry once on a fresh one.
-        match open_upstream(&ctx, &target, &route).await {
+        match open_upstream(&ctx, &target, &route, &conn.pool, &pool_key, websocket).await {
             Ok(fresh) => {
                 sender = fresh;
                 let body = match &sent_request {
                     Some(draft) => CaptureBody::full_bytes(Bytes::from(draft.body.clone())),
                     None => CaptureBody::empty(),
                 };
-                sent = sender.send_request(build_request(body)).await;
+                sent = sender
+                    .send_request(build_request(body), &target.authority_display)
+                    .await;
             }
             Err(failure) => {
                 fail_before_response(
@@ -1269,7 +1335,9 @@ async fn forward_started(
         }
     };
     // The connection becomes reusable once this response's body is read.
-    conn.pool.checkin(pool_key, sender).await;
+    if !websocket && let Sender::H1(sender) = sender {
+        conn.pool.checkin(pool_key, sender).await;
+    }
     // In ignore-errors mode an accepted invalid upstream certificate is
     // recorded on the exchange.
     let upstream_note = match &route {
@@ -1341,16 +1409,50 @@ async fn forward_started(
         }
     };
 
-    let (resp_parts, mut resp_incoming) = upstream_resp.into_parts();
+    let (mut resp_parts, mut resp_incoming) = upstream_resp.into_parts();
     let client_headers = copy_end_to_end_headers(&resp_parts.headers, resp_has_te);
     let reason_ext = resp_parts
         .extensions
         .get::<hyper::ext::ReasonPhrase>()
         .cloned();
-    let respond = |status: StatusCode, headers: HeaderMap, body: CaptureBody| {
+    let mut respond = |status: StatusCode, mut headers: HeaderMap, body: CaptureBody| {
+        if status == StatusCode::SWITCHING_PROTOCOLS {
+            if !websocket
+                || resp_status != status
+                || !websocket_upgrade(&resp_parts.headers)
+                || resp_parts.headers.contains_key("sec-websocket-extensions")
+            {
+                return plain_response(StatusCode::BAD_GATEWAY, "Unexpected upstream upgrade.\n");
+            }
+            let (Some(client), Some(origin)) = (
+                req_parts.extensions.remove::<hyper::upgrade::OnUpgrade>(),
+                resp_parts.extensions.remove::<hyper::upgrade::OnUpgrade>(),
+            ) else {
+                return plain_response(StatusCode::BAD_GATEWAY, "WebSocket upgrade unavailable.\n");
+            };
+            set_upgrade(&mut headers);
+            let session = crate::websocket::WsContext {
+                exchange_id: started.exchange_id,
+                authority: target.authority_display.clone(),
+                path: sent_target.clone(),
+                tls: target.scheme == "https",
+            };
+            let relay = crate::websocket::relay(
+                ctx.engine.clone(),
+                session,
+                client,
+                origin,
+                ctx.shutdown_rx.clone(),
+            );
+            *conn.relay.lock().unwrap() = Some(ctx.spawn(relay));
+        }
         let mut client_resp = Response::new(body);
         *client_resp.status_mut() = status;
-        *client_resp.version_mut() = Version::HTTP_11;
+        *client_resp.version_mut() = if req_parts.version == Version::HTTP_2 {
+            Version::HTTP_2
+        } else {
+            Version::HTTP_11
+        };
         *client_resp.headers_mut() = headers;
         if status == resp_status
             && let Some(reason) = &reason_ext
@@ -1795,8 +1897,39 @@ async fn open_upstream(
     ctx: &ServerContext,
     target: &Target,
     route: &Route<'_>,
-) -> Result<client_http1::SendRequest<CaptureBody>, UpstreamFailure> {
-    let io = connect_upstream(ctx, target, route).await?;
+    pool: &UpstreamPool,
+    key: &str,
+    websocket: bool,
+) -> Result<Sender, UpstreamFailure> {
+    // Serialize the first TLS handshake so simultaneous streams can share
+    // the sender before the first response arrives.
+    let mut slot = pool.h2.lock().await;
+    if !websocket
+        && let Some((cached, sender)) = slot.as_ref()
+        && cached == key
+        && !sender.is_closed()
+    {
+        return Ok(Sender::H2(sender.clone()));
+    }
+    let io = connect_upstream(ctx, target, route, !websocket).await?;
+    if matches!(&io, UpstreamIo::Tls(tls) if tls.get_ref().1.alpn_protocol()==Some(b"h2")) {
+        let (sender, connection) = client_http2::handshake(TokioExecutor::new(), TokioIo::new(io))
+            .await
+            .map_err(|err| UpstreamFailure {
+                category: ErrorCategory::ProtocolError,
+                reason: format!("upstream HTTP/2 handshake failed: {err}"),
+                response: Box::new(plain_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Upstream HTTP/2 handshake failed.\n",
+                )),
+            })?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        *slot = Some((key.to_owned(), sender.clone()));
+        return Ok(Sender::H2(sender));
+    }
+    drop(slot);
     match client_http1::Builder::new()
         .preserve_header_case(true)
         .handshake(TokioIo::new(io))
@@ -1806,9 +1939,9 @@ async fn open_upstream(
             // Not registered with the listener: an idle pooled connection
             // must not hold up a drain. It ends with its client connection.
             tokio::spawn(async move {
-                let _ = connection.await;
+                let _ = connection.with_upgrades().await;
             });
-            Ok(sender)
+            Ok(Sender::H1(sender))
         }
         Err(err) => Err(UpstreamFailure {
             category: ErrorCategory::ProtocolError,
@@ -1825,6 +1958,7 @@ async fn connect_upstream(
     ctx: &ServerContext,
     target: &Target,
     route: &Route<'_>,
+    offer_h2: bool,
 ) -> Result<UpstreamIo, UpstreamFailure> {
     let connect_host = target.connect_host.trim_matches(|c| c == '[' || c == ']');
     let explicit = matches!(route, Route::Tls(tls) if tls.explicit.is_some());
@@ -1883,7 +2017,7 @@ async fn connect_upstream(
     };
     let result = match &tls_route.explicit {
         Some(connector) => connector
-            .connect(tcp, &tls_route.server_name)
+            .connect_with_alpn(tcp, &tls_route.server_name, offer_h2)
             .await
             .map(|s| (s, UpstreamTrustCategory::Verified)),
         None => match config.upstream_tls() {
@@ -1892,6 +2026,7 @@ async fn connect_upstream(
                     tcp,
                     &tls_route.server_name,
                     config.settings.tls.ignore_upstream_errors,
+                    offer_h2,
                 )
                 .await
                 .map(|s| (s.stream, s.trust)),
@@ -2255,7 +2390,24 @@ pub(super) async fn fail_before_response(
         .await;
 }
 
-fn copy_end_to_end_headers(src: &HeaderMap, strip_content_length: bool) -> HeaderMap {
+pub(crate) fn websocket_upgrade(headers: &HeaderMap) -> bool {
+    let has_token = |name: &str, token: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|s| s.split(',').any(|v| v.trim().eq_ignore_ascii_case(token)))
+    };
+    has_token("connection", "upgrade") && has_token("upgrade", "websocket")
+}
+
+pub(crate) fn set_upgrade(headers: &mut HeaderMap) {
+    headers.remove("sec-websocket-extensions");
+    headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert("upgrade", HeaderValue::from_static("websocket"));
+}
+
+pub(crate) fn copy_end_to_end_headers(src: &HeaderMap, strip_content_length: bool) -> HeaderMap {
     let mut connection_tokens: HashSet<String> = HashSet::new();
     for val in src.get_all(CONNECTION) {
         if let Ok(s) = val.to_str() {

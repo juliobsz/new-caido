@@ -1,12 +1,13 @@
 //! Explicit selected-host HTTPS inspection form and status indicator (M3.2,
 //! `docs/specs/capture.md`, `docs/specs/desktop.md`).
 //!
-//! HTTPS `CONNECT` tunnels pass through opaquely unless the user fills in this
-//! form before starting capture. An empty host field means no inspection; a
-//! partially filled or invalid selection refuses the start with an actionable
-//! error. While listening, an always-visible indicator names the inspected
-//! host or states that every tunnel passes through. The indicator never shows
-//! payloads or root certificate contents, only the selection itself.
+//! The engine intercepts every HTTPS `CONNECT` host with the project CA
+//! (unless it is on the pass-through list). This form adds an optional
+//! override: one host routed to a local origin and verified against the
+//! roots the user gives. An empty form means no override; a partially
+//! filled or invalid one refuses the start with an actionable error. The
+//! indicator never shows payloads or root certificate contents, only the
+//! selection itself.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -22,8 +23,8 @@ pub(crate) const HOST_PLACEHOLDER: &str = "app.example.test:8443";
 pub(crate) const UPSTREAM_PLACEHOLDER: &str = "127.0.0.1:8443";
 /// Placeholder of the roots path field.
 pub(crate) const ROOTS_PLACEHOLDER: &str = "path to origin root CA .pem";
-/// Indicator text while every HTTPS tunnel passes through opaquely.
-pub(crate) const PASS_THROUGH_ONLY: &str = "HTTPS: pass-through only";
+/// Indicator text without a local origin override.
+pub(crate) const PASS_THROUGH_ONLY: &str = "No local origin override";
 
 /// User-entered selection; edited only while the listener is stopped.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,20 +112,17 @@ pub(crate) fn indicator_text(hosts: &[String], selected: Option<&InspectIndicato
     }
     match selected {
         Some(sel) if hosts.len() == 1 && hosts[0] == sel.authority => format!(
-            "Inspecting HTTPS: {} → {} · all other HTTPS passes through",
-            sel.authority, sel.upstream
+            "Routing {} → {} (origin verified with {})",
+            sel.authority, sel.upstream, sel.roots_file
         ),
-        _ => format!(
-            "Inspecting HTTPS: {} · all other HTTPS passes through",
-            hosts.join(", ")
-        ),
+        _ => format!("Routing {} to a local origin", hosts.join(", ")),
     }
 }
 
 impl AppState {
-    /// Whether the form may be edited: only while stopped and not resolving.
+    /// Whether the form may be edited: only while no listener runs.
     pub(crate) fn inspect_editable(&self) -> bool {
-        self.core.listener_state().is_stopped() && !self.inspect_resolving
+        !self.any_listener_active() && !self.inspect_resolving
     }
 
     /// Refuses a start because of an invalid selection: the reason appears in
@@ -137,13 +135,13 @@ impl AppState {
         self.refresh(cx);
     }
 
-    /// Applies the form to a validated listener config and starts capture.
-    /// The roots file is read off the UI thread; a selection that fails
-    /// validation refuses the start.
-    pub(crate) fn start_capture_with_selection(
+    /// Resolves the form into inspection overrides (reading the roots file
+    /// off the UI thread) and passes them to `then`. A selection that fails
+    /// validation refuses the start and `then` is not called.
+    pub(crate) fn with_inspection(
         &mut self,
-        mut config: CaptureConfig,
         cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Vec<InspectionTarget>, &mut Context<Self>) + 'static,
     ) {
         let request = match self.inspect_form.request() {
             Ok(request) => request,
@@ -157,7 +155,7 @@ impl AppState {
         else {
             self.inspect_selected = None;
             self.inspect_error = None;
-            return self.start_capture_with(config, cx);
+            return then(self, Vec::new(), cx);
         };
         self.inspect_resolving = true;
         cx.notify();
@@ -169,7 +167,7 @@ impl AppState {
             let (target, roots) = work.await;
             this.update(cx, |this, cx| {
                 this.inspect_resolving = false;
-                if this.quit_requested || !this.core.listener_state().is_stopped() {
+                if this.quit_requested {
                     this.refresh(cx);
                     return;
                 }
@@ -177,8 +175,7 @@ impl AppState {
                     Ok(target) => {
                         this.inspect_selected = Some(InspectIndicator::new(&target, &roots));
                         this.inspect_error = None;
-                        config.inspect = vec![target];
-                        this.start_capture_with(config, cx);
+                        then(this, vec![target], cx);
                     }
                     Err(err) => this.refuse_inspection(err, cx),
                 }
@@ -186,6 +183,20 @@ impl AppState {
             .ok();
         })
         .detach();
+    }
+
+    /// Applies the form to a validated listener config and starts it as the
+    /// primary listener.
+    #[allow(dead_code)]
+    pub(crate) fn start_capture_with_selection(
+        &mut self,
+        mut config: CaptureConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_inspection(cx, move |this, targets, cx| {
+            config.inspect = targets;
+            this.start_capture_with(config, cx);
+        });
     }
 }
 
@@ -244,11 +255,11 @@ mod tests {
         };
         assert_eq!(
             indicator_text(&["app.m32.test:8443".into()], Some(&sel)),
-            "Inspecting HTTPS: app.m32.test:8443 → 127.0.0.1:8443 · all other HTTPS passes through"
+            "Routing app.m32.test:8443 → 127.0.0.1:8443 (origin verified with roots.pem)"
         );
         assert_eq!(
             indicator_text(&["other.test:1".into()], Some(&sel)),
-            "Inspecting HTTPS: other.test:1 · all other HTTPS passes through"
+            "Routing other.test:1 to a local origin"
         );
     }
 }

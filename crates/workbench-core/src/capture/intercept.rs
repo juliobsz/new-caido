@@ -3,7 +3,7 @@
 //! A `CONNECT` to any host not on the pass-through list is answered with
 //! `200`. If the client then starts TLS, the listener completes it with a
 //! leaf issued by the project CA for the requested host (or the SNI name when
-//! the client connected to an IP literal) and serves the HTTP/1.1 requests
+//! the client connected to an IP literal) and serves HTTP/1.1 and HTTP/2 requests
 //! inside through the normal capture path. Plain HTTP inside a tunnel is
 //! served the same way without TLS. Upstream connections go to the `CONNECT`
 //! authority through the engine's dialer and are validated with the engine's
@@ -35,6 +35,7 @@ use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
+use hyper_util::server::conn::auto;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::LazyConfigAcceptor;
@@ -356,11 +357,13 @@ async fn run_session(
                                             None => TlsRoute::engine(server_name),
                                         });
                                         route_summary = Some(Arc::clone(&route));
-                                        match begin_inner(&ctx, session.peer, INSPECTED_PROTOCOL).await {
+                                        let h2 = tls.get_ref().1.alpn_protocol()==Some(b"h2");
+                                        let protocol = if h2 {"h2 over tls (inspected)"} else {INSPECTED_PROTOCOL};
+                                        match begin_inner(&ctx, session.peer, protocol).await {
                                             None => SessionEnd::RecordFailed,
                                             Some(id) => {
                                                 inner_conn = Some(id);
-                                                serve_inner(tls, id, session.peer, &target, "https", Some(route), &ctx, &session.client).await
+                                                serve_inner(tls, h2,id, session.peer, &target, "https", Some(route), &ctx, &session.client).await
                                             }
                                         }
                                     }
@@ -376,7 +379,7 @@ async fn run_session(
                                             connect_port: session.port,
                                             explicit: None,
                                         };
-                                        serve_inner(io, id, session.peer, &plain_target, "http", None, &ctx, &session.client).await
+                                        serve_inner(io, false,id, session.peer, &plain_target, "http", None, &ctx, &session.client).await
                                     }
                                 }
                             }
@@ -502,10 +505,8 @@ async fn begin_inner(
         .ok()
 }
 
-/// Serves HTTP/1.1 inside an intercepted session until it closes or the
-/// listener stops.
 #[allow(clippy::too_many_arguments)]
-async fn serve_inner<IO>(
+async fn serve_inner_h1<IO>(
     io: IO,
     inner_conn: ConnectionId,
     peer: SocketAddr,
@@ -520,6 +521,8 @@ where
 {
     let conn = Arc::new(ConnInfo {
         conn_id: inner_conn,
+        ordinal: Default::default(),
+        relay: Default::default(),
         peer,
         client: Arc::clone(client),
         pool: Arc::new(UpstreamPool::default()),
@@ -566,7 +569,8 @@ where
             .serve_connection(
                 TokioIo::new(HalfCloseIo::new(io, Arc::clone(client))),
                 service,
-            ),
+            )
+            .with_upgrades(),
     );
     let mut shutdown_rx = ctx.shutdown_rx.clone();
     let mut graceful = false;
@@ -597,6 +601,150 @@ where
 }
 
 /// Serves a client that opened TLS directly on an invisible listener: the
+#[allow(clippy::too_many_arguments)]
+async fn serve_inner<IO>(
+    io: IO,
+    h2: bool,
+    inner_conn: ConnectionId,
+    peer: SocketAddr,
+    target: &SessionTarget,
+    scheme: &'static str,
+    route: Option<Arc<TlsRoute>>,
+    ctx: &Arc<ServerContext>,
+    client: &Arc<ClientConn>,
+) -> SessionEnd
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if h2 {
+        serve_inner_h2(io, h2, inner_conn, peer, target, scheme, route, ctx, client).await
+    } else {
+        serve_inner_h1(io, inner_conn, peer, target, scheme, route, ctx, client).await
+    }
+}
+
+#[derive(Clone)]
+struct StreamExecutor(Arc<ServerContext>);
+
+impl<F: std::future::Future<Output = ()> + Send + 'static> hyper::rt::Executor<F>
+    for StreamExecutor
+{
+    fn execute(&self, future: F) {
+        self.0.spawn(future);
+    }
+}
+
+/// Serves HTTP/1.1 or HTTP/2 inside an intercepted session until it closes or the
+/// listener stops.
+#[allow(clippy::too_many_arguments)]
+async fn serve_inner_h2<IO>(
+    io: IO,
+    h2: bool,
+    inner_conn: ConnectionId,
+    peer: SocketAddr,
+    target: &SessionTarget,
+    scheme: &'static str,
+    route: Option<Arc<TlsRoute>>,
+    ctx: &Arc<ServerContext>,
+    client: &Arc<ClientConn>,
+) -> SessionEnd
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let conn = Arc::new(ConnInfo {
+        conn_id: inner_conn,
+        ordinal: Default::default(),
+        relay: Default::default(),
+        peer,
+        client: Arc::clone(client),
+        pool: Arc::new(UpstreamPool::default()),
+    });
+    let authority = target.authority.clone();
+    let connect_host = target.connect_host.clone();
+    let connect_port = target.connect_port;
+    let svc_ctx = Arc::clone(ctx);
+    let svc_client = Arc::clone(client);
+    let session_conn = conn.clone();
+    let service = service_fn(move |req: Request<Incoming>| {
+        let ctx = Arc::clone(&svc_ctx);
+        let conn = Arc::clone(&conn);
+        let route = route.clone();
+        let method = req.method().clone();
+        let forward_target = Target {
+            authority_display: authority.clone(),
+            connect_host: connect_host.clone(),
+            connect_port,
+            origin_path_and_query: req
+                .uri()
+                .path_and_query()
+                .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string()),
+            scheme,
+        };
+        let client = svc_client.clone();
+        let forward = async move {
+            if *ctx.shutdown_rx.borrow() || ctx.writer.is_failed() {
+                return plain_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Capture listener is stopping or storage failed.\n",
+                );
+            }
+            let route = match &route {
+                Some(tls) => Route::Tls(tls),
+                None => Route::Plain,
+            };
+            forward_exchange(req, forward_target, route, ctx, &conn).await
+        };
+        async move {
+            let response = if h2 {
+                forward.await
+            } else {
+                serve_request(&client, &method, forward).await
+            };
+            Ok::<_, Infallible>(response)
+        }
+    });
+    // HTTP/2 manages cancellation per stream. The HTTP/1 EOF shim has
+    // only one in-flight request slot, so keep it off the multiplexed path.
+    trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
+    impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
+    let io: Box<dyn Transport> = if h2 {
+        Box::new(io)
+    } else {
+        Box::new(HalfCloseIo::new(io, client.clone()))
+    };
+    let mut builder = auto::Builder::new(StreamExecutor(ctx.clone()));
+    builder.http1().keep_alive(true).preserve_header_case(true);
+    let mut server = Box::pin(builder.serve_connection_with_upgrades(TokioIo::new(io), service));
+    let mut shutdown_rx = ctx.shutdown_rx.clone();
+    let mut graceful = false;
+    let result = loop {
+        if !graceful && *shutdown_rx.borrow() {
+            server.as_mut().graceful_shutdown();
+            graceful = true;
+        }
+        if graceful {
+            break server.as_mut().await;
+        }
+        tokio::select! {
+            biased;
+            res = server.as_mut() => break res,
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    server.as_mut().graceful_shutdown();
+                    graceful = true;
+                }
+            }
+        }
+    };
+    session_conn.wait_for_relay().await;
+    match result {
+        _ if graceful || *ctx.shutdown_rx.borrow() => SessionEnd::Stopped,
+        Ok(()) => SessionEnd::Closed,
+        Err(_) => SessionEnd::Broken,
+    }
+}
+
+/// Serves a client that opened TLS directly on an invisible listener: the
 /// SNI name picks the host, the upstream is that host on port 443.
 pub(super) async fn serve_invisible_tls(
     stream: TcpStream,
@@ -607,9 +755,6 @@ pub(super) async fn serve_invisible_tls(
         // Without a CA there is nothing to present; the client sees a close.
         return;
     };
-    let Some(conn_id) = begin_inner(&ctx, peer, INVISIBLE_TLS_PROTOCOL).await else {
-        return;
-    };
     let (shared, tcp) = SharedTcp::new(stream);
     let client = ClientConn::new(tcp);
     let started = Instant::now();
@@ -618,6 +763,17 @@ pub(super) async fn serve_invisible_tls(
         biased;
         () = wait_for_shutdown(&mut shutdown_rx) => None,
         result = accept_tls(shared, &mitm, "", true) => result.ok(),
+    };
+    let h2 = accepted
+        .as_ref()
+        .is_some_and(|(tls, _)| tls.get_ref().1.alpn_protocol() == Some(b"h2"));
+    let protocol = if h2 {
+        "h2 over tls (invisible)"
+    } else {
+        INVISIBLE_TLS_PROTOCOL
+    };
+    let Some(conn_id) = begin_inner(&ctx, peer, protocol).await else {
+        return;
     };
     let state = match accepted {
         Some((tls, Some(sni))) if !ctx.engine.config().is_pass_through(&sni) => {
@@ -631,6 +787,7 @@ pub(super) async fn serve_invisible_tls(
             let route = Arc::new(TlsRoute::engine(sni));
             match serve_inner(
                 tls,
+                h2,
                 conn_id,
                 peer,
                 &target,

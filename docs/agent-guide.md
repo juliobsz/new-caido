@@ -47,7 +47,7 @@ Every page is rendered headlessly with real Metal rendering and text, which need
 cargo test -p workbench-desktop shots -- --ignored --test-threads=1
 ```
 
-`src/shots.rs` opens the real shell at 1440×900 on a decorated fixture project (synthetic history, JSON/HTML exchanges, notes, colors and scope rules), visits every page in `PAGES` in the dark and light themes and writes `target/shots/<page-slug>-<theme>.png`, plus the command palette, the export dialog and the no-project states. A new page is captured automatically. To stage content worth looking at (a selection, a sent item, a created CA), add a match arm for your `PageId` to `prepare_page` in `shots.rs`.
+`src/shots.rs` opens the real shell at 1440×900 on a decorated fixture project (synthetic history, JSON/HTML exchanges, notes, colors and scope rules), visits every page in `PAGES` in the dark and light themes and writes `target/shots/<page-slug>-<theme>.png`, plus the command palette, the export dialog and the no-project states. A new page is captured automatically; `SHOTS_PAGES=proxy,scripts` renders only the listed page slugs. To stage content worth looking at (a selection, a sent item, a created CA), add a match arm for your `PageId` to `prepare_page` in `shots.rs`.
 
 Before opening a PR that changes UI, render your page, open the PNGs (both themes) with your image-reading tool, and fix anything that looks broken, misaligned, clipped or ugly. Attach your judgment of each screenshot in the PR description. Don't use `use gpui_kit::*` in a test module: its `test` macro shadows `#[test]`.
 

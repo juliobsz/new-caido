@@ -253,3 +253,13 @@ pub fn store_demo_exchanges(project: &mut Project) {
             .unwrap();
     }
 }
+
+impl Fixture {
+    /// Give the two newest demo requests distinct provenance for source filters.
+    pub fn with_sources(self) -> Self {
+        let db = rusqlite::Connection::open(&self.path).unwrap();
+        db.execute_batch("UPDATE exchanges SET source='replay' WHERE seq=(SELECT max(seq) FROM exchanges)-1;
+                          UPDATE exchanges SET source='plugin' WHERE seq=(SELECT max(seq) FROM exchanges)-2;").unwrap();
+        self
+    }
+}

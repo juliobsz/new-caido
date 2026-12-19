@@ -286,10 +286,25 @@ impl UpstreamTlsConnector {
         tcp: TcpStream,
         server_name: &str,
     ) -> Result<TlsStream<TcpStream>, UpstreamTlsError> {
+        self.connect_with_alpn(tcp, server_name, false).await
+    }
+
+    pub(super) async fn connect_with_alpn(
+        &self,
+        tcp: TcpStream,
+        server_name: &str,
+        offer_h2: bool,
+    ) -> Result<TlsStream<TcpStream>, UpstreamTlsError> {
         let name = ServerName::try_from(server_name)
             .map_err(|_| handshake_failed("invalid server name"))?
             .to_owned();
-        let connector = TlsConnector::from(Arc::clone(&self.config));
+        let mut config = self.config.clone();
+        if offer_h2 {
+            Arc::make_mut(&mut config)
+                .alpn_protocols
+                .insert(0, b"h2".to_vec());
+        }
+        let connector = TlsConnector::from(config);
         match tokio::time::timeout(UPSTREAM_TLS_HANDSHAKE_TIMEOUT, connector.connect(name, tcp))
             .await
         {

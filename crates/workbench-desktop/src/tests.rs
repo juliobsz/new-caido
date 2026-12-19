@@ -24,6 +24,9 @@ use crate::state::send_to::ExchangeAction;
 use crate::state::{AppState, StartupProject};
 use crate::test_support::Fixture;
 
+mod proxy_automation;
+pub(crate) mod replay;
+
 const WAIT: Duration = Duration::from_secs(30);
 
 /// Number of hand-written demo exchanges each fixture adds.
@@ -72,7 +75,7 @@ async fn open_fixture(cx: &mut TestAppContext, fixture: &Fixture, rows: usize) -
     let state = ui.state.clone();
     cx.wait_for(ui.window, WAIT, move |_, cx| {
         let s = state.read(cx);
-        s.project_open() && s.history_len() == rows && !s.history_loading()
+        s.project_open() && !s.target_loading && s.history_len() == rows && !s.history_loading()
     })
     .await;
     ui
@@ -182,7 +185,7 @@ async fn typing_a_filter_narrows_rows_and_an_invalid_filter_keeps_them(cx: &mut 
     let state = ui.state.clone();
     cx.wait_for(ui.window, WAIT, move |_, cx| {
         let s = state.read(cx);
-        s.history_filter != Default::default() && !s.history_loading() && s.history_len() > 0
+        s.history_filter.is_some() && !s.history_loading() && s.history_len() > 0
     })
     .await;
     let filtered = ui.state.read_with(cx, |s, _| {
@@ -207,6 +210,32 @@ async fn typing_a_filter_narrows_rows_and_an_invalid_filter_keeps_them(cx: &mut 
                 .is_some_and(|e| e.contains("column"))
         );
         assert_eq!(s.history_len(), filtered);
+    });
+}
+
+#[gpui_kit::test]
+async fn query_language_filter_accepts_qualified_fields(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("query-language", 24);
+    let ui = open_fixture(cx, &fixture, 24 + DEMO_ROWS).await;
+    show(&ui, cx, PageId::History);
+    press(&ui, cx, crate::secondary!("l"));
+    cx.update_window(ui.window, |_, window, cx| {
+        window.input("req.method = POST", cx)
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    let state = ui.state.clone();
+    cx.wait_for(ui.window, WAIT, move |_, cx| {
+        let state = state.read(cx);
+        !state.history_loading()
+            && state.filter_error.is_none()
+            && state.history_row(0).is_some_and(|r| r.method == "POST")
+    })
+    .await;
+    ui.state.read_with(cx, |state, _| {
+        assert_eq!(state.filter_query, "req.method = POST");
+        assert!(state.history_row(0).is_some_and(|row| row.method == "POST"));
     });
 }
 
@@ -292,7 +321,7 @@ async fn capture_through_a_local_origin_adds_a_live_row(cx: &mut TestAppContext)
         .await;
     show(&ui, cx, PageId::Proxy);
     ui.state.update(cx, |s, cx| {
-        s.listener_addr_input = "127.0.0.1:0".into();
+        s.set_first_listener_bind("127.0.0.1:0");
         s.toggle_capture(cx);
     });
     let state = ui.state.clone();
@@ -420,28 +449,28 @@ async fn backup_writes_a_standalone_copy(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn send_to_replay_delivers_the_exchange_to_its_page(cx: &mut TestAppContext) {
+async fn send_to_a_placeholder_page_delivers_the_exchange(cx: &mut TestAppContext) {
     let fixture = Fixture::new("send-to", 4);
     let ui = open_fixture(cx, &fixture, 4 + DEMO_ROWS).await;
     let id = ui.state.read_with(cx, |s, _| s.history_row(1).unwrap().id);
     ui.state.update(cx, |s, cx| {
-        s.run_exchange_action(id, ExchangeAction::SendTo(PageId::Replay), cx)
+        s.run_exchange_action(id, ExchangeAction::SendTo(PageId::Automate), cx)
     });
     let shell = ui.shell.clone();
     cx.wait_for(ui.window, WAIT, move |_, cx| {
-        shell.read(cx).active() == PageId::Replay
+        shell.read(cx).active() == PageId::Automate
     })
     .await;
     render(&ui, cx);
     let page = ui.shell.read_with(cx, |s, _| {
-        s.page_view(PageId::Replay)
+        s.page_view(PageId::Automate)
             .unwrap()
             .clone()
             .downcast::<PlaceholderPage>()
             .unwrap()
     });
     ui.state.read_with(cx, |s, _| {
-        let items = s.inbox.items(PageId::Replay);
+        let items = s.inbox.items(PageId::Automate);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].url, "https://shop.example.test/api/login");
         assert!(items[0].request.starts_with("POST /api/login HTTP/1.1\r\n"));
@@ -452,7 +481,7 @@ async fn send_to_replay_delivers_the_exchange_to_its_page(cx: &mut TestAppContex
             editor.message().unwrap().start_line,
             "POST /api/login HTTP/1.1"
         );
-        // Replay's editor is editable and opens on the raw message.
+        // Automate's editor is editable and opens on the raw message.
         assert_eq!(editor.tab(), crate::widgets::message_editor::EditorTab::Raw);
     });
 }
@@ -518,4 +547,267 @@ async fn scope_rules_are_added_from_the_scope_page(cx: &mut TestAppContext) {
         let row = s.history_row(0).unwrap();
         assert_eq!(s.scope_label(row), Some(workbench_core::ScopeLabel::In));
     });
+}
+
+fn tool_page<T: 'static>(ui: &Ui, cx: &mut TestAppContext, id: PageId) -> Entity<T> {
+    show(ui, cx, id);
+    ui.shell.read_with(cx, |shell, _| {
+        shell
+            .page_view(id)
+            .unwrap()
+            .clone()
+            .downcast::<T>()
+            .unwrap()
+    })
+}
+
+#[gpui_kit::test]
+async fn filtered_history_pages_do_not_skip_or_duplicate_rows(cx: &mut TestAppContext) {
+    use workbench_core::browse::DEFAULT_PAGE_SIZE;
+    let count = DEFAULT_PAGE_SIZE + 12;
+    let fixture = Fixture::new("filtered-paging", count as u64);
+    let ui = open_fixture(cx, &fixture, DEFAULT_PAGE_SIZE).await;
+    ui.state.update(cx, |s, cx| {
+        s.set_filter_text("row.id gt 1 and req.method regex .+".into(), cx);
+        s.apply_filter_text(cx);
+    });
+    cx.run_until_parked();
+    ui.state.update(cx, |s, cx| {
+        assert_eq!(s.history_len(), DEFAULT_PAGE_SIZE);
+        assert!(s.filter_error.is_none(), "{:?}", s.filter_error);
+        s.show_history_rows(DEFAULT_PAGE_SIZE - 10..DEFAULT_PAGE_SIZE, cx);
+    });
+    cx.run_until_parked();
+    ui.state.read_with(cx, |s, _| {
+        let total = count + DEMO_ROWS - 1;
+        assert_eq!(s.history_len(), total);
+        for i in 0..total {
+            assert_eq!(s.history_row(i).unwrap().seq, (total + 1 - i) as i64);
+        }
+    });
+}
+
+#[gpui_kit::test]
+async fn history_autocomplete_inserts_field_and_operator(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("autocomplete", 3);
+    let ui = open_fixture(cx, &fixture, 3 + DEMO_ROWS).await;
+    let page = history_page(&ui, cx);
+    press(&ui, cx, crate::secondary!("l"));
+    cx.update_window(ui.window, |_, w, cx| w.input("req.m", cx))
+        .unwrap();
+    for expected in ["req.method ", "req.method eq "] {
+        render(&ui, cx);
+        cx.update_window(ui.window, |_, w, cx| w.click(("suggest", 0usize), cx))
+            .unwrap();
+        cx.run_until_parked();
+        page.read_with(cx, |p, cx| {
+            assert_eq!(p.filter.read(cx).value().as_ref(), expected)
+        });
+    }
+}
+
+#[gpui_kit::test]
+async fn history_queries_residuals_preserve_selection_and_mark_errors(cx: &mut TestAppContext) {
+    let fixture = Fixture::new("residual", 12);
+    let mut project = Project::open(&fixture.path).unwrap();
+    project
+        .save_history_filter("post", "method = POST")
+        .unwrap();
+    project.close().unwrap();
+    let ui = open_fixture(cx, &fixture, 12 + DEMO_ROWS).await;
+    let page = history_page(&ui, cx);
+    let login = ui.state.update(cx, |s, cx| {
+        assert_eq!(s.saved_filters.entries[0].query, "req.method eq \"POST\"");
+        s.select_row(1, cx);
+        s.selected_exchange().unwrap()
+    });
+    press(&ui, cx, crate::secondary!("l"));
+    cx.update_window(ui.window, |_, w, cx| {
+        w.input("preset:post and resp.body cont Alice", cx)
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    render(&ui, cx);
+    ui.state.update(cx, |s, cx| {
+        assert_eq!(s.history_len(), 1, "{:?}", s.filter_error);
+        assert_eq!(s.history_row(0).unwrap().id, login);
+        assert_eq!(s.selected_row(), Some(0));
+        assert!(s.save_named_filter("Alice", cx));
+        s.set_filter_text("resp.status eq foo".into(), cx);
+        s.apply_filter_text(cx);
+        assert_eq!(s.saved_filters.span, Some(15..18));
+        assert_eq!(s.history_len(), 1);
+    });
+    render(&ui, cx);
+    page.read_with(cx, |p, cx| {
+        assert_eq!(p.filter.read(cx).value().as_ref(), "resp.status eq foo")
+    });
+}
+
+#[gpui_kit::test]
+async fn custom_columns_and_collection_notes_survive_reopen(cx: &mut TestAppContext) {
+    use gpui_kit::component::table::TableDelegate;
+    use workbench_core::tools::query::{Column, Extract, Side};
+    let fixture = Fixture::new("collection-columns", 4);
+    let ui = open_fixture(cx, &fixture, 4 + DEMO_ROWS).await;
+    let page = history_page(&ui, cx);
+    let login = ui.state.update(cx, |s, cx| {
+        let mut layout = s.columns.layout.clone();
+        layout.hidden.insert("MIME".into());
+        layout.custom.push(Column {
+            name: "User".into(),
+            extract: Extract::Json {
+                side: Side::Response,
+                pointer: "/user/name".into(),
+            },
+        });
+        s.change_columns(layout, cx).unwrap();
+        s.show_history_rows(0..5, cx);
+        s.history_row(1).unwrap().id
+    });
+    cx.run_until_parked();
+    render(&ui, cx);
+    page.read_with(cx, |p, cx| {
+        let table = p.table.read(cx).delegate();
+        assert_eq!(table.cell_text(1, 6, cx), "Alice");
+    });
+    ui.state.update(cx, |s, cx| {
+        assert!(s.edit_collection(None, "Session", cx));
+        s.add_to_collection(0, login, cx);
+        s.add_to_collection(0, login, cx);
+        assert!(s.edit_collection(Some(0), "Sessions", cx));
+    });
+    let organizer = tool_page::<crate::pages::organizer::OrganizerPage>(&ui, cx, PageId::Organizer);
+    render(&ui, cx);
+    cx.update_window(ui.window, |_, window, cx| {
+        organizer.update(cx, |p, cx| {
+            assert_eq!(p.results.inspector.id(cx), Some(login));
+            p.note
+                .update(cx, |i, cx| i.set_value("Check expiry", window, cx));
+            p.save_note(cx);
+        })
+    })
+    .unwrap();
+    ui.state.update(cx, |s, cx| s.close_project(cx));
+    cx.run_until_parked();
+    ui.state
+        .update(cx, |s, cx| s.open_project(&fixture.path, cx));
+    cx.run_until_parked();
+    render(&ui, cx);
+    ui.state.read_with(cx, |s, _| {
+        let c = &s.organizer.collections[0];
+        assert_eq!(c.name, "Sessions");
+        assert_eq!(c.items.len(), 1);
+        assert_eq!(c.items[0].note, "Check expiry");
+        assert_eq!(s.columns.layout.custom[0].name, "User");
+        assert!(s.columns.layout.hidden.contains("MIME"));
+    });
+}
+
+#[gpui_kit::test]
+async fn sitemap_selects_all_descendants_independently_of_history(cx: &mut TestAppContext) {
+    use gpui_kit::component::table::TableDelegate;
+    let fixture = Fixture::new("sitemap", 4).with_sources();
+    let ui = open_fixture(cx, &fixture, 4 + DEMO_ROWS).await;
+    ui.state.update(cx, |s, cx| {
+        s.set_filter_text("source eq plugin".into(), cx);
+        s.apply_filter_text(cx);
+    });
+    let page = tool_page::<crate::pages::sitemap::SitemapPage>(&ui, cx, PageId::Sitemap);
+    render(&ui, cx);
+    cx.update_window(ui.window, |_, w, cx| {
+        page.read(cx).filter.clone().update(cx, |input, cx| {
+            input.set_value("shop.example.test:443/api", w, cx)
+        });
+    })
+    .unwrap();
+    render(&ui, cx);
+    page.read_with(cx, |p, cx| {
+        assert_eq!(p.results.table.read(cx).delegate().rows_count(cx), 2)
+    });
+    let tree = page.read_with(cx, |p, _| p.tree.clone());
+    tree.update(cx, |t, cx| {
+        let ix = t.index_of(&"shop.example.test:443/api".into()).unwrap();
+        t.set_selected_index(Some(ix), cx);
+    });
+    render(&ui, cx);
+    page.read_with(cx, |p, cx| {
+        let table = p.results.table.read(cx).delegate();
+        assert_eq!(table.rows_count(cx), 2);
+        assert_eq!(table.row(1, cx).unwrap().path, "/api/login");
+    });
+    ui.state
+        .read_with(cx, |s, _| assert_eq!(s.history_len(), 1));
+}
+
+#[gpui_kit::test]
+async fn search_streams_a_response_body_and_opens_its_exchange(cx: &mut TestAppContext) {
+    use workbench_core::tools::query::{Part, Side};
+    let fixture = Fixture::new("body-search", 12);
+    let ui = open_fixture(cx, &fixture, 12 + DEMO_ROWS).await;
+    let page = tool_page::<crate::pages::search::SearchPage>(&ui, cx, PageId::Search);
+    cx.update_window(ui.window, |_, w, cx| {
+        page.update(cx, |p, cx| {
+            p.options.side = Some(Side::Response);
+            p.options.part = Some(Part::Body);
+            p.options.regex = true;
+            p.input.update(cx, |i, cx| i.set_value("Al.ce", w, cx));
+            p.run(cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    render(&ui, cx);
+    let id = ui.state.read_with(cx, |s, _| {
+        assert!(!s.search.running);
+        assert_eq!(s.search.progress.scanned, 12 + DEMO_ROWS);
+        assert_eq!(s.search.hits.len(), 1);
+        let hit = &s.search.hits[0].hit;
+        assert_eq!(&hit.snippet[hit.highlight.clone()], "Alice");
+        hit.exchange_id
+    });
+    page.read_with(cx, |p, _| p.table.clone())
+        .update(cx, |t, cx| t.set_selected_row(0, cx));
+    cx.run_until_parked();
+    page.read_with(cx, |p, cx| {
+        assert_eq!(
+            p.inspector
+                .selection
+                .read(cx)
+                .detail
+                .as_ref()
+                .unwrap()
+                .0
+                .summary
+                .id,
+            id
+        )
+    });
+}
+
+#[gpui_kit::test]
+async fn logger_filters_by_source_independently_of_history(cx: &mut TestAppContext) {
+    use gpui_kit::component::table::TableDelegate;
+    let fixture = Fixture::new("logger", 5).with_sources();
+    let ui = open_fixture(cx, &fixture, 5 + DEMO_ROWS).await;
+    let page = tool_page::<crate::pages::logger::LoggerPage>(&ui, cx, PageId::Logger);
+    render(&ui, cx);
+    page.update(cx, |p, cx| {
+        p.filter(Some("replay".into()), cx);
+        p.toggle_tail(cx);
+    });
+    render(&ui, cx);
+    page.read_with(cx, |p, cx| {
+        let table = p.results.table.read(cx).delegate();
+        assert_eq!(table.rows_count(cx), 1);
+        assert_eq!(table.cell_text(0, 2, cx), "replay");
+        assert_eq!(table.row(0, cx).unwrap().path, "/api/login");
+    });
+    assert_eq!(
+        ui.state.read_with(cx, |s, _| s.history_len()),
+        5 + DEMO_ROWS
+    );
 }

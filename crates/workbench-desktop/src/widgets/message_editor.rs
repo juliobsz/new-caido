@@ -9,10 +9,16 @@
 //!
 //! The editor owns no data source. Its page builds an [`HttpMessage`] from
 //! the app state and calls [`MessageEditor::set_message`] when it changes.
+//! An editable page that owns the request text (replay) uses
+//! [`MessageEditor::set_raw_text`] instead, which keeps the text verbatim
+//! and rebuilds the other tabs from it, and reads edits through
+//! [`MessageEditor::raw_state`].
 
 use std::sync::Arc;
 
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{
+    Editor, EditorState, InputEvent, TextDecoration, TextDecorationCollection,
+};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -146,6 +152,9 @@ pub struct MessageEditor {
     headers: KvTable,
     empty_title: SharedString,
     empty_description: SharedString,
+    /// Decorations a page set on the Raw text (variables, errors).
+    highlights: Option<TextDecorationCollection>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl MessageEditor {
@@ -170,6 +179,25 @@ impl MessageEditor {
                 .soft_wrap(true)
                 .searchable(true)
         });
+        // An editable editor keeps its start line current while typing.
+        let subscriptions = if editable {
+            vec![
+                cx.subscribe(&raw, |this: &mut Self, raw, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && let Some(message) = &mut this.message
+                    {
+                        let text = raw.read(cx).value();
+                        let line = text.lines().next().unwrap_or_default();
+                        if message.start_line != line {
+                            message.start_line = line.to_string();
+                            cx.notify();
+                        }
+                    }
+                }),
+            ]
+        } else {
+            Vec::new()
+        };
         Self {
             id: id.into(),
             title: title.into(),
@@ -186,6 +214,68 @@ impl MessageEditor {
             headers: KvTable::new("Name", "Value", window, cx),
             empty_title: "Nothing selected".into(),
             empty_description: "Select an exchange to see its message.".into(),
+            highlights: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// The Raw editor's state, for pages that react to edits (`Change`,
+    /// `PressEnter { secondary: true }` for Cmd/Ctrl+Enter).
+    pub fn raw_state(&self) -> &Entity<EditorState> {
+        &self.raw
+    }
+
+    /// Shows `text` verbatim in the Raw tab and rebuilds the Pretty, Hex
+    /// and Headers tabs from it. Does nothing when the Raw text is already
+    /// `text`, so the cursor survives.
+    pub fn set_raw_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.message.is_some() && self.raw.read(cx).value().as_ref() == text {
+            return;
+        }
+        let text = text.to_string();
+        self.raw
+            .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        self.views_from_raw(&text, window, cx);
+    }
+
+    /// Rebuilds the Pretty, Hex and Headers tabs from the Raw text.
+    fn views_from_raw(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let message = HttpMessage::from_raw(text);
+        let kind = pretty::detect(message.header("content-type"), message.body_bytes());
+        let body = String::from_utf8_lossy(message.body_bytes());
+        let pretty_text = match kind {
+            ContentKind::Binary => "Binary body: see the Hex tab.".to_string(),
+            ContentKind::Empty => String::new(),
+            kind => pretty::pretty(kind, &body),
+        };
+        self.pretty.update(cx, |state, cx| {
+            state.set_highlighter(kind.language(), cx);
+            state.set_value(pretty_text, window, cx);
+        });
+        self.headers.set_rows(
+            message
+                .headers
+                .iter()
+                .map(|(n, v)| (n.clone().into(), v.clone().into()))
+                .collect(),
+            cx,
+        );
+        self.kind = kind;
+        self.message = Some(message);
+        cx.notify();
+    }
+
+    /// Replaces the decorations of the Raw text (UTF-8 byte ranges).
+    pub fn set_highlights(&mut self, decorations: Vec<TextDecoration>, cx: &mut Context<Self>) {
+        match &self.highlights {
+            Some(collection) => collection.set(decorations, cx),
+            None if decorations.is_empty() => {}
+            None => {
+                let collection = self.raw.update(cx, |state, cx| {
+                    state.create_decorations_collection(decorations, cx)
+                });
+                self.highlights = Some(collection);
+            }
         }
     }
 
@@ -309,8 +399,14 @@ impl MessageEditor {
                     .iter()
                     .map(|tab| Tab::new().label(tab.label())),
             )
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.set_tab(EditorTab::ALL[*ix], cx);
+            .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                let tab = EditorTab::ALL[*ix];
+                if this.editable && tab != EditorTab::Raw && this.message.is_some() {
+                    // Show the edited text in the other tabs.
+                    let text = this.raw.read(cx).value().to_string();
+                    this.views_from_raw(&text, window, cx);
+                }
+                this.set_tab(tab, cx);
             }))
     }
 

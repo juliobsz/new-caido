@@ -1,7 +1,10 @@
 //! HTTP History: filter bar, virtualized exchange table, and the selected
 //! exchange's request and response side by side, with its note and color.
 
+pub(crate) mod columns;
+mod completion;
 pub mod export;
+pub(crate) mod inspect;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -56,6 +59,7 @@ pub struct HistoryPage {
     filter_seen: String,
     /// What the editors were last filled from.
     editors_key: Option<EditorsKey>,
+    complete: bool,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -66,7 +70,7 @@ impl HistoryPage {
         let table = ExchangeTable::build(state.clone(), window, cx);
         let filter = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter: method = GET and host = example.test and status = 200")
+                .placeholder("Filter traffic   ·   req.method eq POST and resp.status >= 400")
         });
         let note = cx.new(|cx| InputState::new(window, cx).placeholder("Add a note…"));
         let request = cx.new(|cx| {
@@ -92,13 +96,22 @@ impl HistoryPage {
             cx.subscribe(&filter, |this, input, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
                     let text = input.read(cx).value().to_string();
+                    this.complete = true;
                     this.filter_seen = text.clone();
                     this.state.update(cx, |s, cx| s.set_filter_text(text, cx));
                 }
                 InputEvent::PressEnter { .. } => {
+                    this.complete = false;
                     this.state.update(cx, |s, cx| s.apply_filter_text(cx));
                 }
-                _ => {}
+                InputEvent::Blur => {
+                    this.complete = false;
+                    cx.notify();
+                }
+                InputEvent::Focus => {
+                    this.complete = true;
+                    cx.notify();
+                }
             }),
             cx.subscribe(&note, |this, input, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
@@ -124,6 +137,7 @@ impl HistoryPage {
             editors_key: None,
             filter_seen: String::new(),
             note_seen: String::new(),
+            complete: false,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -132,6 +146,7 @@ impl HistoryPage {
     /// Applies state changes the widgets do not observe themselves: scroll
     /// requests, the selected row, the editors' messages and the note.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        ExchangeTable::sync_layout(&self.table, cx);
         let (scroll, selected, filter_text) = {
             let state = self.state.read(cx);
             (
@@ -209,6 +224,8 @@ impl HistoryPage {
     /// Moves keyboard focus to the filter field.
     pub fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter.update(cx, |input, cx| input.focus(window, cx));
+        self.complete = true;
+        cx.notify();
     }
 
     fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -250,7 +267,7 @@ impl HistoryPage {
                                 .text_color(cx.theme().muted_foreground)
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .child(if query.trim().is_empty() {
-                                    "(empty filter: matches everything)".to_string()
+                                    "Enter a filter first.".to_string()
                                 } else {
                                     query
                                 }),
@@ -291,7 +308,7 @@ impl HistoryPage {
             .enumerate()
             .map(|(i, e)| (i, e.name.clone(), e.query.clone()))
             .collect();
-        let open = state.project_open();
+        let open = state.project_open() && !state.target_loading;
         let failure = state.history_failure();
         let page_state = self.state.clone();
         h_flex()
@@ -359,6 +376,7 @@ impl HistoryPage {
                     .disabled(!open)
                     .on_click(cx.listener(|this, _, window, cx| this.open_save_filter(window, cx))),
             )
+            .child(columns::button(&self.state, cx))
             .when_some(failure, |this, _| {
                 this.child(
                     Button::new("retry-history")
@@ -426,6 +444,16 @@ impl HistoryPage {
         let mono = theme.mono_font_family.clone();
         let url = crate::state::send_to::exchange_url(&summary.authority, &summary.path);
         let id = summary.id;
+        let derived_count = state
+            .core
+            .list_revisions(id)
+            .map(|revisions| {
+                revisions
+                    .iter()
+                    .filter(|revision| revision.source_revision_id.is_some())
+                    .count()
+            })
+            .unwrap_or_default();
         let swatches = h_flex()
             .gap_1()
             .children(COLOR_CHOICES.iter().enumerate().map(|(ix, choice)| {
@@ -468,6 +496,17 @@ impl HistoryPage {
                     .gap_3()
                     .child(method_tag(&summary.method))
                     .child(status_tag(summary.status_code))
+                    .when(derived_count > 0, |row| {
+                        row.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_full()
+                                .bg(theme.accent)
+                                .text_xs()
+                                .child(format!("{} modified", derived_count)),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -606,7 +645,10 @@ impl Render for HistoryPage {
         self.sync(window, cx);
         let border = cx.theme().border;
         let background = cx.theme().background;
-        let filter_bar = self.render_filter_bar(cx).into_any_element();
+        let filter_bar = div()
+            .relative()
+            .flex_shrink_0()
+            .child(self.render_filter_bar(cx));
         let detail_bar = self.render_detail_bar(cx);
         let filter_error = self.state.read(cx).filter_error.clone();
         let failure = self.state.read(cx).history_failure();
@@ -618,12 +660,7 @@ impl Render for HistoryPage {
             .bg(background)
             .child(filter_bar)
             .when_some(filter_error, |this, error| {
-                this.child(
-                    div()
-                        .px_4()
-                        .py_1()
-                        .child(inline_message(MessageKind::Error, error, cx)),
-                )
+                this.child(self.diagnostic(error, cx))
             })
             .when_some(failure, |this, failure| {
                 this.child(div().px_4().py_1().child(inline_message(
@@ -670,5 +707,6 @@ impl Render for HistoryPage {
                         ),
                     ),
             )
+            .children(self.suggestions(window, cx))
     }
 }

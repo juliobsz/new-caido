@@ -19,13 +19,38 @@
 //!
 //! Pages talk to the core only through [`crate::state::AppState`].
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod automation_shots;
+pub mod comparer;
 pub mod dashboard;
+pub mod decoder;
+pub mod environment;
+pub mod files;
+pub mod findings;
 pub mod history;
+pub mod intercept;
+pub mod jwt;
+pub mod logger;
+pub mod match_replace;
+pub mod organizer;
+#[path = "../state/scanner.rs"]
+pub(crate) mod passive;
 pub mod placeholder;
+pub mod plugins;
 pub mod projects;
 pub mod proxy;
+pub mod replay;
+pub mod reports;
+#[path = "../state/findings.rs"]
+pub(crate) mod results;
+pub mod scanner;
 pub mod scope;
+pub mod scripts;
+pub mod search;
 pub mod settings;
+pub mod sitemap;
+pub mod websockets;
+pub mod workflows;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{AnyView, App, Window};
@@ -45,6 +70,7 @@ pub enum PageId {
     Automate,
     Scope,
     Sitemap,
+    Organizer,
     Search,
     Scanner,
     Discovery,
@@ -162,7 +188,7 @@ pub static PAGES: &[PageMeta] = &[
         "Proxy",
         Proxy,
         Server,
-        "Listener, HTTPS inspection and the project CA",
+        "Listeners, TLS, upstream proxy, DNS and the project CA",
         proxy::build
     ),
     page!(
@@ -171,7 +197,7 @@ pub static PAGES: &[PageMeta] = &[
         Proxy,
         Hand,
         "Pause, edit, forward or drop requests and responses",
-        placeholder::build,
+        intercept::build,
         [
             "Hold requests and responses in a queue",
             "Edit, forward or drop each message",
@@ -193,7 +219,7 @@ pub static PAGES: &[PageMeta] = &[
         Proxy,
         Cable,
         "Captured WebSocket connections and messages",
-        placeholder::build,
+        websockets::build,
         [
             "Connections and frames per message",
             "Text, binary and close frames",
@@ -206,7 +232,7 @@ pub static PAGES: &[PageMeta] = &[
         Proxy,
         Replace,
         "Rewrite traffic with text, regex or script rules",
-        placeholder::build,
+        match_replace::build,
         [
             "Request, response and WebSocket rules",
             "Literal, regex and script matchers",
@@ -219,12 +245,7 @@ pub static PAGES: &[PageMeta] = &[
         Proxy,
         ScrollText,
         "Traffic from every tool, including plugins",
-        placeholder::build,
-        [
-            "Requests sent by replay, scanner and fuzzer",
-            "Per-tool source column",
-            "Same filters as HTTP history"
-        ]
+        logger::build
     ),
     page!(
         Replay,
@@ -232,12 +253,7 @@ pub static PAGES: &[PageMeta] = &[
         Testing,
         Repeat,
         "Edit and resend requests, keeping a send history",
-        placeholder::build,
-        [
-            "Tabs per request with send history",
-            "Replay groups and race-condition sends",
-            "Raw byte-for-byte sending"
-        ]
+        replay::build
     ),
     page!(
         Automate,
@@ -261,16 +277,20 @@ pub static PAGES: &[PageMeta] = &[
         scope::build
     ),
     page!(
+        Organizer,
+        "Organizer",
+        Target,
+        FolderOpen,
+        "Collections of exchanges with notes",
+        organizer::build
+    ),
+    page!(
         Sitemap,
         "Sitemap",
         Target,
         Network,
         "Discovered hosts, folders and endpoints as a tree",
-        placeholder::build,
-        [
-            "Tree of hosts, folders and endpoints",
-            "Sitemap comparison between users"
-        ]
+        sitemap::build
     ),
     page!(
         Search,
@@ -278,25 +298,15 @@ pub static PAGES: &[PageMeta] = &[
         Target,
         Search,
         "Search all project traffic by text or regex",
-        placeholder::build,
-        [
-            "Text and regex search over headers and bodies",
-            "Query language with saved filters",
-            "Custom columns"
-        ]
+        search::build
     ),
     page!(
         Scanner,
         "Scanner",
         Scanning,
         ScanSearch,
-        "Passive and active vulnerability checks",
-        placeholder::build,
-        [
-            "Passive checks on captured traffic",
-            "Active scan with insertion points",
-            "JavaScript and library analysis"
-        ]
+        "Review captured traffic with passive checks",
+        scanner::build
     ),
     page!(
         Discovery,
@@ -329,18 +339,16 @@ pub static PAGES: &[PageMeta] = &[
         "Findings",
         Results,
         Bug,
-        "Issues found by scans and by hand",
-        placeholder::build,
-        ["Severity and confidence", "Evidence linked to exchanges"]
+        "Review evidence and triage project findings",
+        findings::build
     ),
     page!(
         Reports,
         "Reports",
         Results,
         FileText,
-        "Export findings as reports",
-        placeholder::build,
-        ["HTML and Markdown reports", "Templates"]
+        "Preview and export project findings",
+        reports::build
     ),
     page!(
         Decoder,
@@ -348,12 +356,7 @@ pub static PAGES: &[PageMeta] = &[
         Utilities,
         Binary,
         "Encode, decode and hash in layers",
-        placeholder::build,
-        [
-            "URL, HTML, Base64, hex",
-            "MD5, SHA hashes",
-            "Multi-layer chains"
-        ]
+        decoder::build
     ),
     page!(
         Comparer,
@@ -361,8 +364,7 @@ pub static PAGES: &[PageMeta] = &[
         Utilities,
         GitCompare,
         "Differences between requests, responses or text",
-        placeholder::build,
-        ["Word and byte diffs", "Side-by-side view"]
+        comparer::build
     ),
     page!(
         Sequencer,
@@ -375,16 +377,11 @@ pub static PAGES: &[PageMeta] = &[
     ),
     page!(
         Jwt,
-        "JWT Editor",
+        "JWT Inspector",
         Utilities,
         KeyRound,
-        "Decode, edit and re-sign JSON Web Tokens",
-        placeholder::build,
-        [
-            "Header and claims editor",
-            "Sign with HS/RS/ES keys",
-            "None-algorithm and key-confusion attacks"
-        ]
+        "Inspect claims and verify a local signature",
+        jwt::build
     ),
     page!(
         Oast,
@@ -400,27 +397,24 @@ pub static PAGES: &[PageMeta] = &[
         "Workflows",
         Automation,
         Workflow,
-        "Chain tools into repeatable workflows",
-        placeholder::build,
-        ["Visual workflow builder", "Triggers on captured traffic"]
+        "Visual node graphs run by hand or on new traffic",
+        workflows::build
     ),
     page!(
         Scripts,
         "Scripts",
         Automation,
         FileCode,
-        "Scripts that transform and analyze traffic",
-        placeholder::build,
-        ["Script editor", "Hooks in proxy, replay and scanner"]
+        "Scripts that filter, transform and analyze traffic",
+        scripts::build
     ),
     page!(
         Plugins,
         "Plugins",
         Automation,
         Puzzle,
-        "Install and manage plugins",
-        placeholder::build,
-        ["Local plugin catalog", "Permissions per plugin"]
+        "Install and manage plugins and the local catalog",
+        plugins::build
     ),
     page!(
         Environment,
@@ -428,11 +422,7 @@ pub static PAGES: &[PageMeta] = &[
         Workspace,
         Variable,
         "Variables for tokens, IDs and other values",
-        placeholder::build,
-        [
-            "Global and project variables",
-            "Use variables in replay and fuzzer"
-        ]
+        environment::build
     ),
     page!(
         Files,
@@ -440,8 +430,7 @@ pub static PAGES: &[PageMeta] = &[
         Workspace,
         FolderOpen,
         "Wordlists and other files used in tests",
-        placeholder::build,
-        ["Wordlist library", "Upload and preview"]
+        files::build
     ),
     page!(
         Settings,

@@ -581,6 +581,19 @@ impl CaptureWriter {
             .map_err(|err| err.to_string())
     }
 
+    pub(crate) async fn write_websocket<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Project) -> Result<T, ProjectError> + Send + 'static,
+    ) -> Result<T, String> {
+        let (tx, rx) = oneshot::channel();
+        let job = WriterCommand::Exec(Box::new(move |project| {
+            let _ = tx.send(f(project));
+        }));
+        self.request(job, rx)
+            .await
+            .inspect_err(|error| self.health.fail(error.clone()))
+    }
+
     /// Runs `f` on the project on the writer thread and returns its result.
     pub(crate) fn exec_blocking<R, F>(&self, f: F) -> Result<R, ProjectError>
     where

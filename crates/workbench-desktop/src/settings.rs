@@ -27,6 +27,10 @@ pub struct SettingsData {
     pub theme: ThemePreference,
     pub recent_projects: Vec<PathBuf>,
     pub sidebar_collapsed: bool,
+    /// Plugins neither register nor run (host switch, never per project).
+    pub plugin_safe_mode: bool,
+    /// Local plugin catalog file; `None` uses the bundled examples.
+    pub plugin_catalog: Option<PathBuf>,
 }
 
 /// Preferences and where they are saved.
@@ -55,6 +59,19 @@ impl Settings {
     /// Settings that are never written to disk.
     pub fn ephemeral() -> Self {
         Self::default()
+    }
+
+    /// Directory for app data next to the settings file (wordlists, the
+    /// bundled plugin catalog); ephemeral settings use a per-process
+    /// temporary directory.
+    pub fn data_dir(&self) -> PathBuf {
+        match self.path.as_deref().and_then(Path::parent) {
+            Some(dir) => dir.to_path_buf(),
+            None => std::env::temp_dir().join(format!(
+                "workbench-desktop-ephemeral-{}",
+                std::process::id()
+            )),
+        }
     }
 
     /// Writes the settings, ignoring failures (preferences are best effort).

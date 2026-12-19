@@ -278,6 +278,7 @@ impl UpstreamTls {
         tcp: TcpStream,
         server_name: &str,
         ignore_errors: bool,
+        offer_h2: bool,
     ) -> Result<UpstreamTlsStream, UpstreamTlsError> {
         let bare = server_name.trim_start_matches('[').trim_end_matches(']');
         let name = ServerName::try_from(bare.to_string()).map_err(|_| UpstreamTlsError {
@@ -285,11 +286,16 @@ impl UpstreamTls {
             detail: "invalid server name".to_string(),
         })?;
         let pair = self.configs_for(bare);
-        let config = if ignore_errors {
+        let mut config = if ignore_errors {
             Arc::clone(&pair.permissive)
         } else {
             Arc::clone(&pair.strict)
         };
+        if offer_h2 {
+            Arc::make_mut(&mut config)
+                .alpn_protocols
+                .insert(0, b"h2".to_vec());
+        }
         let connector = TlsConnector::from(config);
         let stream = match tokio::time::timeout(
             UPSTREAM_TLS_HANDSHAKE_TIMEOUT,
@@ -392,7 +398,7 @@ impl Mitm {
             .with_no_client_auth()
             .with_single_cert(leaf.chain, leaf.key)
             .map_err(|_| "the issued interception certificate was rejected".to_string())?;
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let config = Arc::new(config);
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         if cache.configs.len() >= LEAF_CACHE_CAPACITY

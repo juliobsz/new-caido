@@ -75,6 +75,17 @@ pub struct HistoryPage {
     response_watermark: Option<i64>,
 }
 
+impl HistoryPage {
+    /// A page from an external keyset query. Membership changes are handled
+    /// by the caller through BrowseSession::requery, without a v1 watermark.
+    pub fn from_rows(rows: Vec<ExchangeSummary>) -> Self {
+        Self {
+            rows,
+            response_watermark: None,
+        }
+    }
+}
+
 impl PageRequest {
     /// Reads the page. Touches summary and response index rows, never body chunks.
     pub fn run(&self, reader: &ProjectReader) -> Result<HistoryPage, ProjectError> {

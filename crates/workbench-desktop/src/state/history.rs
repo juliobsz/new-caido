@@ -8,15 +8,18 @@
 //! project, selection, direction or window changed are discarded.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 use workbench_core::browse::{
     self, BodyWindowRequest, BrowseSession, DEFAULT_PAGE_SIZE, DetailPane, DetailRequest,
-    HistoryFilter, PageRequest,
+    PageRequest,
 };
 use workbench_core::{ExchangeId, ExchangeSummary, ProjectReader, ReadStats};
+
+use workbench_core::tools::query::{DEFAULT_BODY_LIMIT, ReadError, ReaderView};
 
 use super::AppState;
 
@@ -32,6 +35,19 @@ fn lock(reader: &SharedReader) -> MutexGuard<'_, Option<ProjectReader>> {
 
 pub(crate) fn shared(reader: ProjectReader) -> SharedReader {
     Arc::new(Mutex::new(Some(reader)))
+}
+
+/// Reuse one read connection per tool until the project closes.
+pub(super) fn tool_reader(
+    slot: &mut Option<SharedReader>,
+    core: &workbench_core::WorkbenchCore,
+) -> Result<SharedReader, workbench_core::ProjectError> {
+    if let Some(reader) = slot {
+        return Ok(reader.clone());
+    }
+    let reader = shared(core.open_reader()?);
+    *slot = Some(reader.clone());
+    Ok(reader)
 }
 
 /// Closes readers of a closed project. Blocks until in-flight reads end, so
@@ -64,6 +80,7 @@ pub(crate) async fn run_read<T: Send + 'static>(
 /// Browse state of the open project.
 pub(crate) struct Browse {
     pub(crate) session: BrowseSession,
+    cancel: Arc<AtomicBool>,
     pub(crate) history_reader: SharedReader,
     pub(crate) detail_reader: SharedReader,
     detail_task: Option<Task<()>>,
@@ -92,6 +109,10 @@ pub(crate) struct Browse {
 }
 
 impl Browse {
+    pub fn cancel_query(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn readers(&self) -> Vec<SharedReader> {
         vec![self.history_reader.clone(), self.detail_reader.clone()]
     }
@@ -99,6 +120,7 @@ impl Browse {
     fn new(session: BrowseSession, history: ProjectReader, detail: ProjectReader) -> Self {
         Self {
             session,
+            cancel: Default::default(),
             history_reader: shared(history),
             detail_reader: shared(detail),
             detail_task: None,
@@ -176,12 +198,7 @@ impl AppState {
         self.extras.open(self.core.open_reader().ok());
         self.next_session += 1;
         self.browse = Some(Browse::new(
-            BrowseSession::with_filter(
-                self.next_session,
-                info.id,
-                DEFAULT_PAGE_SIZE,
-                self.history_filter.clone(),
-            ),
+            BrowseSession::new(self.next_session, info.id, DEFAULT_PAGE_SIZE),
             history,
             detail,
         ));
@@ -216,25 +233,34 @@ impl AppState {
     /// Applies the current filter text now.
     pub(crate) fn apply_filter_text(&mut self, cx: &mut Context<Self>) {
         self.filter_task = None;
-        match HistoryFilter::parse(&self.filter_query) {
+        let result = (!self.filter_query.trim().is_empty())
+            .then(|| self.saved_filters.compile(&self.filter_query))
+            .transpose();
+        match result {
             Ok(filter) => {
                 self.filter_error = None;
-                if filter != self.history_filter {
+                self.saved_filters.span = None;
+                if self.history_filter.as_ref().map(|q| q.expression())
+                    != filter.as_ref().map(|q| q.expression())
+                {
                     self.history_filter = filter;
                     self.reload_filtered_history(true, cx);
                 }
             }
-            Err(error) => self.show_filter_error(&error),
+            Err(error) => {
+                let column = self.filter_query
+                    [..self.filter_query.floor_char_boundary(error.span.start)]
+                    .chars()
+                    .count()
+                    + 1;
+                self.saved_filters.span = Some(error.span);
+                self.filter_error = Some(format!(
+                    "{} at column {column}. Previous results remain visible.",
+                    error.message
+                ));
+            }
         }
         cx.notify();
-    }
-
-    pub(crate) fn show_filter_error(&mut self, error: &workbench_core::browse::FilterError) {
-        let offset = self.filter_query.floor_char_boundary(error.offset);
-        let column = self.filter_query[..offset].chars().count() + 1;
-        self.filter_error = Some(format!(
-            "Filter error at column {column}: {error}. Previous results remain visible."
-        ));
     }
 
     pub(crate) fn reload_filtered_history(&mut self, reset_scroll: bool, cx: &mut Context<Self>) {
@@ -242,11 +268,12 @@ impl AppState {
             return;
         };
         self.next_session += 1;
-        browse.session = BrowseSession::with_filter(
+        browse.cancel_query();
+        browse.cancel = Default::default();
+        browse.session = BrowseSession::new(
             self.next_session,
             browse.session.project_id().clone(),
             DEFAULT_PAGE_SIZE,
-            self.history_filter.clone(),
         );
         browse.pending_row = None;
         browse.scroll_anchor = None;
@@ -263,7 +290,7 @@ impl AppState {
             self.scroll_request = Some(0);
         }
         // An old refresh may already have consumed capture notifications.
-        self.live_refresh_needed = true;
+        self.live_refresh_needed = self.history_filter.is_none();
         if let Some(request) = self
             .browse
             .as_mut()
@@ -292,7 +319,7 @@ impl AppState {
         browse.retry_pages.clear();
         browse.retry_failures.clear();
         browse.retry_total = 0;
-        self.live_refresh_needed = true;
+        self.live_refresh_needed = self.history_filter.is_none();
         if let Some(request) = self
             .browse
             .as_mut()
@@ -336,20 +363,29 @@ impl AppState {
         let Some(id) = browse.selection else {
             return;
         };
-        if self.history_filter == HistoryFilter::default() {
+        let Some(filter) = self.history_filter.clone() else {
             let request = browse.session.select(Some(id));
             if let Some(request) = request {
                 self.load_selection(request, cx);
             }
             return;
-        }
+        };
         let reader = browse.history_reader.clone();
-        let filter = self.history_filter.clone();
+        let cancel = browse.cancel.clone();
         let session = browse.session.session();
         let executor = cx.background_executor().clone();
         browse.selection_check = Some(cx.spawn(async move |this, cx| {
             let Some((result, _)) = run_read(executor, reader, move |reader| {
-                reader.history_selection_matches(id, &filter)
+                let rows = reader.read_exchange_summaries(&[id])?;
+                let Some(row) = rows.first() else {
+                    return Ok(false);
+                };
+                let scopes = workbench_core::ScopeRules::new(reader.scope_rules()?);
+                filter.matches(
+                    &mut ReaderView::new(reader, row, &scopes, Some(&row.source)),
+                    DEFAULT_BODY_LIMIT,
+                    &cancel,
+                )
             })
             .await
             else {
@@ -397,6 +433,8 @@ impl AppState {
         for request in browse.session.show_rows(rows.clone()) {
             self.spawn_page(request, cx);
         }
+        self.columns.visible = rows.clone();
+        self.load_columns(cx);
         self.load_row_extras(rows, cx);
     }
 
@@ -495,9 +533,28 @@ impl AppState {
         let reader = browse.history_reader.clone();
         let executor = cx.background_executor().clone();
         let read_request = request.clone();
+        let query = self.history_filter.clone();
+        let cancel = browse.cancel.clone();
         cx.spawn(async move |this, cx| {
-            let Some((result, stats)) =
-                run_read(executor, reader, move |r| read_request.run(r)).await
+            let Some((result, stats)) = run_read(executor, reader, move |r| match query {
+                None => read_request.run(r),
+                Some(query) => query
+                    .page(
+                        r,
+                        read_request.before_seq,
+                        read_request.limit,
+                        DEFAULT_BODY_LIMIT,
+                        &cancel,
+                    )
+                    .map(|p| browse::HistoryPage::from_rows(p.rows))
+                    .map_err(|e| match e {
+                        ReadError::Project(e) => e,
+                        ReadError::Cancelled => workbench_core::ProjectError::InvalidState {
+                            reason: "query cancelled",
+                        },
+                    }),
+            })
+            .await
             else {
                 return;
             };
@@ -531,9 +588,9 @@ impl AppState {
                     this.select_row(row, cx);
                 }
                 this.restore_scroll_anchor(cx);
-                if page == 0 {
-                    this.maybe_spawn_live_refresh(cx);
-                }
+                this.load_columns(cx);
+                this.load_row_extras(this.columns.visible.clone(), cx);
+                this.maybe_spawn_live_refresh(cx);
                 cx.notify();
             })
             .ok();
@@ -643,6 +700,63 @@ impl AppState {
                 {
                     browse.window_ms = browse.selected_at.map(|t| t.elapsed().as_secs_f64() * 1e3);
                 }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+}
+
+/// Auxiliary tables have independent selections. Opening one must never
+/// replace History's selection, filter, annotation draft or scroll position.
+#[derive(Default)]
+pub(crate) struct Inspection {
+    pub id: Option<ExchangeId>,
+    pub detail: Option<(
+        workbench_core::ExchangeDetail,
+        super::message::BodyLoad,
+        super::message::BodyLoad,
+    )>,
+    pub error: Option<String>,
+    pub revision: u64,
+    task: Option<Task<()>>,
+}
+impl Inspection {
+    pub fn show(&mut self, id: Option<ExchangeId>, cx: &mut Context<Self>) {
+        self.id = id;
+        self.task = None;
+        self.error = None;
+        self.detail = None;
+        self.revision += 1;
+        cx.notify();
+        let Some(id) = id else { return };
+        let Some(reader) = AppState::global(cx).read(cx).messages.reader() else {
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let Some((result, _)) = run_read(executor, reader, move |r| {
+                use super::message::{BodyLoad, read_body};
+                let detail = r.read_exchange(id)?;
+                let load = |revision| match read_body(r, revision) {
+                    Ok(Some(body)) => BodyLoad::Ready(Arc::new(body)),
+                    Ok(None) => BodyLoad::None,
+                    Err(e) => BodyLoad::Failed(e.to_string()),
+                };
+                let request = load(Some(&detail.request));
+                let response = load(detail.response.as_ref());
+                Ok::<_, workbench_core::ProjectError>((detail, request, response))
+            })
+            .await
+            else {
+                return;
+            };
+            this.update(cx, |s, cx| {
+                match result {
+                    Ok(detail) => s.detail = Some(detail),
+                    Err(e) => s.error = Some(e.to_string()),
+                }
+                s.revision += 1;
                 cx.notify();
             })
             .ok();

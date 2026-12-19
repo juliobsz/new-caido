@@ -36,6 +36,16 @@ pub enum EngineEvent {
         project_id: ProjectId,
         exchange_id: ExchangeId,
     },
+    WebSocketConnected {
+        exchange_id: ExchangeId,
+    },
+    WebSocketMessage {
+        exchange_id: ExchangeId,
+        message_id: i64,
+    },
+    WebSocketClosed {
+        exchange_id: ExchangeId,
+    },
     ListenerStarted {
         listener_id: u64,
         bind_addr: SocketAddr,
@@ -52,7 +62,9 @@ pub enum EngineEvent {
     },
     /// A non-fatal engine error worth showing (for example a settings file
     /// that could not be loaded).
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 /// Legacy name used by the capture API.

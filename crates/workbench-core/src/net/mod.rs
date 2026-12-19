@@ -96,6 +96,9 @@ pub struct SendOptions {
     /// Send `raw` byte for byte, without fixing `Content-Length`, line
     /// endings or the `Host` header. When false the sender may normalize.
     pub raw: bool,
+    /// Send a normalized HTTP/2 request. Requires h2 ALPN for TLS,
+    /// uses prior knowledge on cleartext. Incompatible with raw mode.
+    pub http2: bool,
     /// Record the exchange in the open project.
     pub record: bool,
     /// Skip upstream certificate validation (on by default for testing tools).
@@ -109,6 +112,7 @@ impl Default for SendOptions {
         Self {
             timeout: Duration::from_secs(30),
             raw: false,
+            http2: false,
             record: true,
             ignore_tls_errors: true,
             max_response_bytes: 32 * 1024 * 1024,

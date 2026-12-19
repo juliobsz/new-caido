@@ -9189,13 +9189,17 @@ dependencies = [
 name = "workbench-desktop"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "dirs 6.0.0",
  "gpui-kit",
  "gpui-pre-apple",
  "jiff",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
+ "tokio",
+ "url",
  "workbench-core",
 ]
 

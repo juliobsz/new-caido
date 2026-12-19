@@ -37,6 +37,7 @@ mod scope;
 mod snapshot;
 mod storage;
 mod tool_store;
+mod websocket_store;
 pub use saved_filters::{SavedFilterError, SavedHistoryFilter};
 
 use std::fmt;
@@ -1553,6 +1554,7 @@ fn attach(
     exchange::ensure_history_host_index(&conn, display)?;
     saved_filters::ensure_table(&conn, display)?;
     tool_store::ensure_table(&conn, display)?;
+    websocket_store::ensure_table(&conn, display)?;
     // Additive organization table; created under the writer claim without
     // changing the project format.
     scope::ensure_table(&conn, display)?;
@@ -1753,6 +1755,7 @@ fn initialize(target: &Path, display: &Path) -> Result<(Connection, ProjectInfo)
     ))
     .map_err(sql)?;
     tool_store::ensure_table(&tx, display)?;
+    websocket_store::ensure_table(&tx, display)?;
     scope::ensure_table(&tx, display)?;
     tx.execute(
         "INSERT INTO project (singleton, project_id, created_at_ms)

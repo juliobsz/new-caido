@@ -18,38 +18,54 @@
 //!   filters and live refresh (the browse session of the open project);
 //! - `message`: whole request/response bodies for the message editors;
 //! - `extras`: per-row length, MIME type and annotation markers for tables;
-//! - `capture`: listener start/stop, capture events, HTTPS inspection form;
+//! - `capture`: listeners on the engine, capture events, live refresh;
+//! - `inspect`: the local origin override form;
+//! - `proxy_settings`: the proxy settings form (listeners, TLS, upstream,
+//!   DNS, client certificates);
 //! - `trust`: the project CA;
 //! - `annotate`: notes and colors;
 //! - `export`: export marks, preview and write;
 //! - `scope`: scope rules;
 //! - `filters`: saved history filters;
 //! - `backup`: backup and restore;
-//! - `send_to`: the "Send to" bus between pages.
+//! - `send_to`: the "Send to" bus between pages;
+//! - `automation`: scripts, workflows, plugins and their proxy hook;
+//! - `files`: the wordlist file manager.
 
 pub(crate) mod annotate;
+pub(crate) mod automation;
 pub(crate) mod backup;
 pub(crate) mod capture;
+pub(crate) mod environment;
 pub(crate) mod export;
 pub(crate) mod extras;
+pub(crate) mod files;
 pub(crate) mod filters;
 pub(crate) mod history;
 pub(crate) mod inspect;
+pub(crate) mod intercept;
+pub(crate) mod match_replace;
 pub(crate) mod message;
+pub(crate) mod organizer;
+pub(crate) mod proxy_settings;
+pub(crate) mod replay;
 pub(crate) mod scope;
+pub(crate) mod search;
 pub(crate) mod send_to;
+pub(crate) mod sitemap;
 pub(crate) mod trust;
+pub(crate) mod websockets;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::*;
-use workbench_core::browse::HistoryFilter;
 use workbench_core::project::PROJECT_FILE_EXTENSION;
+use workbench_core::tools::query::Query;
 use workbench_core::{
-    CoreNotification, CredentialStore, DEFAULT_LISTEN_ADDR, ExchangeId, ProjectAction,
-    ProjectState, WorkbenchCore, WorkbenchSnapshot,
+    CoreNotification, CredentialStore, ExchangeId, ProjectAction, ProjectState, WorkbenchCore,
+    WorkbenchSnapshot,
 };
 
 use crate::pages::PageId;
@@ -97,7 +113,12 @@ pub struct AppState {
     pub(crate) browse_error: Option<String>,
     next_session: u64,
     pub(crate) filter_query: String,
-    pub(crate) history_filter: HistoryFilter,
+    pub(crate) history_filter: Option<Query>,
+    pub(crate) columns: filters::ColumnState,
+    pub(crate) project_epoch: u64,
+    pub(crate) traffic: sitemap::Traffic,
+    pub(crate) target_loading: bool,
+    target_write: Option<Task<()>>,
     pub(crate) filter_error: Option<String>,
     filter_task: Option<Task<()>>,
     pub(crate) saved_filters: filters::SavedFilters,
@@ -111,18 +132,27 @@ pub struct AppState {
     capture_wake_task: Option<Task<()>>,
     live_refresh_needed: bool,
     pending_updated_ids: HashSet<ExchangeId>,
-    pub(crate) listener_addr_input: String,
+    pub(crate) listeners: capture::Listeners,
+    pub(crate) proxy: proxy_settings::ProxySettingsState,
+    pub(crate) automation: automation::AutomationState,
+    pub(crate) files: files::FilesState,
     pub(crate) inspect_form: inspect::InspectForm,
     pub(crate) inspect_error: Option<String>,
     pub(crate) inspect_selected: Option<inspect::InspectIndicator>,
     pub(crate) inspect_resolving: bool,
+    pub(crate) intercept: intercept::InterceptState,
+    pub(crate) match_replace: match_replace::MatchReplaceState,
     // --- other tools ------------------------------------------------------
     pub(crate) trust_confirm_regen: bool,
     pub(crate) annotate: annotate::Annotate,
     pub(crate) export: export::ExportState,
     pub(crate) scope: scope::ScopeState,
+    pub(crate) organizer: organizer::OrganizerState,
+    pub(crate) search: search::SearchState,
     pub(crate) backup: backup::BackupState,
     pub(crate) inbox: send_to::Inbox,
+    pub(crate) replay: replay::ReplayState,
+    pub(crate) environment: environment::EnvironmentState,
     pub(crate) settings: Settings,
     // --- lifecycle --------------------------------------------------------
     startup_pending: bool,
@@ -175,7 +205,12 @@ impl AppState {
             browse_error: None,
             next_session: 0,
             filter_query: String::new(),
-            history_filter: HistoryFilter::default(),
+            history_filter: None,
+            columns: Default::default(),
+            project_epoch: 0,
+            traffic: Default::default(),
+            target_loading: false,
+            target_write: None,
             filter_error: None,
             filter_task: None,
             saved_filters: filters::SavedFilters::default(),
@@ -186,17 +221,26 @@ impl AppState {
             capture_wake_task: None,
             live_refresh_needed: false,
             pending_updated_ids: HashSet::new(),
-            listener_addr_input: DEFAULT_LISTEN_ADDR.to_string(),
+            listeners: capture::Listeners::default(),
+            proxy: proxy_settings::ProxySettingsState::default(),
+            automation: automation::AutomationState::default(),
+            files: files::FilesState::default(),
             inspect_form: inspect::InspectForm::default(),
             inspect_error: None,
             inspect_selected: None,
             inspect_resolving: false,
+            intercept: intercept::InterceptState::default(),
+            match_replace: match_replace::MatchReplaceState::default(),
             trust_confirm_regen: false,
             annotate: annotate::Annotate::default(),
             export: export::ExportState::default(),
             scope: scope::ScopeState::default(),
+            organizer: organizer::OrganizerState::default(),
+            search: search::SearchState::default(),
             backup: backup::BackupState::default(),
             inbox: send_to::Inbox::default(),
+            replay: replay::ReplayState::default(),
+            environment: environment::EnvironmentState::default(),
             settings,
             startup_pending: false,
             startup_failed: false,
@@ -303,25 +347,31 @@ impl AppState {
         let batch = self.core.drain_notifications();
         let active_project = self.core.project_info().map(|info| info.id.clone());
         let mut scope_changed = false;
+        let mut metadata_changed = false;
+        let mut traffic_changed = false;
         for notification in &batch.notifications {
             match notification {
                 CoreNotification::ExchangeRecorded { project_id, .. }
                     if active_project.as_ref() == Some(project_id) =>
                 {
+                    traffic_changed = true;
                     self.live_refresh_needed = true;
                 }
                 CoreNotification::ExchangeUpdated {
                     project_id,
                     exchange_id,
                 } if active_project.as_ref() == Some(project_id) => {
+                    traffic_changed = true;
                     self.live_refresh_needed = true;
                     self.pending_updated_ids.insert(*exchange_id);
+                    self.columns.invalidate(*exchange_id);
                     self.extras.invalidate(*exchange_id);
                 }
                 CoreNotification::AnnotationUpdated {
                     project_id,
                     exchange_id,
                 } if active_project.as_ref() == Some(project_id) => {
+                    metadata_changed = true;
                     self.extras.invalidate(*exchange_id);
                 }
                 CoreNotification::ScopeUpdated { project_id }
@@ -338,8 +388,15 @@ impl AppState {
                 _ => {}
             }
         }
+        if traffic_changed || batch.dropped > 0 {
+            self.refresh_traffic(batch.dropped > 0, cx);
+        }
         if scope_changed {
             self.load_scope_rules();
+        }
+        if (scope_changed || metadata_changed) && self.history_filter.is_some() {
+            self.live_refresh_needed = true;
+            self.maybe_spawn_live_refresh(cx);
         }
         if batch.dropped > 0 {
             self.live_refresh_needed = true;
@@ -486,6 +543,9 @@ impl AppState {
         if self.project_picker_open || self.backup.busy() {
             return;
         }
+        // Tool state writes through the project file, so save it first.
+        self.reset_replay();
+        self.reset_environments();
         let previous_project = self.core.project_info().map(|info| info.id.clone());
         let requested_path = match &action {
             ProjectAction::Create(path) | ProjectAction::Open(path) => Some(path.clone()),
@@ -508,32 +568,55 @@ impl AppState {
         self.export.reset();
         self.annotate.forget_stored();
         self.filter_task = None;
-        self.saved_filters.reset();
+        self.project_epoch += 1;
+        self.saved_filters = Default::default();
+        let traffic_reader = self.traffic.reader.take();
+        let search_reader = self.search.reader.take();
+        self.traffic = Default::default();
+        self.columns = Default::default();
+        self.target_loading = false;
+        if let Some(b) = &self.browse {
+            b.cancel_query();
+        }
         self.scope.reset();
+        self.organizer = Default::default();
+        self.search = search::SearchState::default();
         self.messages.reset();
         self.extras.reset();
         self.inbox.clear();
+        self.reset_project_tools();
         let mut readers = self.browse.take().map(|b| b.readers()).unwrap_or_default();
+        readers.extend(traffic_reader);
+        readers.extend(search_reader);
         readers.extend(self.messages.take_reader());
         readers.extend(self.extras.take_reader());
         self.browse_error = None;
-        let work = cx.background_executor().spawn(async move {
-            history::close_readers(readers);
-            job.run()
-        });
+        let writes = self.target_write.take();
         cx.spawn(async move |this, cx| {
-            let outcome = work.await;
+            if let Some(writes) = writes {
+                writes.await;
+            }
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    history::close_readers(readers);
+                    job.run()
+                })
+                .await;
             this.update(cx, |this, cx| {
                 let result = this.core.finish_project_job(outcome);
                 let current_project = this.core.project_info().map(|info| info.id.clone());
                 if current_project != previous_project || result.is_ok() {
                     this.filter_query.clear();
                     this.filter_error = None;
-                    this.history_filter = HistoryFilter::default();
+                    this.history_filter = None;
                 }
                 this.load_scope_rules();
+                this.project_tools_changed(cx);
                 if this.core.project_info().is_some() && !this.quit_requested {
-                    this.load_saved_filters();
+                    this.load_saved_filters(cx);
+                    this.load_environments();
+                    this.load_replay();
                     this.start_browse(cx);
                     if let Some(info) = this.core.project_info() {
                         let path = info.path.clone();

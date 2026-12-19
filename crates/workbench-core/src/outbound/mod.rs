@@ -15,6 +15,7 @@
 //! - **Normalized mode** parses the request, rewrites an absolute-form target
 //!   to origin form, adds a missing `Host` and fixes `Content-Length`.
 
+mod h2;
 mod read;
 
 use std::time::{Duration, Instant};
@@ -156,10 +157,10 @@ async fn exchange(
     core: &EngineCore,
     target: &Target,
     wire: &[u8],
-    ignore_tls_errors: bool,
+    options: &crate::net::SendOptions,
     head_only: bool,
-    max_body: usize,
 ) -> Result<Sent, SendError> {
+    let max_body = options.max_response_bytes;
     let config = core.config();
     let tcp = config
         .dialer
@@ -171,10 +172,21 @@ async fn exchange(
         let tls = config.upstream_tls().map_err(SendError::Tls)?;
         let name = target.sni.as_deref().unwrap_or(&target.host);
         let mut stream = tls
-            .connect(tcp, name, ignore_tls_errors)
+            .connect(tcp, name, options.ignore_tls_errors, options.http2)
             .await
             .map_err(|err| SendError::Tls(err.to_string()))?;
         let trust = stream.trust;
+        if options.http2 {
+            if stream.stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return Err(SendError::Protocol("Origin did not negotiate h2".into()));
+            }
+            let response = h2::exchange(stream.stream, wire, target, max_body).await?;
+            return Ok(Sent {
+                response,
+                trust,
+                elapsed: started.elapsed(),
+            });
+        }
         stream
             .stream
             .write_all(wire)
@@ -189,6 +201,13 @@ async fn exchange(
         Ok(Sent {
             response,
             trust,
+            elapsed: started.elapsed(),
+        })
+    } else if options.http2 {
+        let response = h2::exchange(tcp, wire, target, max_body).await?;
+        Ok(Sent {
+            response,
+            trust: UpstreamTrustCategory::Verified,
             elapsed: started.elapsed(),
         })
     } else {
@@ -213,22 +232,23 @@ async fn perform(
     let started_at_ms = now_ms();
     let started = Instant::now();
     let options = request.options.clone();
+    if options.http2 && options.raw {
+        return Err(SendError::Protocol(
+            "Raw mode cannot encode HTTP/2 frames".into(),
+        ));
+    }
     let wire = if options.raw {
         request.raw.clone()
     } else {
         normalize(&request.raw, &request.target)?
     };
-    let described = describe_request(&wire);
+    let mut described = describe_request(&wire);
+    if options.http2 {
+        described.version = "HTTP/2".into();
+    }
     let result = match tokio::time::timeout(
         options.timeout,
-        exchange(
-            core,
-            &request.target,
-            &wire,
-            options.ignore_tls_errors,
-            described.head_only,
-            options.max_response_bytes,
-        ),
+        exchange(core, &request.target, &wire, &options, described.head_only),
     )
     .await
     {

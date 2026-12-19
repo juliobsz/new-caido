@@ -4,14 +4,21 @@
 //!   Hex and Headers tabs.
 //! - [`exchange_table::ExchangeTable`]: the virtualized history table.
 //! - [`kv_table::KvTable`]: a two-column name/value table.
+//! - [`target_bar::TargetBar`]: scheme, host, port and SNI of a request.
+//! - [`inspector_panel::InspectorPanel`]: a message's fields, decoded and
+//!   editable.
 //! - [`empty_state`], [`page_header`], [`section`]: page chrome.
 //! - [`method_tag`], [`status_tag`] and the formatting helpers below.
 
 pub mod exchange_table;
 pub mod hex_view;
+pub mod inspector_panel;
 pub mod kv_table;
 pub mod message_editor;
 pub mod pretty;
+pub mod results;
+pub mod target_bar;
+pub mod utility;
 
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, ColorName, Icon, Sizable, StyledExt, h_flex, v_flex};

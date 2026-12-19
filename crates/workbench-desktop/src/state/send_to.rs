@@ -44,6 +44,11 @@ impl Inbox {
         self.items.get(&page).map_or(&[], Vec::as_slice)
     }
 
+    /// Removes and returns the items waiting for `page`.
+    pub(crate) fn take(&mut self, page: PageId) -> Vec<Arc<SentItem>> {
+        self.items.remove(&page).unwrap_or_default()
+    }
+
     fn push(&mut self, page: PageId, item: SentItem) {
         self.items.entry(page).or_default().push(Arc::new(item));
     }

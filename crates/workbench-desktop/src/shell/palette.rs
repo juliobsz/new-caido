@@ -134,6 +134,31 @@ pub fn groups() -> Vec<Group> {
     ]
 }
 
+/// Commands contributed at runtime: one per command of an enabled plugin.
+pub fn dynamic_groups(cx: &App) -> Vec<Group> {
+    let commands = AppState::global(cx).read(cx).plugin_commands();
+    if commands.is_empty() {
+        return Vec::new();
+    }
+    let entries = commands
+        .into_iter()
+        .map(|(id, plugin, action)| Entry {
+            label: format!("{plugin}: {action}").into(),
+            icon: gpui_kit::assets::IconName::Puzzle,
+            keywords: vec!["plugin".into(), id.clone().into()],
+            run: Rc::new(move |_, cx| {
+                let (id, action) = (id.clone(), action.clone());
+                AppState::global(cx)
+                    .update(cx, |state, cx| state.run_plugin_command(&id, &action, cx));
+            }),
+        })
+        .collect();
+    vec![Group {
+        label: "Plugins",
+        entries,
+    }]
+}
+
 /// Runs the entry at `path`.
 pub fn run(groups: &[Group], path: IndexPath, window: &mut Window, cx: &mut App) {
     if let Some(entry) = groups
@@ -150,7 +175,9 @@ pub fn open(window: &mut Window, cx: &mut App) {
         return;
     }
     let state = cx.new(|cx| CommandState::new(window, cx));
-    let groups = Rc::new(groups());
+    let mut all = groups();
+    all.extend(dynamic_groups(cx));
+    let groups = Rc::new(all);
     state.update(cx, |state, cx| state.focus(window, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         let groups = groups.clone();

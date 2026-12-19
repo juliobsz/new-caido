@@ -15,13 +15,16 @@ pub mod engine;
 pub mod export;
 pub mod fixture;
 pub mod https_fixture;
+pub mod intercept;
 pub mod net;
 pub mod oast;
 pub mod outbound;
 pub mod project;
+pub mod rules;
 pub mod scope;
 pub mod tools;
 pub mod trust;
+pub mod websocket;
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;

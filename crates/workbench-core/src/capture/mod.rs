@@ -44,7 +44,7 @@ use crate::project::ProjectId;
 pub use crate::engine::events::CaptureEvent;
 #[cfg(any(test, feature = "test-faults"))]
 pub use faults::StorageFaults;
-pub(crate) use http1::now_ms;
+pub(crate) use http1::{copy_end_to_end_headers, now_ms, set_upgrade, websocket_upgrade};
 pub use inspect::{InspectionConfigError, InspectionTarget, MAX_UPSTREAM_ROOTS_FILE_BYTES};
 pub use intercept::INSPECTED_PROTOCOL;
 pub(crate) use tunnel::CONNECT_METHOD;

@@ -36,19 +36,36 @@ pub(super) fn render(shell: &Shell, _: &mut Window, cx: &mut Context<Shell>) -> 
         ProjectState::Busy(activity) => Some((activity.clone(), false)),
         ProjectState::Closed => None,
     };
-    let (proxy_label, proxy_color, can_toggle, running) = match &snapshot.listener {
-        ListenerState::Listening { bind_addr, .. } => {
-            (format!("Listening {bind_addr}"), theme.success, true, true)
-        }
-        ListenerState::Starting { .. } => ("Starting…".to_string(), theme.warning, false, false),
-        ListenerState::Stopping { .. } => ("Stopping…".to_string(), theme.warning, false, true),
-        ListenerState::Failed { .. } => ("Proxy failed".to_string(), theme.danger, true, true),
-        ListenerState::Stopped => (
+    // Every listener of the project: the chip counts them and its button
+    // starts or stops them all.
+    let count = state.running_listener_count();
+    let transitioning = state.listeners_transitioning();
+    let (proxy_label, proxy_color, can_toggle, running) = if transitioning {
+        let label = if state.any_listener_active() && count > 0 {
+            "Stopping…"
+        } else {
+            "Starting…"
+        };
+        (label.to_string(), theme.warning, false, count > 0)
+    } else if matches!(snapshot.listener, ListenerState::Failed { .. }) {
+        ("Proxy failed".to_string(), theme.danger, true, true)
+    } else if count == 1 {
+        let addr = state
+            .engine_listeners()
+            .first()
+            .map(|l| l.bind_addr.to_string())
+            .or_else(|| snapshot.listener.bind_addr().map(|a| a.to_string()))
+            .unwrap_or_default();
+        (format!("Listening {addr}"), theme.success, true, true)
+    } else if count > 1 {
+        (format!("{count} listeners"), theme.success, true, true)
+    } else {
+        (
             "Proxy stopped".to_string(),
             muted_fg,
             state.project_open(),
             false,
-        ),
+        )
     };
 
     h_flex()
@@ -122,7 +139,11 @@ pub(super) fn render(shell: &Shell, _: &mut Window, cx: &mut Context<Shell>) -> 
                         .when(running, |b| b.danger())
                         .when(!running, |b| b.primary())
                         .disabled(!can_toggle)
-                        .label(if running { "Stop" } else { "Start" })
+                        .label(match (running, count > 1) {
+                            (true, true) => "Stop all",
+                            (true, false) => "Stop",
+                            (false, _) => "Start",
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.update(cx, |s, cx| s.toggle_capture(cx));
                         })),

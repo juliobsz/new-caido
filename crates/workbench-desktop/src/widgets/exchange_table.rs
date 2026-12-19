@@ -6,7 +6,9 @@
 //! selection and the context menu go back to the state; the table holds no
 //! copy of the history.
 
-use std::ops::Range;
+use crate::state::filters::Layout;
+use std::{ops::Range, sync::Arc};
+use workbench_core::{ExchangeId, ExchangeSummary};
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
@@ -23,7 +25,9 @@ use crate::state::AppState;
 use crate::state::send_to::ExchangeAction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Col {
+pub(crate) enum Col {
+    Source,
+    Custom(usize),
     Marker,
     Seq,
     Method,
@@ -37,7 +41,7 @@ enum Col {
     Notes,
 }
 
-const COLUMNS: [Col; 11] = [
+pub(crate) const COLUMNS: [Col; 12] = [
     Col::Marker,
     Col::Seq,
     Col::Method,
@@ -49,16 +53,128 @@ const COLUMNS: [Col; 11] = [
     Col::Time,
     Col::Duration,
     Col::Notes,
+    Col::Source,
 ];
+
+impl Col {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Marker => "Markers",
+            Self::Seq => "#",
+            Self::Method => "Method",
+            Self::Host => "Host",
+            Self::Path => "Path",
+            Self::Status => "Status",
+            Self::Length => "Length",
+            Self::Mime => "MIME",
+            Self::Time => "Time",
+            Self::Duration => "Duration",
+            Self::Notes => "Notes",
+            Self::Source => "Source",
+            Self::Custom(_) => "Custom",
+        }
+    }
+}
 
 /// Table delegate over the open project's history.
 pub struct ExchangeTable {
     state: Entity<AppState>,
+    columns: Vec<Col>,
+    layout: Layout,
+    rows: Option<Vec<Arc<ExchangeSummary>>>,
 }
 
 impl ExchangeTable {
     pub fn new(state: Entity<AppState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            columns: COLUMNS.to_vec(),
+            layout: Layout::default(),
+            rows: None,
+        }
+    }
+
+    pub fn sync_layout(table: &Entity<TableState<Self>>, cx: &mut App) {
+        let delegate = table.read(cx).delegate();
+        let layout = &delegate.state.read(cx).columns.layout;
+        if *layout == delegate.layout {
+            return;
+        }
+        let layout = layout.clone();
+        let mut columns: Vec<_> = COLUMNS
+            .into_iter()
+            .filter(|c| !layout.hidden.contains(c.name()))
+            .collect();
+        let position = columns
+            .iter()
+            .position(|c| *c == Col::Length)
+            .unwrap_or(columns.len().min(6));
+        columns.splice(
+            position..position,
+            (0..layout.custom.len()).map(Col::Custom),
+        );
+        table.update(cx, |t, cx| {
+            t.delegate_mut().columns = columns;
+            t.delegate_mut().layout = layout;
+            t.refresh(cx);
+        });
+    }
+
+    pub fn subset(
+        state: Entity<AppState>,
+        logger: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<TableState<Self>> {
+        use Col::*;
+        let columns = if logger {
+            vec![Seq, Time, Source, Method, Host, Path, Status, Duration]
+        } else {
+            vec![Seq, Method, Path, Status, Host, Source, Duration]
+        };
+        cx.new(|cx| {
+            TableState::new(
+                Self {
+                    state,
+                    columns,
+                    layout: Layout::default(),
+                    rows: Some(Vec::new()),
+                },
+                window,
+                cx,
+            )
+            .sortable(false)
+            .col_movable(false)
+            .row_selectable(true)
+        })
+    }
+
+    pub fn set_rows(
+        table: &Entity<TableState<Self>>,
+        rows: Vec<Arc<ExchangeSummary>>,
+        selected: Option<ExchangeId>,
+        cx: &mut App,
+    ) {
+        let ix = selected.and_then(|id| rows.iter().position(|r| r.id == id));
+        table.update(cx, |t, cx| {
+            t.delegate_mut().rows = Some(rows);
+            if let Some(ix) = ix {
+                if t.selected_row() != Some(ix) {
+                    t.set_selected_row(ix, cx);
+                }
+            } else {
+                t.clear_selection(cx);
+            }
+            cx.notify();
+        });
+    }
+
+    pub fn row<'a>(&'a self, row: usize, cx: &'a App) -> Option<&'a ExchangeSummary> {
+        if let Some(rows) = &self.rows {
+            rows.get(row).map(AsRef::as_ref)
+        } else {
+            self.state.read(cx).history_row(row)
+        }
     }
 
     /// The table entity for `state`.
@@ -84,10 +200,19 @@ impl ExchangeTable {
     }
 }
 
-fn cell_text_of(state: &AppState, row: usize, col: Col) -> Option<String> {
-    let summary = state.history_row(row)?;
+fn cell_text_of(table: &ExchangeTable, row: usize, col: Col, cx: &App) -> Option<String> {
+    let state = table.state.read(cx);
+    let summary = table.row(row, cx)?;
     let extra = state.extras.get(summary.id);
     Some(match col {
+        Col::Custom(i) => state
+            .columns
+            .values
+            .get(&summary.id)
+            .and_then(|v| v.get(i))
+            .cloned()
+            .unwrap_or_default(),
+        Col::Source => summary.source.clone(),
         Col::Marker => String::new(),
         Col::Seq => summary.seq.to_string(),
         Col::Method => summary.method.clone(),
@@ -128,15 +253,22 @@ fn short_mime(mime: &str) -> String {
 
 impl TableDelegate for ExchangeTable {
     fn columns_count(&self, _: &App) -> usize {
-        COLUMNS.len()
+        self.columns.len()
     }
 
     fn rows_count(&self, cx: &App) -> usize {
-        self.state.read(cx).history_len()
+        self.rows
+            .as_ref()
+            .map_or_else(|| self.state.read(cx).history_len(), Vec::len)
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
-        match COLUMNS[col_ix] {
+        match self.columns[col_ix] {
+            Col::Custom(i) => {
+                Column::new(format!("custom-{i}"), self.layout.custom[i].name.clone())
+                    .width(px(155.))
+            }
+            Col::Source => Column::new("source", "Source").width(px(100.)),
             Col::Marker => Column::new("marker", "")
                 .width(px(28.))
                 .resizable(false)
@@ -163,11 +295,11 @@ impl TableDelegate for ExchangeTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let col = COLUMNS[col_ix];
+        let col = self.columns[col_ix];
         let state = self.state.read(cx);
         let theme = cx.theme();
         let font = theme.mono_font_family.clone();
-        let Some(summary) = state.history_row(row_ix) else {
+        let Some(summary) = self.row(row_ix, cx) else {
             return h_flex()
                 .w_full()
                 .text_xs()
@@ -232,7 +364,7 @@ impl TableDelegate for ExchangeTable {
                 .truncate()
                 .child(summary.path.clone()),
             Col::Status => {
-                let label = cell_text_of(state, row_ix, col).unwrap_or_default();
+                let label = cell_text_of(self, row_ix, col, cx).unwrap_or_default();
                 let color = if summary.status_code.is_some() {
                     text_color(status_color_name(summary.status_code), cx)
                 } else if matches!(
@@ -252,11 +384,11 @@ impl TableDelegate for ExchangeTable {
                 .justify_end()
                 .font_family(font)
                 .text_color(theme.muted_foreground)
-                .child(cell_text_of(state, row_ix, col).unwrap_or_default()),
-            Col::Mime | Col::Time => base
+                .child(cell_text_of(self, row_ix, col, cx).unwrap_or_default()),
+            Col::Mime | Col::Time | Col::Source | Col::Custom(_) => base
                 .text_color(theme.muted_foreground)
                 .truncate()
-                .child(cell_text_of(state, row_ix, col).unwrap_or_default()),
+                .child(cell_text_of(self, row_ix, col, cx).unwrap_or_default()),
             Col::Notes => base
                 .text_color(theme.muted_foreground)
                 .truncate()
@@ -265,11 +397,11 @@ impl TableDelegate for ExchangeTable {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &App) -> Option<SharedString> {
-        cell_text_of(self.state.read(cx), row_ix, COLUMNS[col_ix]).map(Into::into)
+        cell_text_of(self, row_ix, self.columns[col_ix], cx).map(Into::into)
     }
 
     fn cell_text(&self, row_ix: usize, col_ix: usize, cx: &App) -> String {
-        cell_text_of(self.state.read(cx), row_ix, COLUMNS[col_ix]).unwrap_or_default()
+        cell_text_of(self, row_ix, self.columns[col_ix], cx).unwrap_or_default()
     }
 
     fn render_empty(
@@ -283,6 +415,15 @@ impl TableDelegate for ExchangeTable {
                 "No project open",
                 "Create or open a project from the Projects page to see its history.",
             )
+        } else if self.rows.is_some() {
+            if state.traffic.loading {
+                ("Reading traffic…", "Loading project exchanges.")
+            } else {
+                (
+                    "No exchanges",
+                    "Select a different group or capture more traffic.",
+                )
+            }
         } else if state.history_loading() {
             ("Loading history…", "Reading the newest exchanges.")
         } else if !state.filter_query.trim().is_empty() {
@@ -305,6 +446,9 @@ impl TableDelegate for ExchangeTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
+        if self.rows.is_some() {
+            return;
+        }
         let state = self.state.clone();
         cx.defer(move |cx| {
             state.update(cx, |state, cx| state.show_history_rows(visible_range, cx));
@@ -318,7 +462,7 @@ impl TableDelegate for ExchangeTable {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        let Some(summary) = self.state.read(cx).history_row(row_ix) else {
+        let Some(summary) = self.row(row_ix, cx) else {
             return menu;
         };
         let id = summary.id;
@@ -330,6 +474,10 @@ impl TableDelegate for ExchangeTable {
             })
         };
         let state = self.state.clone();
+        let menu = collection_menu(menu, id, cx);
+        if self.rows.is_some() {
+            return menu.item(item("Copy URL", ExchangeAction::CopyUrl, &self.state));
+        }
         menu.item(item(
             "Send to Replay",
             ExchangeAction::SendTo(PageId::Replay),
@@ -348,6 +496,16 @@ impl TableDelegate for ExchangeTable {
         .item(item(
             "Send to Decoder",
             ExchangeAction::SendTo(PageId::Decoder),
+            &self.state,
+        ))
+        .item(item(
+            "Send to Scripts",
+            ExchangeAction::SendTo(PageId::Scripts),
+            &self.state,
+        ))
+        .item(item(
+            "Send to Workflows",
+            ExchangeAction::SendTo(PageId::Workflows),
             &self.state,
         ))
         .separator()
@@ -375,6 +533,21 @@ impl TableDelegate for ExchangeTable {
             }),
         )
     }
+}
+
+pub(crate) fn collection_menu(menu: PopupMenu, id: ExchangeId, cx: &App) -> PopupMenu {
+    let state = AppState::global(cx);
+    let epoch = state.read(cx).project_epoch;
+    menu.item(
+        PopupMenuItem::new("Add to collection…")
+            .disabled(state.read(cx).target_loading)
+            .on_click(move |_, window, cx| {
+                if state.read(cx).project_epoch == epoch {
+                    crate::pages::organizer::add_dialog(id, window, cx);
+                }
+            }),
+    )
+    .separator()
 }
 
 #[cfg(test)]
